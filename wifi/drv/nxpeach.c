@@ -147,7 +147,7 @@ ReadMode(WDFDRIVER Driver)
         status = WdfRegistryQueryULong(key, &name, &mode);
         WdfRegistryClose(key);
     }
-    return NT_SUCCESS(status) && (mode == PeachMsi || mode == PeachBhi) ? mode : PeachMemoryOnly;
+    return NT_SUCCESS(status) && mode >= PeachMsi && mode <= PeachWlfw ? mode : PeachMemoryOnly;
 }
 
 BOOLEAN
@@ -214,7 +214,7 @@ PeachPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
         return PeachLog(Device, L"missing-pci-bars", STATUS_DEVICE_CONFIGURATION_ERROR);
     if (p->Mode != PeachMemoryOnly && (p->InterruptResources != 1 || p->MessageCount != 1))
         return PeachLog(Device, L"expected-one-native-msi", STATUS_DEVICE_CONFIGURATION_ERROR);
-    if (p->Mode == PeachBhi)
+    if (p->Mode >= PeachBhi)
         PeachBhiPrepare(Device);
     return PeachLog(Device, L"resources-prepared", STATUS_SUCCESS);
 }
@@ -307,7 +307,7 @@ PeachD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     InterlockedExchange(&p->IsrAckCount, 0);
     InterlockedExchange(&p->LastIsrStatus, 0);
     InterlockedExchange(&p->LastIsrReadback, 0);
-    if (p->Mode == PeachBhi) {
+    if (p->Mode >= PeachBhi) {
         InterlockedExchange(&p->Bhi.StopRequested, FALSE);
         InterlockedExchange(&p->Bhi.HardwareGone, FALSE);
         KeClearEvent(&p->Bhi.Event);
@@ -412,20 +412,22 @@ PeachDpc(WDFINTERRUPT Interrupt, WDFOBJECT Device)
    PCIe0 SIDs 0x1400/0x1401 have no SMR, so the chip's first BHI DMA faulted (chip dropped off the link).
    SmmuShare=1 (Parameters) adds one SMR 0x1400 mask 1 that uses the UFS S2CR (same context bank). Logs before/after. */
 #define PEACH_SMMU_PHYS 0x15000000UL
-static VOID
+static BOOLEAN
 PeachSmmu(WDFDEVICE Device, BOOLEAN AllowWrite)
 {
+    PEACH_DEVICE *p = PeachGet(Device);
     PHYSICAL_ADDRESS pa;
     volatile ULONG *s;
     ULONG before[16], after[16], i, n, smr, s2cr, share = 0, slot = MAXULONG, have = MAXULONG, ufs = MAXULONG;
-    ULONG ufsS2cr = 0, result = 0, cr0, idr0;
+    ULONG ufsS2cr = 0, result = 0, cr0, idr0, matches = 0, gfsr;
+    BOOLEAN verified = FALSE;
     WDFKEY key = NULL;
     UNICODE_STRING name;
 
     pa.QuadPart = PEACH_SMMU_PHYS;
     s = (volatile ULONG *)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (!s)
-        return;
+        return FALSE;
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ | KEY_WRITE,
                                                       WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         RtlInitUnicodeString(&name, L"SmmuShare");
@@ -435,7 +437,7 @@ PeachSmmu(WDFDEVICE Device, BOOLEAN AllowWrite)
     cr0 = READ_REGISTER_ULONG((PULONG)&s[0]);
     idr0 = READ_REGISTER_ULONG((PULONG)&s[0x20 / 4]);
     n = idr0 & 0xff;
-    if (n > 128)
+    if (p->Mode < PeachMhi && n > 128)
         n = 128;
     for (i = 0; i < 8; ++i) {
         before[2 * i] = READ_REGISTER_ULONG((PULONG)&s[(0x800 / 4) + i]);
@@ -456,11 +458,17 @@ PeachSmmu(WDFDEVICE Device, BOOLEAN AllowWrite)
             ufs = i;
             ufsS2cr = s2cr;
         }
-        if (((0x1400 ^ id) & ~mask & 0x7fff) == 0 || ((0x1401 ^ id) & ~mask & 0x7fff) == 0)
+        if (((0x1400 ^ id) & ~mask & 0x7fff) == 0 || ((0x1401 ^ id) & ~mask & 0x7fff) == 0) {
             have = i;
+            ++matches;
+        }
     }
     if (AllowWrite && share == 1) {
-        if (have != MAXULONG) {
+        if (p->Mode >= PeachMhi &&
+            (n != 132 || (cr0 & 0x401) != 0x400 || (ufsS2cr & 0xff) ||
+             READ_REGISTER_ULONG((PULONG)&s[0x48 / 4]))) {
+            result = 4;                      /* unexpected mode-5 SMMU state */
+        } else if (have != MAXULONG) {
             result = 2;                      /* already matched */
         } else if (ufs == MAXULONG || slot == MAXULONG) {
             result = 3;                      /* no UFS template or no free SMR */
@@ -476,6 +484,13 @@ PeachSmmu(WDFDEVICE Device, BOOLEAN AllowWrite)
         after[2 * i] = READ_REGISTER_ULONG((PULONG)&s[(0x800 / 4) + i]);
         after[2 * i + 1] = READ_REGISTER_ULONG((PULONG)&s[(0xc00 / 4) + i]);
     }
+    gfsr = READ_REGISTER_ULONG((PULONG)&s[0x48 / 4]);
+    if (AllowWrite && share == 1 && ufs != MAXULONG && (cr0 & 0x400) && !gfsr) {
+        ULONG active = result == 1 ? slot : have;
+        verified = (result == 1 || (result == 2 && matches == 1)) &&
+                   READ_REGISTER_ULONG((PULONG)&s[(0x800 / 4) + active]) == 0x80011400UL &&
+                   READ_REGISTER_ULONG((PULONG)&s[(0xc00 / 4) + active]) == ufsS2cr;
+    }
     if (key) {
 #define SMMU_DWORD(label, value) do { ULONG v_ = (ULONG)(value); RtlInitUnicodeString(&name, label); \
         (void)WdfRegistryAssignValue(key, &name, REG_DWORD, sizeof(v_), &v_); } while (0)
@@ -486,7 +501,8 @@ PeachSmmu(WDFDEVICE Device, BOOLEAN AllowWrite)
         SMMU_DWORD(L"SmmuFreeSlot", slot);
         SMMU_DWORD(L"SmmuPcieSlot", have);
         SMMU_DWORD(L"SmmuResult", result);
-        SMMU_DWORD(L"SmmuGfsr", READ_REGISTER_ULONG((PULONG)&s[0x48 / 4]));
+        SMMU_DWORD(L"SmmuGfsr", gfsr);
+        SMMU_DWORD(L"SmmuVerified", verified);
         RtlInitUnicodeString(&name, L"SmmuBefore");
         (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(before), before);
         RtlInitUnicodeString(&name, L"SmmuAfter");
@@ -496,6 +512,7 @@ PeachSmmu(WDFDEVICE Device, BOOLEAN AllowWrite)
         WdfRegistryClose(key);
     }
     MmUnmapIoSpace((PVOID)s, PAGE_SIZE);
+    return verified;
 }
 
 NTSTATUS
@@ -544,8 +561,11 @@ PeachD0Post(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         config[1] != p->DbiAddressLo || (config[2] & 0xffff) != PEACH_INTID || (config[3] & 1))
         return PeachLog(Device, L"native-msi-route-mismatch", STATUS_DEVICE_CONFIGURATION_ERROR);
     PeachLog(Device, L"native-msi-connected", STATUS_SUCCESS);
-    PeachSmmu(Device, p->Mode == PeachBhi);
-    if (p->Mode == PeachBhi) {
+    if (!PeachSmmu(Device, p->Mode >= PeachBhi) && p->Mode >= PeachMhi) {
+        PeachBhiLog(Device, L"mhi-smmu-unverified", STATUS_DEVICE_CONFIGURATION_ERROR);
+        return STATUS_SUCCESS;
+    }
+    if (p->Mode >= PeachBhi) {
         if (p->Bhi.Adapter)
             WdfWorkItemEnqueue(p->Bhi.Work);
         else
@@ -559,7 +579,7 @@ PeachD0PreExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
     PEACH_DEVICE *p = PeachGet(Device);
     UNREFERENCED_PARAMETER(Target);
-    if (p->Mode == PeachBhi)
+    if (p->Mode >= PeachBhi)
         PeachBhiStop(Device, !Count(&p->Bhi.HardwareGone));
     return STATUS_SUCCESS;
 }
@@ -570,7 +590,7 @@ PeachD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     PEACH_DEVICE *p = PeachGet(Device);
     UNREFERENCED_PARAMETER(Target);
     InterlockedExchange(&p->IsrArmed, FALSE);
-    if (p->Mode == PeachBhi)
+    if (p->Mode >= PeachBhi)
         PeachBhiJoin(&p->Bhi);
     ReleaseBus(p);
     return STATUS_SUCCESS;
@@ -581,7 +601,7 @@ PeachSurprise(WDFDEVICE Device)
 {
     PEACH_DEVICE *p = PeachGet(Device);
     InterlockedExchange(&p->IsrArmed, FALSE);
-    if (p->Mode == PeachBhi) {
+    if (p->Mode >= PeachBhi) {
         InterlockedExchange(&p->Bhi.HardwareGone, TRUE);
         InterlockedExchange(&p->Bhi.StopRequested, TRUE);
         KeSetEvent(&p->Bhi.Event, IO_NO_INCREMENT, FALSE);
@@ -593,7 +613,7 @@ PeachRelease(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
     PEACH_DEVICE *p = PeachGet(Device);
     UNREFERENCED_PARAMETER(Translated);
-    if (p->Mode == PeachBhi)
+    if (p->Mode >= PeachBhi)
         PeachBhiRelease(Device);
     InterlockedExchange(&p->IsrArmed, FALSE);
     ReleaseBus(p);
@@ -645,7 +665,7 @@ PeachAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     irq.ReportInactiveOnPowerDown = WdfFalse;
     PeachLog(device, L"step-create-native-msi-object", STATUS_SUCCESS);
     status = WdfInterruptCreate(device, &irq, WDF_NO_OBJECT_ATTRIBUTES, &p->Interrupt);
-    if (!NT_SUCCESS(status) || p->Mode != PeachBhi)
+    if (!NT_SUCCESS(status) || p->Mode < PeachBhi)
         return PeachLog(device, L"native-msi-object-result", status);
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;

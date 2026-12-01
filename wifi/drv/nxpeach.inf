@@ -4,7 +4,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %Provider%
 CatalogFile = nxpeach.cat
-DriverVer = 11/30/2026,0.4.3.0
+DriverVer = 12/01/2026,0.9.0.0
 PnpLockdown = 1
 
 [Manufacturer]

@@ -618,6 +618,41 @@ STATIC VOID FanProbe (VOID)
   PmDump (P, "after", 0x9000);
 }
 
+/* Wi-Fi sleep clock: PMK8550 (SID 0) GPIO3 = func1 32.768 kHz sleep_clk output to the WLAN chip (stock DT
+   pmk8550 pinctrl@b800 alt_sleep_clk_default: gpio3, func1, output, bias-disable, power-source 0). Linux applies it
+   as the GPIO controller's default state; under Windows nothing does, and the WLAN firmware asserts (RDDM) right
+   after reaching mission mode. Same fix and register values as oneplus-open-windows' OpenWcnSleepClk (WCN7850). */
+STATIC VOID WcnSleepClk (VOID)
+{
+  STATIC CONST UINT8 Reg[] = { 0x40, 0x41, 0x42, 0x44, 0x45, 0x46 };
+  STATIC CONST UINT8 Val[] = { 0x01, 0x00, 0x05, 0x02, 0x03, 0x80 };
+  NX_SPMI *P = NULL;
+  UINT32  Got;
+  UINT8   Type = 0, Before[sizeof (Reg)], After[sizeof (Reg)];
+  UINTN   i;
+  if (EFI_ERROR (gBS->LocateProtocol (&mSpmiGuid, NULL, (VOID **)&P)) || P->Revision != 0x10003) {
+    Say ("wcn sleep clk: no SPMI protocol");
+    return;
+  }
+  P->Read (P, 0, 0, 0, 0xBA04, &Type, 1, &Got);
+  if (Type != 0x10) {
+    Say ("wcn sleep clk: SID0 0xBA00 is not a GPIO block (type %02x), nothing written", Type);
+    return;
+  }
+  for (i = 0; i < sizeof (Reg); i++) {
+    P->Read (P, 0, 0, 0, 0xBA00 + Reg[i], &Before[i], 1, &Got);
+  }
+  for (i = 0; i < sizeof (Reg); i++) {
+    P->Write (P, 0, 0, 0, 0xBA00 + Reg[i], &Val[i], 1);
+  }
+  for (i = 0; i < sizeof (Reg); i++) {
+    P->Read (P, 0, 0, 0, 0xBA00 + Reg[i], &After[i], 1, &Got);
+  }
+  Say ("wcn sleep clk gpio3: 40..46 before %02x %02x %02x %02x %02x %02x after %02x %02x %02x %02x %02x %02x",
+       Before[0], Before[1], Before[2], Before[3], Before[4], Before[5],
+       After[0], After[1], After[2], After[3], After[4], After[5]);
+}
+
 /* One-shot (\EFI
 x\pcievote, deleted first): ask the firmware's NPA for the PMIC "pcie0" client, which bundles whatever
    supplies this board gives PCIe0. NPA protocol layout as in oneplus-open-windows g289 (version 0x10003, no This). */
@@ -739,6 +774,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   if (NoBoot) { Say ("noboot: done"); return EFI_SUCCESS; }
 
   /* 4. Windows */
+  WcnSleepClk ();
   PcieUp ();
   PatchAcpi ();
   InstallMcfg ();

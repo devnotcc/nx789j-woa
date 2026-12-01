@@ -1,8 +1,6 @@
 #include <ntifs.h>
 #include "nxpeach.h"
 
-#define BHI_IMAGE_BYTES  0x80000UL
-#define PEACH_FW_BYTES   6869056LL
 #define BHI_SEQUENCE     0x3fffffffUL
 #define MHI_REGLEN       0x00
 #define MHI_BHIOFF       0x28
@@ -149,7 +147,7 @@ done:
 }
 
 static NTSTATUS
-ReadImage(PWSTR Path, PUCHAR Image)
+ReadImage(PWSTR Path, PUCHAR Image, PHANDLE Firmware)
 {
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES attr;
@@ -171,19 +169,22 @@ ReadImage(PWSTR Path, PUCHAR Image)
         if (info.EndOfFile.QuadPart != PEACH_FW_BYTES) {
             status = STATUS_INVALID_IMAGE_FORMAT;
         } else {
-            status = ZwReadFile(file, NULL, NULL, NULL, &iosb, Image, BHI_IMAGE_BYTES, &offset, NULL);
-            if (NT_SUCCESS(status) && iosb.Information != BHI_IMAGE_BYTES)
+            status = ZwReadFile(file, NULL, NULL, NULL, &iosb, Image, PEACH_SBL_BYTES, &offset, NULL);
+            if (NT_SUCCESS(status) && iosb.Information != PEACH_SBL_BYTES)
                 status = STATUS_END_OF_FILE;
         }
     }
-    ZwClose(file);
-    if (!NT_SUCCESS(status))
-        return status;
-    RtlCopyMemory(&entry, Image + 24, sizeof(entry));
-    if (RtlCompareMemory(Image, "\x7f""ELF\x01\x01\x01", 7) != 7 ||
-        Image[18] != 40 || Image[19] || entry != 0x017eb800)
-        return STATUS_INVALID_IMAGE_FORMAT;
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) {
+        RtlCopyMemory(&entry, Image + 24, sizeof(entry));
+        if (RtlCompareMemory(Image, "\x7f""ELF\x01\x01\x01", 7) != 7 ||
+            Image[18] != 40 || Image[19] || entry != 0x017eb800)
+            status = STATUS_INVALID_IMAGE_FORMAT;
+    }
+    if (NT_SUCCESS(status))
+        *Firmware = file;
+    else
+        ZwClose(file);
+    return status;
 }
 
 VOID
@@ -198,7 +199,7 @@ PeachBhiPrepare(WDFDEVICE Device)
     desc.Master = TRUE;
     desc.Dma32BitAddresses = TRUE;
     desc.InterfaceType = PCIBus;
-    desc.MaximumLength = BHI_IMAGE_BYTES;
+    desc.MaximumLength = PEACH_SBL_BYTES;
     desc.DmaAddressWidth = 32;
     PeachBhiLog(Device, L"step-get-dma-adapter", STATUS_SUCCESS);
     p->Bhi.Adapter = IoGetDmaAdapter(WdfDeviceWdmGetPhysicalDevice(Device), &desc,
@@ -219,7 +220,7 @@ static VOID
 FreeBuffer(PEACH_BHI_CONTEXT *b)
 {
     if (b->Common) {
-        b->Adapter->DmaOperations->FreeCommonBuffer(b->Adapter, BHI_IMAGE_BYTES,
+        b->Adapter->DmaOperations->FreeCommonBuffer(b->Adapter, PEACH_SBL_BYTES,
                                                     b->Logical, b->Common, FALSE);
         b->Common = NULL;
     }
@@ -259,9 +260,9 @@ SubmitAndWait(WDFDEVICE Device)
     Wr(p, BHI_BASE + BHI_STATUS, 0);
     Wr(p, BHI_BASE + BHI_ADDR_HI, 0);
     Wr(p, BHI_BASE + BHI_ADDR_LO, b->Logical.LowPart);
-    Wr(p, BHI_BASE + BHI_SIZE, BHI_IMAGE_BYTES);
+    Wr(p, BHI_BASE + BHI_SIZE, PEACH_SBL_BYTES);
     if (!Capture(p, &b->Armed) || b->Armed.IntVec != 0 || b->Armed.ImageHi != 0 ||
-        b->Armed.ImageLo != b->Logical.LowPart || b->Armed.ImageSize != BHI_IMAGE_BYTES ||
+        b->Armed.ImageLo != b->Logical.LowPart || b->Armed.ImageSize != PEACH_SBL_BYTES ||
         b->Armed.ExecEnv != 0 || b->Armed.Status != 0)
         return PeachBhiLog(Device, L"bhi-program-readback", STATUS_IO_DEVICE_ERROR);
     if (Flag(&b->StopRequested))
@@ -279,6 +280,13 @@ SubmitAndWait(WDFDEVICE Device)
         return STATUS_CANCELLED;
     if (InterlockedCompareExchange(&BhiIssued, TRUE, FALSE))
         return PeachBhiLog(Device, L"bhi-already-issued", STATUS_DEVICE_BUSY);
+
+    result = PeachMhiArmRddm(p);
+    if (!NT_SUCCESS(result))
+        return PeachBhiLog(Device, L"bhi-rddm-arm-failed", result);
+    if (Flag(&b->StopRequested) || Flag(&b->HardwareGone))
+        return STATUS_CANCELLED;
+    result = STATUS_IO_TIMEOUT;
 
     // The common buffer is noncached. Order its contents and register writes before TXDB.
     KeMemoryBarrier();
@@ -338,6 +346,7 @@ PeachBhiWorker(WDFWORKITEM WorkItem)
     PEACH_DEVICE *p = PeachGet(device);
     PEACH_BHI_CONTEXT *b = &p->Bhi;
     WCHAR path[280];
+    HANDLE firmware = NULL;
     PUCHAR image;
     PHYSICAL_ADDRESS maximum;
     NTSTATUS status;
@@ -359,26 +368,31 @@ PeachBhiWorker(WDFWORKITEM WorkItem)
     b->Sequence = b->IsrBefore = b->IsrAfter = b->AckBefore = b->AckAfter = 0;
     b->Logical.QuadPart = 0;
     PeachBhiLog(device, L"step-bhi-read-file", STATUS_SUCCESS);
-    image = ExAllocatePool2(POOL_FLAG_NON_PAGED, BHI_IMAGE_BYTES, 'ihBN');
+    image = ExAllocatePool2(POOL_FLAG_NON_PAGED, PEACH_SBL_BYTES, 'ihBN');
     if (!image) {
         PeachBhiLog(device, L"bhi-file-buffer-failed", STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
-    status = ReadImage(path, image);
+    status = ReadImage(path, image, &firmware);
+    if (NT_SUCCESS(status) && p->Mode >= PeachMhi && !Flag(&b->StopRequested))
+        status = PeachMhiPrepare(device, firmware);
+    if (firmware)
+        ZwClose(firmware);
     if (!NT_SUCCESS(status) || Flag(&b->StopRequested)) {
         PeachBhiLog(device, L"bhi-file-not-ready", NT_SUCCESS(status) ? STATUS_CANCELLED : status);
         ExFreePoolWithTag(image, 'ihBN');
+        PeachMhiCleanup(p);
         return;
     }
 
     PeachBhiLog(device, L"step-bhi-allocate-common-buffer", STATUS_SUCCESS);
     maximum.QuadPart = MAXULONG;
-    b->Common = b->Adapter->DmaOperations->AllocateCommonBufferEx(b->Adapter, &maximum, BHI_IMAGE_BYTES,
+    b->Common = b->Adapter->DmaOperations->AllocateCommonBufferEx(b->Adapter, &maximum, PEACH_SBL_BYTES,
                                                                   &b->Logical, FALSE, MM_ANY_NODE_OK);
     if (b->Common && b->Logical.QuadPart >= PAGE_SIZE &&
-        b->Logical.QuadPart <= (LONGLONG)MAXULONG + 1 - BHI_IMAGE_BYTES &&
+        b->Logical.QuadPart <= (LONGLONG)MAXULONG + 1 - PEACH_SBL_BYTES &&
         !(b->Logical.QuadPart & (PAGE_SIZE - 1))) {
-        RtlCopyMemory(b->Common, image, BHI_IMAGE_BYTES);
+        RtlCopyMemory(b->Common, image, PEACH_SBL_BYTES);
         status = STATUS_SUCCESS;
     } else {
         status = b->Common ? STATUS_INVALID_ADDRESS : STATUS_INSUFFICIENT_RESOURCES;
@@ -387,9 +401,14 @@ PeachBhiWorker(WDFWORKITEM WorkItem)
     ExFreePoolWithTag(image, 'ihBN');
     if (!NT_SUCCESS(status)) {
         PeachBhiLog(device, L"bhi-common-buffer-failed", status);
+        PeachMhiCleanup(p);
         return;
     }
-    (void)SubmitAndWait(device);
+    status = SubmitAndWait(device);
+    if (p->Mode >= PeachMhi && b->Terminal && NT_SUCCESS(status))
+        PeachMhiRun(device);
+    PeachMhiCollectRddm(p);
+    PeachMhiCleanup(p);
 }
 
 static BOOLEAN
@@ -457,6 +476,13 @@ PeachBhiStop(WDFDEVICE Device, BOOLEAN HardwareAvailable)
     BOOLEAN quiesced, restored = TRUE;
 
     PeachBhiJoin(b);
+    PeachMhiCleanup(p);
+    if (p->Mode >= PeachMhi && (b->Submitted || b->Retained)) {
+        // Only a fresh pcie-once boot supplies a verified reset for mission mode.
+        b->Retained = TRUE;
+        PeachBhiLog(Device, L"bhi-stop-buffer-retained", STATUS_DEVICE_BUSY);
+        return;
+    }
     if (!b->Common)
         return;
 

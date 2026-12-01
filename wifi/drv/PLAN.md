@@ -40,3 +40,93 @@ Use patch 0078 and the matching upstream ath12k tree for register layouts, firmw
 The shorter built-in route would be a vendor Windows ARM64 package for `17CB:110E` with explicit Peach v2 support and matching board/firmware assumptions. The local package search found no public exact match, while the Qualcomm `17CB:1107` package is for WCN7850. INF editing alone cannot supply the observed Peach window register, firmware, interrupt and data path differences. WDI is in maintenance mode and would still require the same hardware and firmware port. For immediate network access, the existing USB host path already demonstrated RNDIS during the successful PCIe boot in the repository's root `PLAN.md`. [Exact Microsoft Update Catalog query](https://www.catalog.update.microsoft.com/Search.aspx?q=PCI%5CVEN_17CB%26DEV_110E) · [1107 Qualcomm ARM64 package](https://www.catalog.update.microsoft.com/ScopedViewInline.aspx?updateid=d8265830-14dc-43bb-9a44-33e654974577) · [Microsoft WDI guide](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/wireless-networking2)
 
 Allow roughly 2–6 weeks for repeatable MSI, DMA and firmware-ready, then 6–12 more weeks for a first useful Windows station with one experienced engineer and regular access to owner test logs. EL1 access to ITS, shared SMMU policy, board/calibration and TME-L matching, resources below the requested vector count, and PCIe low-power recovery can extend that range substantially.
+
+## Round 5
+
+The exact `PCI\VEN_17CB&DEV_110E` search returned no Microsoft Update Catalog results. The Qualcomm ARM64 catalog entry and the OnePlus Open working `qcwlanhmt8380` notes both list `17CB:1107` for WCN7850. The Dell Snapdragon ARM64 package found in the OEM search is labeled FastConnect 7800. The search did not identify a public matching INF. [Exact catalog query](https://www.catalog.update.microsoft.com/Search.aspx?q=PCI%5CVEN_17CB%26DEV_110E) · [ARM64 1107 catalog entry](https://www.catalog.update.microsoft.com/ScopedViewInline.aspx?updateid=d8265830-14dc-43bb-9a44-33e654974577) · [Dell ARM64 WLAN package](https://www.dell.com/support/home/en-us/drivers/driversdetails?driverid=dtkvm)
+
+Mode 5 stages BHIe from the same open stock firmware file used for BHI. The stock Android sequence at 0.1817 through 0.1824 s configures context and event doorbells, requests M0, and later submits a `0xd0`-byte BHIe vector table. Thirteen 16-byte entries match the tail after the BHI prefix. Linux MHI likewise requests M0 before the SBL work submits BHIe. Mode 5 uses the ath12k WCN7850 two-ring layout with both event rings on vector zero. The stock Android trace advertises four rings. The smaller two-ring configuration is an assumption for the IPCR-only experiment. [Linux MHI READY transition](https://github.com/torvalds/linux/blob/master/drivers/bus/mhi/host/pm.c) · [Linux MHI firmware loading](https://github.com/torvalds/linux/blob/master/drivers/bus/mhi/host/boot.c) · [ath12k channel and event ring configuration](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/ath/ath12k/mhi.c)
+
+The experiment checks the owner's shared UFS SMMU entry before mode 5 can submit DMA, then watches READY, SBL, M0, BHIe completion, and AMSS. It starts channels 20 and 21 and records the first received IPCR buffers during a bounded wait. Device-visible pages stay pinned when the fresh PCIe reset is the only proven way to revoke DMA ownership. See TEST.md for the owner procedure.
+
+### Round 5 local verification
+
+The 0.5.0.0 SYS was built as native ARM64. Inf2Cat completed with no errors or warnings and both the SYS and CAT were signed with the existing NX789J test certificate. The catalog CMS signature checks cryptographically. Windows trust-policy verification reports the lab root as untrusted on the build host. The MHI capture decoder passed a local test with one synthetic sample and one synthetic payload. No endpoint tests were run.
+
+| Packaged file | SHA-256 |
+| --- | --- |
+| nxpeach.sys | 0723D2C724E35F42E71F47ABB5BBDC64A5222665FC3968A00670AE44865FB0AE |
+| nxpeach.inf | 249FAD46BF16E0A4A5CCBA64698BDE214CAFEAA39342BC8A2B7211DF1F34FA96 |
+| nxpeach.cat | 85DF91B0472F4885969A15E29F178AD285D89AD5D9907F1D575FAE70CB4991A0 |
+
+## Round 6
+
+The endpoint reached AMSS and sent a QRTR HELLO, then asserted to RDDM within 20–40 ms even in a run that had issued no IPCR START. The PMK8550 GPIO3 change did not prevent that failure. Register diagnostics alone do not identify the assert reason.
+
+Version 0.6.0.0 prearms BHIE RX before BHI TX when MhiRddm=1. The stock 15-entry RX table and Peach DT size agree on a 7.5 MiB cap. The driver waits for natural EE 3 and matching RX completion, saves a local raw dump, and preserves the 0.5.1.0 owner BHI snapshot. The decoder treats a named Q6-SFR member as the first source for the reason and labels raw ASCII hits as candidates.
+
+See [ANDROID-DIFF.md](ANDROID-DIFF.md) and [ANDROID-ACTIONS.tsv](ANDROID-ACTIONS.tsv) for the trace comparison. Safe controls isolate RDDM prearm, the stock event-ring count and no-IPCR AMSS observation. A separate read-only option samples vendor MHI registers. The roles of BAR0 0xa34/0xa3c, exact RF/XO votes and post-AMSS platform handshake are still open. TEST.md contains the owner procedure.
+
+### Round 6 local verification
+
+The ARM64 build and Inf2Cat completed with no errors or warnings. The SYS and CAT CMS signatures verified against the existing NX789J test signer. Windows trust-policy verification reports the lab root as untrusted on this build host. Synthetic decoder cases covered a Q6-SFR record crossing a 512 KiB boundary, a truncated member, raw string matching, an overflowing declaration and an empty payload. The collector decoded a synthetic schema-6 registry report. The live assert reason remains pending the first owner-captured ramdump.
+
+| Packaged file | SHA-256 |
+| --- | --- |
+| nxpeach.sys | 9AF92291B0BD45CF65A6BF1659FAFBDA88A5855EDE71415103CB7A0B7F8EB737 |
+| nxpeach.inf | F33AEF87CFE8A24C8589812692F9EBD814B88EEF396FD6BE2E177C83898A3358 |
+| nxpeach.cat | 9EC413A03A8CF3430445BA137D4CB778E4DD3ECD1A09BD4D9DBE9E1EA0279C0A |
+
+## Round 7
+
+Mandatory RDDM RX prearm now covers both mission-mode diagnostics and WLFW. The owner's round-7 result showed no SYS_ERR for the entire 10-second test once RX vectors were registered and proved the first QRTR HELLO. Mode 6 continues with the active QRTR node, confirmed RX acknowledgement, bounded MHI rings, WLFW registration, capabilities, dynamic memory, REGDB/BDF, conditional AUX and the terminal ready indication. The first owner mode-6 test still needs to confirm service discovery and its actual QMI responses.
+
+WLFW TLV IDs, packing and download order were derived from the Qualcomm service definitions, ath12k and the local Peach reference patch. The stock Android MMIO capture shows the IPCR doorbells after AMSS, but does not contain its QMI data. The implementation uses a single QRTR peer, node 7. It saves the instance the endpoint actually announces and adopts that service's port after the HELLO exchange. The BDF selector uses the target-reported board ID; missing board data fails explicitly. The MHI address aperture covers transport buffers. The firmware-managed allocations use sub-4 GiB common buffers and the same verified SMMU domain.
+
+Peach patch 0078 uses firmware-directed PDC votes and TME-L before REGDB/BDF and has separate M3 and AUX loaders. Mode 6 logs the PDC TLV, can send an exact TME-L or M3 file if supplied, and uses the stock AUX v2 file when advertised. The available inventory has no verified TME-L or M3 assets. Reaching firmware ready on this phone remains unverified. [Qualcomm WLFW service definitions](https://android.googlesource.com/kernel/msm.git/+/7bbb67403d95f83d95e0ea464f972f247475d0d4/drivers/net/wireless/cnss_utils/wlan_firmware_service_v01.h) · [ath12k QMI client](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/ath/ath12k/qmi.c) · [Linux QRTR](https://github.com/torvalds/linux/tree/master/net/qrtr)
+
+[TEST.md](TEST.md) contains the owner procedure and stock asset hashes. [DATA-PATH.md](DATA-PATH.md) describes the next driver milestone.
+
+### Round 7 local verification
+
+The ARM64 build and Inf2Cat completed with no errors or warnings. The SYS and CAT CMS signatures verified against the NX789J test signer. Windows trust-policy verification reports the lab root as untrusted on the build host. A mock executed the WLFW implementation through HELLO and lookup, interleaved memory indications, capability parsing, REGDB, a two-segment BDF upload, AUX and FW_INIT_DONE. It also checked malformed QMI and an unsupported memory type. A synthetic registry report exercised the collector and all 66 stock firmware hashes matched TEST.md.
+
+| Packaged file | SHA-256 |
+| --- | --- |
+| nxpeach.sys | F0D85D019D7E1BB998472693AA12BE76123DFB5184520A3365896E2442FEFDBB |
+| nxpeach.inf | 0D3B13C767A8AFB4601F374FF1AF2F91F488C2177EC58150626C8D925D72F99D |
+| nxpeach.cat | 770E53F955D9B9CBB8234884C67DA49482A179344EA6C0F902174244A8C77CAB |
+
+## Round 8
+
+0.8.0.0 builds on the owner's 0.7.3.0 whitelist, full 32-bit MHI window and low transport DMA ceiling. The mode-6 client accepts one delayed allocation cycle and a firmware-proposed replacement layout, with independent WLFW address-ceiling and base-alignment options. Unpublished common buffers are freed on the first failure. Published buffers stay pinned with the existing stop rules.
+
+Both captures contain a twelve-entry RDDM table. Q6-SFR and the signed local AMSS ELF identify line 1073 as a nonzero return from the CALDB mapping helper. Both captures preserve the type-4 descriptors with unaligned high addresses. The helper body and the exact rejection condition are unavailable. The comparison and allocation evidence are in [WLFW-MEMORY.md](WLFW-MEMORY.md).
+
+Stock import manifests identify this platform's M3 input as phy_ucode20.elf, now preferred by the driver. The verified matching TME-L target file remains unavailable in the NX789J inventory. Target-cap PDC handling and the TME/M3/AUX downloads occur after successful memory negotiation in the Peach reference.
+
+### Round 8 local verification
+
+The ARM64 build and Inf2Cat completed with no errors or warnings. The SYS and CAT CMS signatures verified against the NX789J test signer, whose root is untrusted on the build host. The WLFW mock reached firmware ready in direct, allocation-triggered delay and forced-delay runs. It covered a replacement request arriving before the empty response ACK, the expected QMI failure with error zero, alignment padding and partial-allocation rollback. The collector decoded both memory attempts from a synthetic report. The RDDM decoder parsed both real dumps directly from the read-only capture paths. The adjusted allocation strategy has yet to run on the phone.
+
+| Packaged file | SHA-256 |
+| --- | --- |
+| nxpeach.sys | 77765613D72CFE6352FC9C2024441BE71563DD6454D8A4A2A89838D83C575575 |
+| nxpeach.inf | 6FA25F5EC73ADE5F8D8267829F2496F257025E2683DFCC99BD5D409D43567AE3 |
+| nxpeach.cat | E1626FFF281215E48B109A219DBC02EA4400F6D56E6BA09592D76244383C1DAE |
+
+## Round 9
+
+The owner's 0.8.0.2 fixes are the base for 0.9.0.0. Full 32-bit transport DMA restored IPCR channel 20 START, and the separately capped, 64 KiB-aligned WLFW allocation reached MEM_READY. With no board-info TLV the driver selects `bdwlan.eff`. The owner observed REGDB, BDF, M3 and AUX acceptance with healthy AMSS but no firmware-ready indication over 20 seconds. The stock TME-L ELF is now available and reproduces QMI result 1, error 0x53.
+
+The merged stock DT and the captured boot's DTBO 18 establish four S5F AOP messages. The boot app already programs the active RPMh rails. [PEACH-PDC.md](PEACH-PDC.md) specifies the static vote handoff in UEFI, the exact mailbox endpoint and bounded acknowledgement sequence. Windows leaves platform mailbox ownership with the boot firmware. TARGET_CAP returned no dynamic OL-CPR input. The first owner boot comparison will establish whether the static votes affect TME-L.
+
+Mode 6 keeps strict TME handling by default. Opt-in controls allow continuation after the exact hardware-restricted response, a QDSS v2 upload after AUX, CAL_DONE registration and a bounded longer wait. The collector reports original QMI result/error, outcome, registration status, calibration and QDSS indications and wait timing. [TEST.md](TEST.md#round-9-tme-l-and-firmware-ready) lists the controlled trials and asset hashes.
+
+The ARM64 build and Inf2Cat completed with no errors or warnings. The SYS and CAT CMS signatures verified against the NX789J test signer. The WLFW mock passed the existing memory cases, strict TME failure, continuation on exactly result 1/error 0x53, rejection of a different error when enabled, and two QDSS segments followed by FW_INIT_DONE. A synthetic report exercised the collector. The UEFI specification and FW_READY remain untested on the phone.
+
+| Packaged file | SHA-256 |
+| --- | --- |
+| nxpeach.sys | D8BD428D513FBFAC87D7C09CD97ED1651D88ADDF436216FD3EB7496F09A23A61 |
+| nxpeach.inf | 858AC5A1D6575A1D379DE0FBDC1B0499A85B5E4508C3B62F8B168A611C147BB1 |
+| nxpeach.cat | 1D07A28E7C1DA9181E1139F0ABCC3190FAD51EAA29A6AF7CF16EF392937803BD |

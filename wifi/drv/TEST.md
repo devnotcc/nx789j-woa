@@ -1,4 +1,4 @@
-# Owner runbook for Peach native MSI and first BHI
+# Owner runbook for Peach native MSI, BHI and MHI
 
 Use the normal Windows boot tile and the owner's verified `UsbHostPeachV2m.efi` (SHA-256 starts `36F91B70`), installed on the ESP as `\EFI\nx\UsbHost.efi`. The existing app and backups can stay in place for this round. Keep the owner's recovery method available independently of Windows networking. Never arm the old ITS or PMSI flags. The ITS control page caused WHEA `0x124`.
 
@@ -36,7 +36,7 @@ if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters') {
 pnputil /add-driver .\package\nxpeach.inf /install
 ```
 
-The expected public certificate SHA-1 thumbprint is `D26B8FAA9A354F93EE1273964E4D21ECB6747072`. Note the published `oemNN.inf` and verify that the installed driver is version `0.4.0.0`. The INF retains one native PCI MSI and the historical `LineGsiv=1` setting. The driver leaves the resource requirements intact. It binds only the PCI function.
+The expected public certificate SHA-1 thumbprint is `D26B8FAA9A354F93EE1273964E4D21ECB6747072`. Note the published `oemNN.inf` and verify that the installed driver is version `0.9.0.0`. The INF retains one native PCI MSI and the historical `LineGsiv=1` setting. The driver leaves the resource requirements intact. It binds only the PCI function.
 
 ## Arm the current platform
 
@@ -63,7 +63,7 @@ reg query HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters
 
 ## Run in order
 
-1. **Mode 0** verifies the package and the prior baseline. Require `Phase=memory-only`, `InterruptResources=1`, `PciMessageCount=1`, nonzero BAR0/BAR2 addresses, D0 and `SocVersion=0x40210200`. The message is granted but 0.4 does not connect it in this mode.
+1. **Mode 0** verifies the package and the prior baseline. Require `Phase=memory-only`, `InterruptResources=1`, `PciMessageCount=1`, nonzero BAR0/BAR2 addresses, D0 and `SocVersion=0x40210200`. The message is granted but the driver does not connect it in this mode.
 2. **Mode 3** connects the granted MSI in the PCI function. In Windows set `ImsiMode=3` and `BhiArm=0` as administrator, then arm both ESP flags and boot through the tile. A new device addition reads the mode.
 
    ```powershell
@@ -84,11 +84,12 @@ reg query HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters
    }
    $key = 'HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
    reg add $key /v BhiFirmwarePath /t REG_SZ /d $fw /f
+   reg add $key /v SmmuShare /t REG_DWORD /d 1 /f
    reg add $key /v ImsiMode /t REG_DWORD /d 4 /f
    reg add $key /v BhiArm /t REG_DWORD /d 1 /f
    ```
 
-   Arm both ESP flags and boot via the normal tile. Mode 4 first connects and checks MSI. Its worker consumes and flushes `BhiArm=0` before it opens the file. It requires D0, MEM+BME, a verified BHI offset and fresh PBL state. It logs the logical DMA address and prepared register readbacks, then submits once and polls for at most 2 s. This bound applies to the poll. A blocked hardware access can still hang or fault.
+   Arm both ESP flags and boot via the normal tile. Mode 4 first connects and checks MSI. Its worker consumes `BhiArm` and retries flushing the cleared value before opening the file. See `BhiArmFlushStatus` and `BhiArmFlushTries` if an early boot flush fails. It requires D0, MEM+BME, a verified BHI offset and fresh PBL state. It logs the logical DMA address and prepared register readbacks, then submits once and polls for at most 2 s. This bound applies to the poll. A blocked hardware access can still hang or fault.
 
 ## Capture and interpret
 
@@ -114,7 +115,7 @@ Send `registry.txt`, `bhi.txt` if present, `pnp.txt`, the table list and APIC/MC
 
 ## Stop and recover
 
-For a responsive completed test, stop the exact Peach devnode normally after taking the live snapshot. The driver joins the work item, then attempts an endpoint MHI soft reset with a 250 ms verification window. It restores prior BHI registers only after reset is verified, or if TXDB was never issued. PCI.sys and KMDF own MSI disconnect. The driver leaves the boot app's iMSI target and bank configuration alone.
+For a responsive completed test, stop the exact Peach devnode normally after taking the live snapshot. The driver joins the work item, then in mode 4 attempts an endpoint MHI soft reset with a 250 ms verification window. It restores prior BHI registers only after reset is verified, or if TXDB was never issued. PCI.sys and KMDF own MSI disconnect. The driver leaves the boot app's iMSI target and bank configuration alone.
 
 ```powershell
 pnputil /disable-device $ep[0].InstanceId
@@ -124,3 +125,239 @@ reg query HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters
 `BhiPhase=bhi-stopped` means the verified cleanup freed the buffer. `bhi-stop-buffer-retained` means the adapter and buffer stay pinned for the boot because reset or restoration could not be verified. `BhiTransferStatus` preserves the transfer result across the cleanup report. If cleanup is incomplete, or the host hangs/bugchecks, recover through the owner's known boot route with the experiment flags absent. Clear `BhiArm`, return to mode 0, and use a fresh `pcie-once` handoff to reset Peach before any new trial. If the devnode was disabled, re-enable the exact instance with `pnputil /enable-device` after a fresh v2m boot in mode 0. Avoid hot-restarting the devnode as a substitute for the hardware reset.
 
 To undo the package, boot via the existing tile without experiment flags, confirm the exact published `oemNN.inf` with `pnputil /enum-drivers`, and run `pnputil /delete-driver oemNN.inf /uninstall`. Clear any leftover `pcie-once` and `peach-v2m-once` files on the ESP. Restore older ESP content only if the owner needs to revert the boot app. Leave existing certificate trust and unrelated content alone.
+
+## Round 5 mission-mode experiment
+
+Keep the owner's working ESP app. The current workspace copy of UsbHostPeachV2m.efi has SHA-256 98776B6A49F1FC9B2E138D410723A80724997CD4E3732E0BCD710E924326321C. The shorter hash above identifies the earlier v2m build.
+
+Copy only `..\fw\peach\amss20.bin` to `C:\peach-stage1\fw\amss20.bin`. It must be 6,869,056 bytes with SHA-256 `2453ABD681C65D829E977C36526C7C501B5F6ECE2A268B5B10A1B555781E3C85`. Use the mode 4 hash check above. The first `0x80000` bytes go through BHI. The next 6,344,768 bytes go through BHIe as twelve `0x80000` segments and one `0xd040` segment.
+
+```powershell
+$key = 'HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
+reg add $key /v BhiFirmwarePath /t REG_SZ /d 'C:\peach-stage1\fw\amss20.bin' /f
+reg add $key /v SmmuShare /t REG_DWORD /d 1 /f
+reg add $key /v ImsiMode /t REG_DWORD /d 5 /f
+reg add $key /v BhiArm /t REG_DWORD /d 1 /f
+```
+
+Arm `pcie-once` and `peach-v2m-once` as above, then boot through the normal tile. Require one MSI, PnP Problem 0 and `SmmuVerified=1`. Allow a minute after device start before capturing if Windows remains responsive. For an unarmed start, set `BhiArm=0`. Mode 5 still checks the MSI and SMMU setup.
+
+Run the collector with a unique output directory such as `v2m-mode5-run1`. Save `mhi.txt` alongside the other captures before stopping the devnode. Check `MhiReportTime` against the test boot. An older MHI report may remain when the current test stops before image staging.
+
+| Observation | Interpretation |
+| --- | --- |
+| `BhiPhase=mhi-smmu-unverified` | Mode 5 skipped DMA. Check `SmmuShare=1`, the shared entry for both SIDs, the UFS template and `SmmuGfsr`. `SmmuResult=4` means the MMU-500 geometry, mode, UFS context bank or fault state differed from the tested baseline. |
+| `mhi-image-staged` with a failed BHI phase | Host common buffers were staged. Consult `BhiPhase` and the BHI snapshots for the first transfer. |
+| `mhi-wait-ready`, `mhi-wait-sbl` or `mhi-wait-m0` with a failure | Inspect EE, READY, RESET and state in `mhi.txt`. A `mhi-request-m0` failure can also indicate incorrect doorbell offsets or invalid context-register readback. |
+| `mhi-wait-bhie` with a failure | Compare BHIE status low 30 bits with `MhiSequence`. For that sequence, upper bits `2` mean transfer complete and `3` means error. Inspect PCIe or SMMU faults if reads become all ones. |
+| `mhi-wait-amss` with a failure | BHIe completed. Check whether EE reached AMSS `2` and MHISTATUS reached M0 `0x200` with SYS_ERR clear. |
+| `mhi-open-ipcr20` or `mhi-open-ipcr21` with a failure | Check `MhiLastCommandCode` and the event and ISR counts. Command completion code `1` is success. |
+| `mhi-ipcr-received` | Both START commands completed. `mhi.txt` contains up to four IPCR RX buffers as hex with completion codes. Code `3` marks an overflow, so that buffer may be truncated. |
+| `mhi-ipcr-no-packet` | Both START commands completed and eight RX buffers were posted. No payload arrived during the 10-second receive window. This probe sends no QRTR requests. |
+
+The sample columns contain stage, elapsed milliseconds since BHI success, MHICTRL, MHISTATUS, EE, BHIE TX status and ISR count. Stages 1 through 8 are READY, SBL, M0, BHIe, AMSS, IPCR 20, IPCR 21 and IPCR RX. A phase with zero status can be a breadcrumb written immediately before work.
+
+In mode 5, a normal stop joins the worker and releases allocations that never became visible to the device. Once BHI is submitted, its buffer stays pinned for the boot. `MhiDmaPinned=1` indicates that the MHI context and ring pages also stay pinned. Use a fresh `pcie-once` handoff for the next trial. The boot-scoped SMMU entry stays in place while the endpoint may still own DMA buffers.
+
+## Round 6 RDDM capture and comparison (historical 0.6.0.0)
+
+Install test-signed `0.6.0.0` with the package steps above. Use the same `amss20.bin`, one-shot v2m boot app, `SmmuShare=1` and mode 5. On the owner test system use a real local folder at `C:\peach-stage1` and move any prior `rddm.bin` into its capture folder before the next run. The driver creates a new file and reports a collision if one already exists.
+
+Start with baseline rings, normal IPCR, and RDDM on. Set the options before arming a fresh run:
+
+```powershell
+$key = 'HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
+reg add $key /v ImsiMode /t REG_DWORD /d 5 /f
+reg add $key /v SmmuShare /t REG_DWORD /d 1 /f
+reg add $key /v BhiFirmwarePath /t REG_SZ /d 'C:\peach-stage1\fw\amss20.bin' /f
+reg add $key /v MhiRddm /t REG_DWORD /d 1 /f
+reg add $key /v MhiStockEvents /t REG_DWORD /d 0 /f
+reg add $key /v MhiSkipIpcr /t REG_DWORD /d 0 /f
+reg add $key /v MhiReadMisc /t REG_DWORD /d 0 /f
+reg add $key /v BhiArm /t REG_DWORD /d 1 /f
+```
+
+Arm `pcie-once` and `peach-v2m-once` and use the normal boot tile as above. Leave the prior sleep-clock condition fixed across trials. One at a time, change `MhiStockEvents` to 1 (four advertised rings, three posted), or `MhiSkipIpcr` to 1 (watch AMSS for one second without START). Keep `MhiRddm=1` on comparison runs. Use `MhiReadMisc=1` separately for the read-only register snapshot. All four switches default to off when absent or zero. The observer uses MHI sample stage 9.
+
+After the run, capture `registry.txt`, `mhi.txt`, `bhi.txt`, the UEFI log and any new `rddm.bin`. The collector includes the owner's full `MhiBhiAtEnd` report in `mhi.txt` and prints RX status separately from BHIe TX status. Compare the report time, AMSS-to-RDDM interval and assert text across trials. Use the build host's copy of the decoder against the saved dump:
+
+```powershell
+python -B .\decode_rddm.py .\captures\<run>\rddm.bin
+```
+
+The on-disk format is the raw concatenation of the BHIE RX data segments, equivalent to the RDDM payload in an ath12k coredump. A recognized Qualcomm table limits the output to its declared total up to 7,864,320 bytes. An unknown table preserves the entire buffer, including unused zero padding. The decoder prioritizes `Q6-SFR.bin` and other named crash members. ASCII matches elsewhere are candidate clues and may be firmware format strings. A binary-only PC needs a documented register context or matching symbols.
+
+| Capture state | Interpretation |
+| --- | --- |
+| `rddm-allocation-failed` or `rddm-arm-failed` | No complete RX setup. Check pool/DMA allocation and the fresh-PBL/BHIE register layout. BHI TX is skipped if an enabled RX setup fails. |
+| `rddm-not-observed` | Collection did not observe a natural EE 3. Check MHI phase and whether AMSS was reached. The driver did not force RDDM. |
+| `rddm-rx-timeout` | EE 3 was seen but no matching completion within 15 s. Compare the low 30 bits of `MhiRddmRxStatus` with `MhiRddmSequence`. |
+| `rddm-rx-error` or `rddm-link-lost` | RX status returned error for the armed sequence or BAR access was lost. Check PCIe/SMMU logs. |
+| `rddm-file-failed` | RX completed and disk export failed. Check `MhiRddmNtStatus` and `MhiRddmBytesWritten`. `0xc0000035` means the previous file is still present. A nonzero short byte count is a partial capture. |
+| `rddm-saved` | The RX transfer completed and the local file was flushed. Use the decoder and compare `MhiRddmBytesWritten`, declared and capacity sizes. |
+| `MhiRddmHeaderValid=0` with `rddm-saved` | The observed header did not match the known table shape. The bounded raw dump was retained for ASCII or manual analysis. |
+
+If stopping during a capture, wait for the owner collector to record the latest phase where practical. The worker checks stop requests during EE/RX waits and between file writes. RDDM vectors and payload buffers stay pinned for the boot after publication, even if the transfer fails, because the endpoint may still hold their addresses. Use the fresh `pcie-once` recovery procedure above for later trials. Reset the experiment flags to zero when returning to the baseline.
+
+## Round 7 QRTR and WLFW (base procedure)
+
+Install the ARM64 test package. Use the same fresh PCIe/v2m handoff and the owner boot app with PMK8550 GPIO3 sleep clock enabled. RDDM RX registration is now mandatory in modes 5 and 6. The driver arms the stock 15-entry RX vector before BHI TX, and an arm failure stops the run before that doorbell. The former `MhiRddm` value has no effect in this package. Mode 5 remains the receive-only IPCR baseline. Mode 4 is the SBL-only probe.
+
+Copy the stock `amss20.bin`, `regdb.bin` and `aux_ucode20.elf` to `C:\peach-stage1\fw\`. For the first run, copy the stock `bdwlan.e*` set too, because TARGET_CAP provides the first board ID. Keep the original file names. An ID in `0x00–0xff` selects `bdwlan.e%02x`, for example `0x0a → bdwlan.e0a`. A two-byte ID follows the Qualcomm `bdwlan%02x.e%02x` convention, with the high byte before the period. There are no such files in this stock inventory. The reported `0xff` selects the explicitly named `bdwlan.eff` from this set. The separate `bdwlan.elf` has different contents. A missing file stops at `wlfw-board` and leaves the exact selected path in `QmiBoardPath`.
+
+`regdb.bin` is sent using the ath12k REGDB-before-BDF sequence. `aux_ucode20.elf` is sent verbatim only when TARGET_CAP advertises AUX capability bit 2. Use the Round 8 stock PHY/M3 and TME-L file names below. The package logs the asset selected or its absence. It captures the target's open-loop CPR/PDC TLV and does not apply its platform power requests. The external Peach reference uses PDC votes and TME-L before REGDB/BDF, so an asset or platform requirement can still block the handshake.
+
+```powershell
+$key = 'HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
+$fw = 'C:\peach-stage1\fw\amss20.bin'
+reg add $key /v BhiFirmwarePath /t REG_SZ /d $fw /f
+reg add $key /v ImsiMode /t REG_DWORD /d 6 /f
+reg add $key /v SmmuShare /t REG_DWORD /d 1 /f
+reg add $key /v MhiStockEvents /t REG_DWORD /d 0 /f
+reg add $key /v MhiReadMisc /t REG_DWORD /d 0 /f
+reg add $key /v BhiArm /t REG_DWORD /d 1 /f
+```
+
+Arm `pcie-once` and `peach-v2m-once` as in the main runbook and perform the fresh owner boot. Expect one native MSI, PnP Problem 0 and `SmmuVerified=1`. Use a unique collector folder and compare `QmiReportTime` with the current boot. Save `qmi.txt`, `mhi.txt`, `bhi.txt`, `registry.txt`, and a new `rddm.bin` if produced. Move any existing dump before starting a new run.
+
+Mode 6 uses node 1, client port `0x4000`, and WLFW v1 on node 7. It replies to HELLO and sends NEW_LOOKUP for service `0x45`/instance 1. It matches the advertised QMI port, handles peer and client removal, and acknowledges confirmed RX. The QMI log records every client message during the attempt, with direction, time, type, message and transaction IDs, result/error, a set of TLV tags and the first 48 TLV bytes. Target-cap values and each requested DMA size/type/address are in separate registry fields. Unrelated QRTR ports do not enter the WLFW log.
+
+| Phase or result | Interpretation |
+| --- | --- |
+| `bhi-rddm-arm-failed` | No BHI TX. Inspect the RDDM RX register readback and the BHI/RDDM reports. |
+| `qrtr-discovery` | Check `QmiQrtrHello`, QRTR RX/TX counts and the last control command. Discovery requires HELLO and a WLFW NEW_SERVER on the proven link. |
+| `wlfw-ind-register` or `wlfw-host-cap` | Inspect the QMI result/error and whether the transport completed. Registration response may contain a firmware status TLV. |
+| `wlfw-wait-memory-request` or `wlfw-respond-memory` | Check `0x35/0x36` in `qmi.txt`. Dynamic host memory is limited to 52 segments and 64 MiB total, rounded to pages. Requests for secure subregions, a fixed/unsupported type or invalid bounds are rejected. |
+| `wlfw-wait-memory-ready` or `wlfw-target-cap` | Check for `0x37` and the `0x24` response. Target capability includes chip, board, SoC, version and optionally PDC metadata. |
+| `wlfw-tme`, `wlfw-regdb`, `wlfw-board`, `wlfw-m3` or `wlfw-aux` | Check the selected file, its accepted byte count or per-asset status, and the last response result/error. Error `0x53` has been associated with TME power restrictions in the Peach reference. Missing M3/TME files are logged even if the worker advances. |
+| `wlfw-wait-ready` | Expected asset transfers returned without error but no terminal indication arrived. Compare `QmiTmeStatus`, `QmiM3Status`, `QmiAuxStatus`, `QmiOlCprBytes` and the last QMI messages before changing another setting. |
+| `wlfw-ready` and `MhiPhase=mhi-wlfw-ready` | The run accepted FW_READY `0x21` or FW_INIT_DONE `0x38` after completing the applicable download flow. WLAN mode and the data path remain outside this run. |
+
+A TX doorbell has a 3 s completion window. Discovery and each request/response have a 10 s bound, the final indication has up to 20 s, and the WLFW protocol run has a 120 s total budget. A normal stop starts no new transfers. If a TX descriptor is already outstanding, the driver can observe its consumption for up to 250 ms. All published transport and QMI DMA stays pinned until a fresh PCIe boot even when the last transaction failed or was cancelled. This experiment uses the existing UFS context bank share for device DMA. Use a fresh handoff for each new attempt.
+
+### Round 7 stock firmware SHA-256
+
+Match the exact selected file in this inventory. The driver checks firmware type and size bounds where applicable. These hashes are for the owner's file verification.
+
+| File | SHA-256 |
+| --- | --- |
+| `amss20.bin` | `2453ABD681C65D829E977C36526C7C501B5F6ECE2A268B5B10A1B555781E3C85` |
+| `regdb.bin` | `C774AF903051E7AF845435352FDB2EC6158835C4C95FD9323BE22658971FFC6F` |
+| `aux_ucode20.elf` | `E53B9B142A6A0C5CCA73DE046DA7C2D8B59A21CEEC993222C0C59033F78DD69C` |
+| `bdwlan.e01` | `7C3E278E879B08446BD401059CCB03D3D5C319D938BB43672955EEFCA0EC765F` |
+| `bdwlan.e02` | `C6EB01E6918266088F20596268774BC788018546F3C50F56BEF6A0494F40F5BA` |
+| `bdwlan.e03` | `4EA5A292DF08CCB15BBB5803A03B674DA8BFD46F5B6C7A27E6931FFBCB874A5A` |
+| `bdwlan.e04` | `9AE5380135756B2030AB0EF5F11865FBD62718A9D82AC7D432D7D7C54B3E9D40` |
+| `bdwlan.e05` | `37D1CE79055BF87C55F175FED4967D1176EE98A8E111B0A771E79E1FF5D31943` |
+| `bdwlan.e06` | `CEDDD82B9BFAF8021142D064D7AD4D0A72DB4E4BF0E739148E4265AA0BFBE5C3` |
+| `bdwlan.e07` | `F0AF1F45D5C4163133627BE6502944E09E38228FDD09C4AD07B8ED17E4764222` |
+| `bdwlan.e09` | `09D5A8E4108D1217BAA28375A9AD0B8FB05202826ECB9B0E3885B54FF127AA0F` |
+| `bdwlan.e0a` | `A48151F23131F86B710BD672BC8105E4E13D8AFF6EA329B6AAB646D4DD13A550` |
+| `bdwlan.e0b` | `384F6A5D24E5561328DC652874FB598312A6F9C8DCAC7826FEA0C6F24DA5E394` |
+| `bdwlan.e0c` | `AD887E409BFAA5B8CA18BAFF32049184B4722CB909272453217066D094BFD153` |
+| `bdwlan.e0d` | `BF95E6120A8E2F81FBF748532EC45AD5AF443E7025E9942FE3EF3CA9ADE8C395` |
+| `bdwlan.e0e` | `4C3CC4A7DCF2CD10746B0F65D8D9501567F418CD378C7C734326BFFD89CC3462` |
+| `bdwlan.e0f` | `144D0592CF481391DC0B63D066E6B33BF0ED38856127C0B7C54A1AF9645BF187` |
+| `bdwlan.e10` | `3A99FFA74D70F3576ECD90F0F9E7869A36A61D4CB791FBC738C3A58451D7EF22` |
+| `bdwlan.e11` | `DD5925CE56AAFBB83EC32FE20EC347B7E7F40DA11443F54989F0AEB890E27D5D` |
+| `bdwlan.e12` | `5CA674AA135B98E3303E36FAAA49D0183DA26132E9A7F5BA8953FFBE3D29DCF7` |
+| `bdwlan.e13` | `5FED55A4A5BA5C03C8734151177A93BFB8707897D9CCBE39503307A20D911EF7` |
+| `bdwlan.e14` | `9A4CA4263E25C5B793B3AFDFCB6C10DCC4B004EFF8E134A1939933364C22D5FD` |
+| `bdwlan.e15` | `E983CEF3E23AD248256927D22B21A532F88CEA3E194453355CAE794DD0873F4D` |
+| `bdwlan.e16` | `F0953C9C0F7F996E8C67A8B6BC0869408AE8CA219C194BAAF9DF6002EB8BDCE2` |
+| `bdwlan.e17` | `207A370968FF6B14910189FC46356471ED379558FB2B5B7079BB2308A7C10ACC` |
+| `bdwlan.e18` | `14E664157B2E5AE3548279908E5B2FF5D1EF973AE65119783DF427FC8AC72EAB` |
+| `bdwlan.e19` | `C4D0DFCDFF18E9D9726E76D8EAEEA28370F362EF5D147E23DFCEC2ACDD0F3345` |
+| `bdwlan.e1a` | `7953C40314AF2F36D609490E438DCD5A37723DC226046CA328ACDAD6F95563B2` |
+| `bdwlan.e1b` | `2DCE0A7AD51A3557FDDC18C3F3D6CBDA757D96155D66B90B6AF4A2F4E600B71C` |
+| `bdwlan.e1c` | `C1113227F80B395BCB6336CE455D0E2E81843BAD2A9275E99ED06B1BBC64EC01` |
+| `bdwlan.e1d` | `6AC728E1C5FC8F7FD15B3B1444FBA6347E8563C22EC8C917E9A18ED4D05FCEA9` |
+| `bdwlan.e1e` | `0F6883A5630864A8BA76A55407E835E6E64524734051627B2B03C0D1D699EEF7` |
+| `bdwlan.e1f` | `54B1C941CACA84DF4EF383AD38C799DEF4D4E943D3F4AED5DADE35B3EBC0976E` |
+| `bdwlan.e20` | `10041B422F9F42BEC42FC589D21B993CE8A459E463E3739246A3A27D99494AA2` |
+| `bdwlan.e21` | `3F97839DB8C38BCA9A0ACE0F02CDC1BF3465DC8D2347DDBBB60916FCD4006BBD` |
+| `bdwlan.e22` | `0E4018D061055FCE113ED550231D96ABEF0372FC2BDC7DD09815256E2F37CD0D` |
+| `bdwlan.e23` | `B9C608C002D2BD9590867E120E6CB375BA65C199B6EF19E579992C954DC41889` |
+| `bdwlan.e24` | `FD3F21D2A6FD1724E505D339E5C1CA768A108D9C6CA1F86D8A8CD85A587E7D97` |
+| `bdwlan.e25` | `39E67312F385C6561413590C0FF4C7C9BD195EB6EA37CC76AC02A6EEAF02DDEB` |
+| `bdwlan.e26` | `416AB974F9DBA9E783C501C48F03B06BBF87F4FFD9B02724AF723F31185A6B5D` |
+| `bdwlan.e27` | `9950285E39E87EDB00F405BF567C33CD76D174B0BE97E4E0CC6D9500BACC6FAE` |
+| `bdwlan.e29` | `EC7DDCCC5C0B24B0ECB905BA9A2A1734AF99286A319061D857134C31CC3DF1E5` |
+| `bdwlan.e2a` | `20DDB3A7874E27ECADF601B9DAC2235662AEDC18EC93EAC020C0820C77D9B566` |
+| `bdwlan.e2b` | `AFBDDFCFEB3B489607A53BEE293241F184FB8050878C88E128E2395DA83A87A6` |
+| `bdwlan.e2c` | `79A43C4ADF4BABAFCC8626037BB1ACEA1828539AB57DD2538A87B96F5AFE4744` |
+| `bdwlan.e2d` | `BE6D32362F8DDD61CEDE92A689E3CD8B71848EA550D3C1BF08B181B32AFECDAA` |
+| `bdwlan.e2e` | `76F3F0CC0F44AA7CFDE778E006161B073FB5CEDBE57144F9C51F02BF3801CBD0` |
+| `bdwlan.e2f` | `BE8C54DB8EEA10DB5887B23C354C4F527017EC119322D0FBBE5684DD86342388` |
+| `bdwlan.e30` | `192AA5D9D6076EB5855BF27ED95829A54DF102C26B73E90F3DE239B08857ED6B` |
+| `bdwlan.e31` | `450B20CD82EA22A08EA7C6E79407B031CA9EEC5866682C6018996D7B6B1EB292` |
+| `bdwlan.e32` | `F3FA759103484762F3F91411102FBA395DC558240F81D63708D9AB14D41BEEBC` |
+| `bdwlan.e33` | `02763971FBA5B6BADD90E6FBF54E3520561EF499ACE829F9BE007D6274AECAE2` |
+| `bdwlan.e34` | `D2641830D4A444D51275E7D61086917608AF4A2A2A2BBDEE0A4D8B0AA82C1FCB` |
+| `bdwlan.e35` | `FBAC4A908ED9E265999CA2CC82DE47E08A3633967BC774D33199FABBAF5CC314` |
+| `bdwlan.e36` | `4ECD438DD83EC8A4F9D0A11CF088D4A246173735EF31F2895E757D37EE381EC3` |
+| `bdwlan.e37` | `60351F9861ABA850F216107493EFAE5FEBCCA2C172D0CA46F3E67209856B254D` |
+| `bdwlan.e38` | `E9A14300EA21329091209183E848822E250953FBD3D65211168FEF954EDE299A` |
+| `bdwlan.e39` | `A0D6B35400CA6B94DC03F2FBA9BC0D91846977E67C26E4A77E43CF345D333ED6` |
+| `bdwlan.e3a` | `EFFD3A9E1EBA2FED900A8F55868876DB22FACDF3B35DEEE825C1475CE94E2C3A` |
+| `bdwlan.e3b` | `E18603FC91CFCFD66BE8A9495625C81FA797EA6A9B54998DEDA004852CAE267A` |
+| `bdwlan.e3c` | `00B4634E8DAF48D698860E75E803596A2F25C3D6C2708940EC8BBDADCED44908` |
+| `bdwlan.e3d` | `0E62C13461761124D10A796EEE615B7E586AEB0CCAC98057C7975FF3AC3F277F` |
+| `bdwlan.e3e` | `3585C3457FA8AA95C943111858E7D1B23B6716206044406CBE38329799AA5CE7` |
+| `bdwlan.e3f` | `AD147E63FB7118B1C87F89D7FF1ED040D2176034CBE22A0D006161D88F56B05C` |
+| `bdwlan.e40` | `18132DF040970AB66C8935926E988E9DD68C90742A3421557F353264D05F19EC` |
+| `bdwlan.eff` | `289A21AEB9A8FA0727DE375B02785E1840E77E241E3353C05E02C8A9193B09B5` |
+
+## Round 8 WLFW memory run
+
+Follow the Round 7 mode-6 firmware and one-shot boot steps. Add the stock NX789J `phy_ucode20.elf` to `C:\peach-stage1\fw\` for the M3 request after target capability and BDF. Its SHA-256 is `4F6FCC71B65C40AAA5BC1FE0F69E607A5B45F0C5184C5B2358CA96BF94D533C7`. The driver also accepts the prior `m3.bin` alias if the stock filename is absent. The Round 9 instructions below identify the TME-L file obtained later.
+
+Use the 64 KiB alignment default and the owner's lower ceiling first. Set the experimental options alongside the mode-6 registry values before arming:
+
+```powershell
+$key = 'HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
+reg add $key /v ImsiMode /t REG_DWORD /d 6 /f
+reg add $key /v SmmuShare /t REG_DWORD /d 1 /f
+reg add $key /v QmiMemMax /t REG_DWORD /d 0xafffffff /f
+reg add $key /v QmiMemAlign /t REG_DWORD /d 0x10000 /f
+reg add $key /v QmiForceDelayed /t REG_DWORD /d 0 /f
+reg add $key /v BhiArm /t REG_DWORD /d 1 /f
+```
+
+Arm the usual fresh boot flags and retain all three text reports, the registry export and a new RDDM dump if present. A first allocation shortage triggers one empty `0x36` automatically. `QmiForceDelayed=1` requests that same fallback without first trying the original allocations. If comparing the address ceiling, change only `QmiMemMax` to `0xffffffff` on a fresh trial. It allows higher addresses for the WLFW memory response. Compare the actual DMA addresses before interpreting that trial. `QmiMemAlign=0x1000` restores the earlier page alignment for a separate experiment. The owner restored full 32-bit allocation for MHI transport, images and RDDM in 0.8.0.1 after channel 20 START timed out under the lower cap. `QmiMemMax` applies only to buffers advertised in the WLFW memory response.
+
+| Phase or result | Interpretation |
+| --- | --- |
+| `wlfw-memory-options` with a failure | An option is unreadable or has an invalid value. Allowed ceilings are `0xafffffff`/`0xffffffff`, alignments `0x1000`/`0x10000` and forced delay `0`/`1`. |
+| `wlfw-delay-memory` | Inspect the empty `0x36` request, its return result/error, and the snapshot of attempt 1. A failure result with error zero is accepted only for the empty response. |
+| `wlfw-wait-memory-retry` | Empty response was accepted. The driver waits up to 10 seconds for a fresh `0x35`. A timeout here means the smaller-chunk request was not observed. |
+| `wlfw-respond-memory-retry` | Compare firmware-supplied type/size lists in attempts 1 and 2. A second allocation failure sends no third response. Candidate addresses on failed attempts were never published. |
+| `QmiMemoryPublished=1` followed by RDDM | A nonempty reply may have reached the device. Check `qmi.txt` for its serialized message and compare the CALDB/type-4 addresses with the new decoded SFR. |
+| `wlfw-target-cap` or later | MEM_READY arrived. Check the subsequent QMI result and the stock M3/TME/AUX paths independently. |
+
+Both existing real dumps now decode as twelve-member RDDM tables. [WLFW-MEMORY.md](WLFW-MEMORY.md) identifies the CALDB mapping check and records the relevant assumptions. The source of a failed mapping still needs a controlled address/alignment comparison.
+
+## Round 9 TME-L and firmware ready
+
+Use the signed 0.9.0.0 package, mode 6 with one native MSI, and the same memory options as the successful owner 0.8.0.2 run. Keep the existing stock REGDB, `bdwlan.eff`, M3 and AUX. Stage the verified TME-L file in `C:\peach-stage1\fw\` for every comparison below. Stage the QDSS v2 file there for the QDSS trial. These assets come from `wifi/fw/peach`.
+
+| Asset | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `tmel_peach_20.elf` | 55016 | `978CB036E8CC81FD2D4ADEF1E3415ED3917AC220E136EF5C3BA45D2FDA22BBBE` |
+| `qdss_trace_config_v2.cfg` | 6241 | `17A855FF76656F3F8EA2571E2523A52A20D0CE036F42BD5728DCAE49425AD889` |
+
+Use fresh owner-controlled boots with the usual one-shot PCIe/MSI/arm steps and retain orthogonal test settings. These round-nine registry options go in the same service Parameters key as `ImsiMode`.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `QmiTmeContinue53` | `0` | Set to `1` to continue only on a matching TME response with result 1 and error `0x53`. |
+| `QmiQdssConfig` | `0` | Set to `1` to send the stock v2 QDSS config in two segments after AUX. Asset or transfer failure terminates at `wlfw-qdss-config`. |
+| `QmiCalIndications` | `0` | Set to `1` to add CAL_DONE TLV `0x1b` to IND_REGISTER. This switch collects indications. |
+| `QmiReadyWaitMs` | `20000` | Decimal range 20000–60000 for the post-asset wait, within the existing 120 s total WLFW budget. |
+
+1. Reproduce the strict baseline with the three diagnostic switches off and the stock TME-L file present.
+2. With the same settings, try the owner's UEFI PDC one-shot from [PEACH-PDC.md](PEACH-PDC.md). Use the boot log to confirm all four AOP messages were consumed before comparing the TME response. A boot without four valid acknowledgements cannot establish the vote effect.
+3. If the strict run still gets `0x53`, repeat with only `QmiTmeContinue53=1` changed. Check whether REGDB/BDF/M3/AUX complete and whether a terminal indication follows.
+4. If the terminal indications are still absent, change only `QmiQdssConfig` first. If QDSS receives two ACKs and firmware still waits, test the CAL_DONE registration and longer ready wait in separate runs. Use the same boot PDC setting for each pair being compared.
+
+Retain `qmi.txt`, `mhi.txt`, `bhi.txt`, the registry capture, UEFI PDC results and any new RDDM. `QmiTmeOutcome` values are 0 not reached, 1 asset missing, 2 accepted, 3 failed, and 4 restricted response followed by continuation. Raw result/error `0xffffffff` means no matched result was available. For the QDSS v2 file expect 6144 and 97 accepted bytes in its two ACKed segments, for 6241 total. In `qmi.txt` compare the registration status with actual indication frames. `wlfw-ready` requires `0x21` or `0x38` on the wire. `wlfw-wait-ready` with MHI still in AMSS means the host observed neither indication before its deadline.

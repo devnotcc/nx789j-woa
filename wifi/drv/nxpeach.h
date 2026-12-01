@@ -4,7 +4,20 @@
 #include <ntddk.h>
 #include <wdf.h>
 
-enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4 };
+enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4, PeachMhi = 5, PeachWlfw = 6 };
+
+#define PEACH_SBL_BYTES 0x80000UL
+#define PEACH_FW_BYTES  6869056UL
+
+typedef struct _PEACH_MHI_CONTEXT PEACH_MHI_CONTEXT;
+
+typedef struct {
+    PVOID Va;
+    PHYSICAL_ADDRESS Logical;
+    ULONG Size;
+} PEACH_DMA;
+
+#define PEACH_IPCR_BYTES 8192
 
 typedef struct {
     ULONG MhiLength, MhiCtrl, MhiStatus, BhiOffset, BhieOffset;
@@ -39,6 +52,7 @@ typedef struct {
     ULONG DbiId, DbiAddressLo, DbiAddressHi, DbiEnable, DbiMask, DbiStatus;
     volatile LONG IsrArmed, IsrCount, IsrAckCount, LastIsrStatus, LastIsrReadback;
     PEACH_BHI_CONTEXT Bhi;
+    PEACH_MHI_CONTEXT *Mhi;
 } PEACH_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PEACH_DEVICE, PeachGet)
@@ -52,5 +66,17 @@ VOID PeachBhiJoin(PEACH_BHI_CONTEXT *b);
 VOID PeachBhiStop(WDFDEVICE Device, BOOLEAN HardwareAvailable);
 VOID PeachBhiRelease(WDFDEVICE Device);
 EVT_WDF_WORKITEM PeachBhiWorker;
+NTSTATUS PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware);
+NTSTATUS PeachMhiArmRddm(PEACH_DEVICE *p);
+VOID PeachMhiRun(WDFDEVICE Device);
+VOID PeachMhiCollectRddm(PEACH_DEVICE *p);
+VOID PeachMhiCleanup(PEACH_DEVICE *p);
+NTSTATUS PeachAllocateDma(PEACH_DEVICE *p, PEACH_DMA *Dma, ULONG Size);
+NTSTATUS PeachAllocateDmaCapped(PEACH_DEVICE *p, PEACH_DMA *Dma, ULONG Size, ULONG Maximum);
+VOID PeachFreeDma(PEACH_DEVICE *p, PEACH_DMA *Dma);
+BOOLEAN PeachMhiStopped(PEACH_DEVICE *p);
+NTSTATUS PeachIpcrSend(PEACH_DEVICE *p, const UCHAR *Data, ULONG Size, ULONGLONG Deadline);
+NTSTATUS PeachIpcrReceive(PEACH_DEVICE *p, UCHAR *Data, ULONG *Size, ULONGLONG Deadline);
+NTSTATUS PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key);
 
 #endif

@@ -8,7 +8,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
 > Nothing here is supported. Never flash XBL/ABL/TZ/HYP/modem or any anti-rollback image: the ARB fuse is one-way.
 
-## Status (2026-12-01)
+## Status (2026-12-01, evening)
 
 | Area | State |
 | --- | --- |
@@ -17,7 +17,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | USB | host mode set up by the UEFI boot app: USB keyboard/mouse/hub work in Windows |
 | Network / remote control | USB tethering (RNDIS) from another phone; OpenSSH for remote work |
 | CPU frequency | raised to ~2.75 GHz by a UEFI app (`CpuFreq`); no OS-side DVFS yet |
-| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`) | link up from UEFI, **MSI and DMA proven under Windows**, first firmware stage (BHI) loads — MHI/WLAN driver in progress |
+| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS) and the firmware reports **FW_INIT_DONE**. Copy engines/WMI and the Windows network driver are next |
 | GPU (Adreno 830) | research only (`gpu/RESEARCH.md`) |
 | Audio, battery/charging (ADSP), sensors, display controller, camera, modem | not started |
 
@@ -45,6 +45,10 @@ bootloader and every anti-rollback-bearing image stay untouched.
 - **DMA without an IORT.** The booted ACPI has no IORT, so Windows never programs the apps SMMU and DMA adapters return
   physical addresses. Firmware leaves `sCR0.USFCFG=1` (unmatched streams fault) and only a few stream entries. The
   driver adds one SMR for the PCIe0 SIDs (0x1400/0x1401) that shares the UFS context bank (identity for HLOS RAM).
+- **Wi-Fi firmware quirks found so far.** Peach asserts ~30 ms after mission mode unless an RDDM (ramdump) buffer is
+  registered before BHI; it needs the PMIC 32 kHz sleep clock (PMK8550 GPIO3 func1); QMI host memory must be 64 KiB
+  aligned below 0xB0000000; no board-info TLV means board id 0xFF (`bdwlan.eff`); TME-L answers 0x53 (continue, as stock
+  CNSS does); FW_INIT_DONE only arrives after the QDSS v2 trace config is sent.
 - **One-shot experiments.** Risky features only run when a flag file exists on the ESP (`\EFI\nx\pcie-once`,
   `peach-v2m-once`, `smmu-once`, `stay`); the boot app deletes it before acting, so a hang never repeats.
 
