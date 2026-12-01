@@ -147,7 +147,7 @@ ReadMode(WDFDRIVER Driver)
         status = WdfRegistryQueryULong(key, &name, &mode);
         WdfRegistryClose(key);
     }
-    return NT_SUCCESS(status) && mode >= PeachMsi && mode <= PeachWlfw ? mode : PeachMemoryOnly;
+    return NT_SUCCESS(status) && mode >= PeachMsi && mode <= PeachWmi ? mode : PeachMemoryOnly;
 }
 
 BOOLEAN
@@ -304,6 +304,9 @@ PeachD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     p->DbiId = p->DbiAddressLo = p->DbiAddressHi = p->DbiEnable = p->DbiMask = p->DbiStatus = 0;
     InterlockedExchange(&p->IsrArmed, FALSE);
     InterlockedExchange(&p->IsrCount, 0);
+    InterlockedExchange(&p->DpcCount, 0);
+    InterlockedExchange(&p->IsrNoLatch, 0);
+    InterlockedExchange(&p->IsrDpcCoalesced, 0);
     InterlockedExchange(&p->IsrAckCount, 0);
     InterlockedExchange(&p->LastIsrStatus, 0);
     InterlockedExchange(&p->LastIsrReadback, 0);
@@ -387,23 +390,30 @@ PeachIsr(WDFINTERRUPT Interrupt, ULONG MessageId)
     InterlockedIncrement(&p->IsrCount);
     status = DbiRead(p, DBI_MSI_STATUS);
     InterlockedExchange(&p->LastIsrStatus, (LONG)status);
-    if (status == MAXULONG || !(status & PEACH_MSI_BIT))
+    if (status == MAXULONG)
         return FALSE;
-
-    WRITE_REGISTER_ULONG((PULONG)(p->Dbi + DBI_MSI_STATUS), PEACH_MSI_BIT);
-    after = DbiRead(p, DBI_MSI_STATUS);
-    InterlockedExchange(&p->LastIsrReadback, (LONG)after);
-    if (after != MAXULONG && !(after & PEACH_MSI_BIT))
-        InterlockedIncrement(&p->IsrAckCount);
-    WdfInterruptQueueDpcForIsr(Interrupt);
+    if (status & PEACH_MSI_BIT) {
+        WRITE_REGISTER_ULONG((PULONG)(p->Dbi + DBI_MSI_STATUS), PEACH_MSI_BIT);
+        after = DbiRead(p, DBI_MSI_STATUS);
+        InterlockedExchange(&p->LastIsrReadback, (LONG)after);
+        if (after != MAXULONG && !(after & PEACH_MSI_BIT))
+            InterlockedIncrement(&p->IsrAckCount);
+    } else {
+        // The exclusive PCI MSI still warrants a wake if its receiver latch is already clear.
+        InterlockedIncrement(&p->IsrNoLatch);
+    }
+    if (!WdfInterruptQueueDpcForIsr(Interrupt))
+        InterlockedIncrement(&p->IsrDpcCoalesced);
     return TRUE;
 }
 
 VOID
 PeachDpc(WDFINTERRUPT Interrupt, WDFOBJECT Device)
 {
+    PEACH_DEVICE *p = PeachGet(Device);
     UNREFERENCED_PARAMETER(Interrupt);
-    KeSetEvent(&PeachGet(Device)->Bhi.Event, IO_NO_INCREMENT, FALSE);
+    InterlockedIncrement(&p->DpcCount);
+    KeSetEvent(&p->Bhi.Event, IO_NO_INCREMENT, FALSE);
 }
 
 /* Apps SMMU (MMU-500, 0x15000000, Gunyah-virtualised view). Firmware leaves sCR0.USFCFG=1 (unmatched streams fault)

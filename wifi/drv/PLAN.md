@@ -130,3 +130,21 @@ The ARM64 build and Inf2Cat completed with no errors or warnings. The SYS and CA
 | nxpeach.sys | D8BD428D513FBFAC87D7C09CD97ED1651D88ADDF436216FD3EB7496F09A23A61 |
 | nxpeach.inf | 858AC5A1D6575A1D379DE0FBDC1B0499A85B5E4508C3B62F8B168A611C147BB1 |
 | nxpeach.cat | 1D07A28E7C1DA9181E1139F0ABCC3190FAD51EAA29A6AF7CF16EF392937803BD |
+
+## Round 10
+
+The owner got WLFW FW_INIT_DONE through TME continuation on 0x53, CAL_DONE registration and QDSS v2 upload. 0.10.0.0 defaults to that path with the 60-second ready wait. The memory negotiation and single MSI remain the base from the successful run. Three of the last six preceding boots timed out during channel 20 START, one with unrestricted 32-bit transport DMA.
+
+The ISR schedules a DPC even when the sole MSI's receiver latch is already clear. The DPC wakes the worker, which remains the exclusive consumer of device-owned MHI events. It uses a bounded repeat sweep when progress or an interrupt races the scan, and polls all posted rings at the START deadline. The command doorbell is posted-write flushed. After a deadline it can re-ring the same producer pointer once if the command RP is still at the original slot in AMSS/M0. It keeps scanning briefly when the device already advanced the command RP. No new START is submitted. The new trace shows command and event context cursors, raw next TREs, ISR/ACK/DPC counts and the completion ring. Hardware still needs to show which part of the intermittent failure this resolves. [Linux MHI command reference](https://github.com/torvalds/linux/blob/v7.1/drivers/bus/mhi/host/main.c)
+
+Mode 7 waits for WLFW event 0x38, sends WLAN_INI, WLAN_CFG (target CE, service map, CE shadow v3) and WLAN_MODE mission mode. The Peach v2 profile maps the QCC2072 CE registers through BAR0 selector 0x37. The stock Android trace at `live/wifi_android/trace.txt:11990` onward corroborates that selector, CE bases, ring-size encoding and enable bits. CE0/3/4 source and CE1/2 destination/status rings use separate common-buffer allocations and polled completions. All published CE pages stay pinned. HTC negotiates HTT then the WMI endpoint and sends setup complete. WMI captures SERVICE_READY/EXT/EXT2, service bitmap, PHY/HW mode and regulatory TLVs, and parses final READY/MAC if received.
+
+The mode-7 package stops at `wmi-init-prerequisites` after service readiness if no final READY event arrives. The missing implementation is QCC2072 datapath startup before WMI_INIT, including WBM link ownership, cookie setup, common and REO destination rings, and the WMI negotiated memory/resource payload. Linux calls the common DP setup before starting HTC and configures per-device REO before WMI_INIT. This run establishes a control-transport test point while those DMA prerequisites are implemented and validated. No vdev or scan commands are sent. [Linux startup order](https://github.com/torvalds/linux/blob/v7.1/drivers/net/wireless/ath/ath12k/core.c) · [Round 10 runbook](TEST.md#round-10-start-reliability-and-mode-7) · [Windows station plan](DATA-PATH.md)
+
+The ARM64 build and Inf2Cat completed with no errors or warnings. The local MHI fixture covered either event ring, missing interrupts, ring wrap, a deadline-boundary completion, one same-WP re-ring, and a consumed command that never completed. The WLFW mock verified default switches and MODE ON after INIT_DONE. The CE mock exercised ring registers and shadow doorbells, HTC connection responses, WMI service events, a synthetic READY/MAC event and malformed input. Synthetic collector reports decoded the new sections. Phone behavior and final WMI READY remain unverified.
+
+| Packaged file | SHA-256 |
+| --- | --- |
+| nxpeach.sys | CD6AAA23CAC3C5BB03B8752574E94DC409F5EE93F3A04665B0B480431F750010 |
+| nxpeach.inf | CBAFE64D69A4003A16AC11ACF480F998C46B3421859AAFFEBF89A05DAA08F5F6 |
+| nxpeach.cat | 87C7046594B78D04AA088FAB1B544D0B9E8640D59D0B40222ACF46E71FB6370E |

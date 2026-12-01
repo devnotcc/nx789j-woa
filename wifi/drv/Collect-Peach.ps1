@@ -109,6 +109,26 @@ if (Test-Path -LiteralPath $key) {
                         '{0,5} {1,11} 0x{2:x8} 0x{3:x8} 0x{4:x8} 0x{5:x8} {6}' -f $row
                     }
                 }
+                $bytes = $props.MhiStartSamples
+                $count = [int]$props.MhiStartSampleCount
+                if ($count -gt 0 -and $count -le 8 -and $bytes -is [byte[]] -and $bytes.Length -eq 136 * $count) {
+                    $steps = @('unknown', 'submitted', 'deadline', 're-ring', 'finished')
+                    for ($i = 0; $i -lt $count; $i++) {
+                        $row = for ($j = 0; $j -lt 34; $j++) {
+                            [BitConverter]::ToUInt32($bytes, 136 * $i + 4 * $j)
+                        }
+                        'START ch={0} step={1} ms={2} status=0x{3:x8} ISR={4} ack={5} DPC={6} noLatch={7} coalesced={8}' -f
+                            $row[0], $steps[$row[1]], $row[2], $row[3], $row[4], $row[5], $row[6], $row[7], $row[8]
+                        '  Command RP=0x{0:x8}{1:x8} WP=0x{2:x8} code={3} completionRing=0x{4:x} MHISTATUS=0x{5:x} EE event=0x{6:x}' -f
+                            $row[10], $row[9], $row[11], $row[12], $row[13], $row[14], $row[15]
+                        for ($ring = 0; $ring -lt 3; $ring++) {
+                            $j = 16 + 6 * $ring
+                            if (!$row[$j+2]) { continue }
+                            '  ER{0} device RP=0x{1:x8}{2:x8} hostRP=0x{3:x8} WP=0x{4:x8} nextTRE=0x{5:x8}/0x{6:x8}' -f
+                                $ring, $row[$j+1], $row[$j], $row[$j+2], $row[$j+3], $row[$j+4], $row[$j+5]
+                        }
+                    }
+                }
                 for ($i = 0; $i -lt [Math]::Min(4, [int]$props.MhiPacketCount); $i++) {
                     $packet = $props."MhiPacket$i"
                     if ($packet -is [byte[]]) {
@@ -127,6 +147,9 @@ if (Test-Path -LiteralPath $key) {
                 'Chip=0x{0:x} Family=0x{1:x} Board=0x{2:x} SoC=0x{3:x} FW=0x{4:x} {5} {6}' -f
                     $props.QmiChipId, $props.QmiChipFamily, $props.QmiBoardId, $props.QmiSocId,
                     $props.QmiFwVersion, $props.QmiFwTimestamp, $props.QmiFwBuildId
+                if ($null -ne $props.QmiCmemBase) {
+                    'CMEM base=0x{0:x8} size=0x{1:x}' -f $props.QmiCmemBase, $props.QmiCmemSize
+                }
                 'BDF={0} accepted={1} RegdbAccepted={2} InitDone={3} FwReady={4}' -f
                     $props.QmiBoardPath, $props.QmiBoardBytesAccepted, $props.QmiRegdbBytesAccepted, $props.QmiInitDone, $props.QmiFwReady
                 'TME-L=0x{0:x8} M3=0x{1:x8} AUX=0x{2:x8} PDC-TLV bytes={3}' -f
@@ -199,6 +222,162 @@ if (Test-Path -LiteralPath $key) {
                 }
             )
             $decoded | Set-Content -LiteralPath (Join-Path $capture 'qmi.txt')
+        }
+        if ($props.WmiSchema -in 10,11 -and $props.EffectiveImsiMode -eq 7) {
+            $frameDataMax = if ($props.WmiSchema -eq 11) { 4096 } else { 2048 }
+            $frameStride = 8 + $frameDataMax
+            $decoded = @(
+                'Phase={0} NTSTATUS=0x{1:x8} DMA pinned={2} last CE ring={3} pointer={4} CE1 RX={5} CE2 RX={6} window=0x{7:x8}' -f
+                    $props.WmiPhase, $props.WmiNtStatus, $props.WmiDmaPinned, $props.WmiCeLastRing, $props.WmiCeLastPointer,
+                    $props.WmiCe1Rx, $props.WmiCe2Rx, $props.WmiCeWindow
+                if ($props.WmiSchema -eq 11) {
+                    'DP published={0} CMEM base=0x{1:x8} last reg=0x{2:x8} last ringId={3}' -f
+                        $props.WmiDpPublished, $props.WmiCmemBaseUsed, $props.WmiDpLastReg, $props.WmiDpLastRingId
+                }
+                'HTC last=0x{0:x} credits={1} credit size={2} max endpoints={3} connect result={4} WMI ep={5} max={6} HTT ep={7} max={8}' -f
+                    $props.WmiHtcLast, $props.WmiHtcCredits, $props.WmiHtcCreditSize, $props.WmiHtcMaxEndpoints,
+                    $props.WmiHtcConnectResult, $props.WmiHtcEndpoint, $props.WmiHtcMaxMessage, $props.WmiHttEndpoint, $props.WmiHttMaxMessage
+                if ($props.WmiSchema -eq 11) {
+                    'WMI TX count={0} last cmd=0x{1:x} credits remaining={2} credit reports={3}' -f
+                        $props.WmiTxCount, $props.WmiLastCmd, $props.WmiTxCredits, $props.WmiCreditReports
+                }
+                'WMI last=0x{0:x} events={1} service-ready={2}/{3}/{4} READY={5} init status=0x{6:x8}' -f
+                    $props.WmiLastEvent, $props.WmiEventCount, $props.WmiBaseServiceReady, $props.WmiServiceReadyExt,
+                    $props.WmiServiceReadyExt2, $props.WmiFinalReady, $props.WmiInitStatus
+                'PHYs={0} HW modes={1} PHY caps=0x{2:x} RF chains={3} TX/RX chainmask=0x{4:x8} supported MACs={5} regdb=0x{6:x}' -f
+                    $props.WmiNumPhys, $props.WmiNumHwModes, $props.WmiPhyCaps, $props.WmiRfChains,
+                    $props.WmiTxRxChainMask, $props.WmiMaxSupportedMacs, $props.WmiRegDbVersion
+                'WMI host memory requests={0} TX MSDU descriptors={1} fragment entries={2} MSDU queues per TID max/default={3}/{4}' -f
+                    $props.WmiHostMemRequests, $props.WmiMaxTxMsduDesc, $props.WmiMaxFragmentEntries,
+                    $props.WmiMaxMsduqPerTid, $props.WmiDefaultMsduqPerTid
+                if ($props.WmiSchema -eq 11) {
+                    'WMI host mem parsed={0} chunks={1} allocated bytes=0x{2:x}' -f
+                        $props.WmiHostMemParsed, $props.WmiHostMemChunks, $props.WmiHostMemBytes
+                    $plan = $props.WmiHostMemPlan
+                    $chunks = [int]$props.WmiHostMemChunks
+                    if ($chunks -gt 0 -and $plan -is [byte[]] -and $plan.Length -eq 16 * $chunks) {
+                        for ($i = 0; $i -lt $chunks; $i++) {
+                            '  WMI chunk {0}: reqId={1} DMA=0x{2:x8} bytes=0x{3:x}' -f $i,
+                                [BitConverter]::ToUInt32($plan, 16 * $i),
+                                [BitConverter]::ToUInt32($plan, 16 * $i + 4),
+                                [BitConverter]::ToUInt32($plan, 16 * $i + 8)
+                        }
+                    }
+                    $hwModes = $props.WmiHwModes
+                    if ($hwModes -is [byte[]] -and ($hwModes.Length % 12) -eq 0) {
+                        for ($i = 0; $i -lt $hwModes.Length / 12; $i++) {
+                            '  Parsed HW mode {0} phyMap=0x{1:x} config=0x{2:x}' -f
+                                [BitConverter]::ToUInt32($hwModes, 12 * $i),
+                                [BitConverter]::ToUInt32($hwModes, 12 * $i + 4),
+                                [BitConverter]::ToUInt32($hwModes, 12 * $i + 8)
+                        }
+                    }
+                    $macPhys = $props.WmiMacPhyCaps
+                    if ($macPhys -is [byte[]] -and ($macPhys.Length % 40) -eq 0) {
+                        for ($i = 0; $i -lt $macPhys.Length / 40; $i++) {
+                            $o = 40 * $i
+                            '  Parsed MAC/PHY mode={0} pdev={1} phy={2} flags=0x{3:x} bands=0x{4:x} 2G=0x{5:x}/0x{6:x} 5G=0x{7:x}/0x{8:x}' -f
+                                [BitConverter]::ToUInt32($macPhys, $o), [BitConverter]::ToUInt32($macPhys, $o + 4),
+                                [BitConverter]::ToUInt32($macPhys, $o + 8), [BitConverter]::ToUInt32($macPhys, $o + 12),
+                                [BitConverter]::ToUInt32($macPhys, $o + 16), [BitConverter]::ToUInt32($macPhys, $o + 24),
+                                [BitConverter]::ToUInt32($macPhys, $o + 28), [BitConverter]::ToUInt32($macPhys, $o + 32),
+                                [BitConverter]::ToUInt32($macPhys, $o + 36)
+                        }
+                    }
+                    $regCaps = $props.WmiRegCaps
+                    if ($regCaps -is [byte[]] -and ($regCaps.Length % 40) -eq 0) {
+                        for ($i = 0; $i -lt $regCaps.Length / 40; $i++) {
+                            $o = 40 * $i
+                            '  Parsed RegCap PHY={0} rd=0x{1:x}/0x{2:x} 2G={3}-{4} 5G={5}-{6}' -f
+                                [BitConverter]::ToUInt32($regCaps, $o), [BitConverter]::ToUInt32($regCaps, $o + 4),
+                                [BitConverter]::ToUInt32($regCaps, $o + 8), [BitConverter]::ToUInt32($regCaps, $o + 24),
+                                [BitConverter]::ToUInt32($regCaps, $o + 28), [BitConverter]::ToUInt32($regCaps, $o + 32),
+                                [BitConverter]::ToUInt32($regCaps, $o + 36)
+                        }
+                    }
+                }
+                if ($props.WmiFinalReady -and $props.WmiMac -is [byte[]] -and $props.WmiMac.Length -eq 6) {
+                    $macValidText = if ($null -ne $props.WmiMacValid) { " (valid=$($props.WmiMacValid))" } else { '' }
+                    'Base MAC {0}{1}' -f [BitConverter]::ToString($props.WmiMac), $macValidText
+                    if ($props.WmiExtraMacs -is [byte[]] -and $props.WmiExtraMacs.Length -eq 48) {
+                        for ($i = 0; $i -lt [Math]::Min(8, [int]$props.WmiExtraMacCount); $i++) {
+                            'MAC {0} {1}' -f $i, [BitConverter]::ToString($props.WmiExtraMacs, 6 * $i, 6)
+                        }
+                    }
+                }
+                if ($props.WmiServiceBitmap -is [byte[]] -and $props.WmiServiceBitmap.Length -eq 64) {
+                    'Service bitmap (low service IDs first): {0}' -f [BitConverter]::ToString($props.WmiServiceBitmap)
+                }
+                $frames = $props.WmiFrames
+                $count = [int]$props.WmiCaptureCount
+                if ($count -gt 0 -and $count -le 12 -and $frames -is [byte[]] -and $frames.Length -eq $frameStride * $count) {
+                    for ($i = 0; $i -lt $count; $i++) {
+                        $offset = $frameStride * $i
+                        $event = [BitConverter]::ToUInt32($frames, $offset)
+                        $length = [BitConverter]::ToUInt32($frames, $offset + 4)
+                        if ($length -gt $frameDataMax) { continue }
+                        'WMI event 0x{0:x} ({1} bytes)' -f $event, $length
+                        if ($length) {
+                            '  {0}' -f [BitConverter]::ToString($frames, $offset + 8, $length)
+                        }
+                        $cursor = $offset + 8
+                        $limit = $cursor + $length
+                        $limitStack = [System.Collections.Generic.Stack[int]]::new()
+                        while ($true) {
+                            while ($cursor -ge $limit -and $limitStack.Count -gt 0) {
+                                $limit = $limitStack.Pop()
+                            }
+                            if ($cursor + 4 -gt $limit) { break }
+                            $header = [BitConverter]::ToUInt32($frames, $cursor)
+                            $tag = $header -shr 16
+                            $len = $header -band 0xffff
+                            $cursor += 4
+                            if ($cursor + $len -gt $limit) { break }
+                            if ($tag -eq 0x12 -and $len -ge 4 -and $limitStack.Count -lt 4) {
+                                $limitStack.Push($limit)
+                                $limit = $cursor + $len
+                                continue
+                            }
+                            if ($tag -eq 0x211 -and $len -ge 12) {
+                                '  HW mode {0} PHY map=0x{1:x} config=0x{2:x}' -f
+                                    [BitConverter]::ToUInt32($frames, $cursor), [BitConverter]::ToUInt32($frames, $cursor+4),
+                                    [BitConverter]::ToUInt32($frames, $cursor+8)
+                            }
+                            if ($tag -eq 0x210 -and $len -ge 20) {
+                                '  MAC/PHY mode={0} pdev/link=0x{1:x8} PHY={2} bands=0x{3:x}' -f
+                                    [BitConverter]::ToUInt32($frames, $cursor), [BitConverter]::ToUInt32($frames, $cursor+4),
+                                    [BitConverter]::ToUInt32($frames, $cursor+8), [BitConverter]::ToUInt32($frames, $cursor+16)
+                            }
+                            if ($tag -eq 0x213 -and $len -ge 40) {
+                                '  Regulatory PHY={0} domains=0x{1:x}/0x{2:x} 2 GHz range={3}-{4} 5 GHz range={5}-{6}' -f
+                                    [BitConverter]::ToUInt32($frames, $cursor), [BitConverter]::ToUInt32($frames, $cursor+4),
+                                    [BitConverter]::ToUInt32($frames, $cursor+8), [BitConverter]::ToUInt32($frames, $cursor+24),
+                                    [BitConverter]::ToUInt32($frames, $cursor+28), [BitConverter]::ToUInt32($frames, $cursor+32),
+                                    [BitConverter]::ToUInt32($frames, $cursor+36)
+                            }
+                            if ($tag -eq 0x3aa -and $len -ge 28) {
+                                '  Country alpha2={0} PHY={1} country={2} regdomain=0x{3:x} DFS={4}' -f
+                                    [Text.Encoding]::ASCII.GetString($frames, $cursor+8, 2), [BitConverter]::ToUInt32($frames, $cursor+4),
+                                    [BitConverter]::ToUInt32($frames, $cursor+16), [BitConverter]::ToUInt32($frames, $cursor+20),
+                                    [BitConverter]::ToUInt32($frames, $cursor+24)
+                            }
+                            if ($tag -eq 0x2bf -and $len -ge 20) {
+                                '  DMA ring pdev={0} module={1} min descriptors={2} min buffer={3} min alignment={4}' -f
+                                    [BitConverter]::ToUInt32($frames, $cursor), [BitConverter]::ToUInt32($frames, $cursor+4),
+                                    [BitConverter]::ToUInt32($frames, $cursor+8), [BitConverter]::ToUInt32($frames, $cursor+12),
+                                    [BitConverter]::ToUInt32($frames, $cursor+16)
+                            }
+                            if ($tag -eq 0x22 -and $event -eq 1 -and $len -ge 16) {
+                                '  WMI host-memory request reqId={0} unitSize={1} info=0x{2:x} units={3}' -f
+                                    [BitConverter]::ToUInt32($frames, $cursor), [BitConverter]::ToUInt32($frames, $cursor+4),
+                                    [BitConverter]::ToUInt32($frames, $cursor+8), [BitConverter]::ToUInt32($frames, $cursor+12)
+                            }
+                            $cursor += $len
+                        }
+                    }
+                }
+            )
+            $decoded | Set-Content -LiteralPath (Join-Path $capture 'wmi.txt')
         }
     } elseif ($props.ReportSchema -eq 3) {
         $vectorCounts = $props.ImsiPerVectorDispatches

@@ -1,0 +1,1294 @@
+#include <ntifs.h>
+#include "nxpeach.h"
+
+// QCC2072 CE SRNG layout and WCN7850 pipe sizes, checked against the Peach
+// patch 0078, Linux ath12k wifi7 HAL and the stock Peach MMIO trace.
+enum {
+    WindowSelect = 0x3278, WindowStart = 0x80000, CeWindow = 0x37,
+    WindowEnable = 0x40000000, ShadowBase = 0x8fc, CeBase = 0x01b80000,
+    CeStride = 0x2000, CeDestination = 0x1000, CeStatus = 0x58, CeMaxLength = 0xb0,
+    RingBaseHigh = 4, RingId = 8, RingMisc = 0x10,
+    RingHeadAddr = 0x14, RingTailAddr = 0x1c,
+    RingProducerInt = 0x24, RingConsumerInt = 0x30, RingLowThresh = 0x34,
+    RingMsiHigh = 0x4c, RingEnable = 0x40, RingNoLoop = 2,
+    CeHead = 0x400, CeStatusHead = 0x408, CeTail = 4,
+    CeStatusId = 100, Ce1Buffer = 2048, Ce2Buffer = 4096, CeSlabEntries = 32,
+    WbmIdleLinkHpAbs = 0x00a34000UL + 0x000030b8UL,
+
+    HtcHeader = 8, HtcReady = 1, HtcConnect = 2, HtcConnectResponse = 3, HtcSetupEx = 5,
+    HtcNoCredit = 8, HtcNeedCreditUpdate = 1, HtcMaxEndpoints = 9, HtcTrailer = 2,
+    HtcBundle = 0xf0, HtcRecordCredits = 1,
+    HtcHtt = 0x300, HtcWmi = 0x100,
+
+    WmiInitCmdId = 1, WmiServiceReady = 1, WmiReady = 2, WmiServiceAvailable = 3,
+    WmiServiceReadyExt = 0x4009, WmiServiceReadyExt2 = 0x4022,
+    WmiRegChannels = 0x3a001, WmiCountry = 0x3a002, WmiRegChannelsExt = 0x3a003,
+    WmiArrayU32 = 0x10, WmiArrayStruct = 0x12, WmiArrayFixed = 0x13,
+    WmiTagServiceReady = 0x20, WmiTagRegCaps = 0x21, WmiTagHostMemReq = 0x22, WmiTagReady = 0x23,
+    WmiTagInitCmd = 0x4a, WmiTagResourceConfig = 0x4b, WmiTagHostMemChunk = 0x4c,
+    WmiTagMacPhy = 0x210, WmiTagHwMode = 0x211, WmiTagNumModes = 0x212,
+    WmiTagPhyReg = 0x213, WmiTagNumPhys = 0x214, WmiTagServiceAvailable = 0x22f,
+    WmiTagRegChannels = 0x261, WmiTagCountry = 0x264, WmiTagReadyExt2 = 0x334,
+    WmiTagRegChannelsExt = 0x3aa,
+
+    WmiServiceExt2 = 220, WmiServiceRegCcExt = 281, WmiServicePeerMetadataV1ab = 365,
+    WmiFrameLimit = 12, WmiMemReqMax = 32, WmiHostChunkMax = 64, WmiHostChunkBytesMax = 524288,
+    WmiHwModeMax = 8, WmiMacPhyMax = 8, WmiRegCapMax = 4, CePollMs = 1
+};
+
+typedef enum {
+    Ce0Source, Ce1Destination, Ce1Status, Ce2Destination, Ce2Status, Ce3Source, Ce4Source,
+    CeRingCount
+} PEACH_CE_RING_INDEX;
+
+typedef struct {
+    ULONG Pipe, Entries, EntryWords, BaseOffset, HeadOffset, BufferBytes;
+    BOOLEAN DeviceProduces;
+} PEACH_CE_RING_LAYOUT;
+
+static const PEACH_CE_RING_LAYOUT CeLayout[CeRingCount] = {
+    {0,   16, 4, 0,                           CeHead,       0,         FALSE},
+    {1,  512, 2, CeDestination,               CeHead,       Ce1Buffer, FALSE},
+    {1,  512, 4, CeDestination + CeStatus,    CeStatusHead, Ce1Buffer, TRUE},
+    {2,   64, 2, CeDestination,               CeHead,       Ce2Buffer, FALSE},
+    {2,   64, 4, CeDestination + CeStatus,    CeStatusHead, Ce2Buffer, TRUE},
+    {3,   32, 4, 0,                           CeHead,       0,         FALSE},
+    {4, 2048, 4, 0,                           CeHead,       0,         FALSE}
+};
+
+C_ASSERT(CeRingCount + 1 == PEACH_CE_SHADOW_COUNT);
+
+typedef struct {
+    PEACH_DMA Descriptors;
+    ULONG HostIndex;
+} PEACH_CE_RING;
+
+typedef struct {
+    ULONG Id, Bytes;
+    UCHAR Data[Ce2Buffer];
+} PEACH_WMI_FRAME;
+
+typedef struct {
+    ULONG ReqId, UnitSize, NumUnitInfo, NumUnits;
+} PEACH_WMI_MEM_REQ;
+
+typedef struct {
+    ULONG ReqId, Address, Bytes, Ignored;
+} PEACH_WMI_MEM_CHUNK;
+
+typedef struct {
+    ULONG HwModeId, PhyIdMap, ConfigType;
+} PEACH_WMI_HW_MODE;
+
+typedef struct {
+    ULONG HwModeId, PdevId, PhyId, SupportedFlags, SupportedBands, AmpduDensity;
+    ULONG Tx2G, Rx2G, Tx5G, Rx5G;
+} PEACH_WMI_MAC_PHY;
+
+typedef struct {
+    ULONG PhyId, EepromRd, EepromRdExt, RegCap1, RegCap2, WirelessModes;
+    ULONG Low2Ghz, High2Ghz, Low5Ghz, High5Ghz;
+} PEACH_WMI_REG_CAP;
+
+typedef struct {
+    ULONG TlvHeader;
+    ULONG AbiVersion0, AbiVersion1, AbiNs0, AbiNs1, AbiNs2, AbiNs3;
+    ULONG NumHostMemChunks;
+} PEACH_WMI_INIT_CMD;
+
+typedef struct {
+    ULONG TlvHeader;
+    ULONG NumVdevs, NumPeers, NumOffloadPeers, NumOffloadReorderBuffs, NumPeerKeys, NumTids;
+    ULONG AstSkidLimit, TxChainMask, RxChainMask, RxTimeoutPri[4], RxDecapMode;
+    ULONG ScanMaxPendingReq, BmissOffloadMaxVdev, RoamOffloadMaxVdev, RoamOffloadMaxApProfiles;
+    ULONG NumMcastGroups, NumMcastTableElems, Mcast2UcastMode, TxDbgLogSize, NumWdsEntries;
+    ULONG DmaBurstSize, MacAggrDelim, RxSkipDefragTimeoutDupCheck, VowConfig, GtkOffloadMaxVdev;
+    ULONG NumMsduDesc, MaxFragEntries, NumTdlsVdevs, NumTdlsConnTableEntries, BeaconTxOffloadMaxVdev;
+    ULONG NumMulticastFilterEntries, NumWowFilters, NumKeepAlivePattern, KeepAlivePatternSize;
+    ULONG MaxTdlsConcurrentSleepSta, MaxTdlsConcurrentBufferSta, WmiSendSeparate;
+    ULONG NumOcbVdevs, NumOcbChannels, NumOcbSchedules, Flag1, SmartAntCap;
+    ULONG BkMinFree, BeMinFree, ViMinFree, VoMinFree, AllocFragDescForDataPkt;
+    ULONG NumNsExtTuplesCfg, BpfInstructionSize, MaxBssidRxFilters, UsePdevId;
+    ULONG MaxNumDbsScanDutyCycle, MaxNumGroupKeys, PeerMapUnmapVersion, SchedParams;
+    ULONG TwtApPdevCount, TwtApStaCount, MaxNloSsids, NumPktFilters, NumMaxStaVdevs;
+    ULONG MaxBssidIndicator, UlRespConfig, MsduFlowOverrideConfig0, MsduFlowOverrideConfig1;
+    ULONG Flags2, HostServiceFlags, MaxRnrNeighbours, EmaMaxVapCnt, EmaMaxProfilePeriod;
+} PEACH_WMI_RESOURCE_CONFIG;
+
+typedef struct {
+    ULONG TlvHeader;
+    ULONG ReqId, Ptr, Size;
+} PEACH_WMI_HOST_MEM_CHUNK_TLV;
+
+C_ASSERT(sizeof(PEACH_WMI_INIT_CMD) == 32);
+C_ASSERT(sizeof(PEACH_WMI_RESOURCE_CONFIG) == 292);
+C_ASSERT(sizeof(PEACH_WMI_HOST_MEM_CHUNK_TLV) == 16);
+
+typedef struct {
+    PEACH_DEVICE *Device;
+    WDFKEY Key;
+    PEACH_DP *Dp;
+    PEACH_DMA Pointers, ControlTx, WmiTx;
+    PEACH_DMA Rx1[512 / CeSlabEntries], Rx2[64 / CeSlabEntries];
+    PEACH_DMA HostMemDma[WmiHostChunkMax];
+    PEACH_CE_RING Ring[CeRingCount];
+    BOOLEAN WindowSelected, Published, HostMemPublished;
+    BOOLEAN HtcBooted, BaseReady, ExtReady, Ext2Ready, FinalReady, MacValid;
+    BOOLEAN ServiceBitmapDone, Ext2BitmapDone;
+    ULONG SavedWindow, WindowReadback, FramesSeen, FramesSaved, LastHtc, LastWmi, Rx1Count, Rx2Count;
+    ULONG ExpectedService, WmiEndpoint, HttEndpoint, WmiMaxMessage, HttMaxMessage;
+    ULONG HtcCredits, HtcCreditSize, MaxEndpoints, LastConnectStatus, LastRing, LastPointer;
+    ULONG WmiTxCredits, WmiSeqNo, WmiTxCount, LastWmiCmd, WmiCreditReports;
+    ULONG DpLastReg, DpLastRingId, CmemBaseUsed;
+    ULONG InitStatus, RfChains, PhyCaps, NumPhys, NumModes, NumMemReqs, MaxTxMsdu, MaxFrag;
+    ULONG NumMacs, MaxSupportedMacs, TxRxChains, RegDbVersion;
+    ULONG MaxMsduqPerTid, DefaultMsduqPerTid;
+    ULONG MemReqParsedCount, HostChunkCount, HostMemBytes;
+    ULONG HwModeCount, MacPhyCount, RegCapCount;
+    ULONG ServiceBitmap[16];
+    UCHAR Mac[6], ExtraMacs[8][6];
+    PEACH_WMI_MEM_REQ MemReqs[WmiMemReqMax];
+    PEACH_WMI_MEM_CHUNK HostChunks[WmiHostChunkMax];
+    PEACH_WMI_HW_MODE HwModes[WmiHwModeMax];
+    PEACH_WMI_MAC_PHY MacPhyCaps[WmiMacPhyMax];
+    PEACH_WMI_REG_CAP RegCaps[WmiRegCapMax];
+    PEACH_WMI_FRAME Frames[WmiFrameLimit];
+} PEACH_CE;
+
+ULONG
+PeachCeShadowConfig(ULONG *Addresses)
+{
+    ULONG i;
+
+    for (i = 0; i < CeRingCount; ++i) {
+        const PEACH_CE_RING_LAYOUT *layout = &CeLayout[i];
+
+        Addresses[i] = CeBase + layout->Pipe * CeStride + layout->HeadOffset;
+        if (layout->BaseOffset)
+            Addresses[i] += CeDestination;
+        if (layout->DeviceProduces)
+            Addresses[i] += CeTail;
+    }
+    Addresses[CeRingCount] = WbmIdleLinkHpAbs;
+    return CeRingCount + 1;
+}
+
+static ULONG
+Le32(const UCHAR *Data)
+{
+    ULONG value;
+
+    RtlCopyMemory(&value, Data, sizeof(value));
+    return value;
+}
+
+static ULONG
+WmiTlvHdr(ULONG Tag, ULONG Len)
+{
+    return ((Tag & 0xffffUL) << 16) | (Len & 0xffffUL);
+}
+
+static BOOLEAN
+ServiceBit(const PEACH_CE *c, ULONG ServiceId)
+{
+    ULONG idx = ServiceId / 32;
+
+    if (idx >= RTL_NUMBER_OF(c->ServiceBitmap))
+        return FALSE;
+    return (c->ServiceBitmap[idx] & (1UL << (ServiceId % 32))) != 0;
+}
+
+static VOID
+Save(PEACH_CE *c, PCWSTR Name, ULONG Type, PVOID Data, ULONG Bytes)
+{
+    UNICODE_STRING name;
+
+    if (!c->Key)
+        return;
+    RtlInitUnicodeString(&name, Name);
+    (void)WdfRegistryAssignValue(c->Key, &name, Type, Bytes, Data);
+}
+
+static VOID
+SaveUlong(PEACH_CE *c, PCWSTR Name, ULONG Value)
+{
+    Save(c, Name, REG_DWORD, &Value, sizeof(Value));
+}
+
+static ULONGLONG
+CeClock(VOID)
+{
+    ULONG64 qpc;
+
+    return KeQueryInterruptTimePrecise(&qpc);
+}
+
+static ULONG
+ReadReg(PEACH_CE *c, ULONG Offset)
+{
+    return READ_REGISTER_ULONG((PULONG)(c->Device->Bar + Offset));
+}
+
+static VOID
+WriteReg(PEACH_CE *c, ULONG Offset, ULONG Value)
+{
+    WRITE_REGISTER_ULONG((PULONG)(c->Device->Bar + Offset), Value);
+}
+
+static ULONG
+RingReg(const PEACH_CE_RING_LAYOUT *layout)
+{
+    return WindowStart + layout->Pipe * CeStride + layout->BaseOffset;
+}
+
+static ULONG
+RingHeadReg(const PEACH_CE_RING_LAYOUT *layout)
+{
+    ULONG ce = WindowStart + layout->Pipe * CeStride;
+
+    return ce + (layout->BaseOffset ? CeDestination : 0) + layout->HeadOffset;
+}
+
+static VOID
+WaitTick(PEACH_CE *c)
+{
+    LARGE_INTEGER delay;
+
+    delay.QuadPart = -CePollMs * 10000;
+    (void)KeWaitForSingleObject(&c->Device->Bhi.Event, Executive, KernelMode, FALSE, &delay);
+}
+
+static NTSTATUS
+WaitForM0(PEACH_CE *c)
+{
+    ULONGLONG deadline = CeClock() + 10000000ULL;
+
+    for (;;) {
+        NTSTATUS status = PeachMhiControlPoll(c->Device);
+
+        if (status != STATUS_DEVICE_NOT_READY)
+            return status;
+        if (CeClock() >= deadline)
+            return STATUS_IO_TIMEOUT;
+        WaitTick(c);
+    }
+}
+
+static NTSTATUS
+AllocSlabs(PEACH_CE *c, PEACH_DMA *Slabs, ULONG Count, ULONG BufferBytes)
+{
+    ULONG i;
+
+    for (i = 0; i < Count; ++i) {
+        NTSTATUS status;
+
+        if (PeachMhiStopped(c->Device))
+            return STATUS_CANCELLED;
+        status = PeachAllocateDma(c->Device, &Slabs[i], CeSlabEntries * BufferBytes);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AllocateRings(PEACH_CE *c)
+{
+    ULONG i;
+    NTSTATUS status = PeachAllocateDma(c->Device, &c->Pointers, PAGE_SIZE);
+
+    if (NT_SUCCESS(status))
+        status = PeachAllocateDma(c->Device, &c->ControlTx, PAGE_SIZE);
+    if (NT_SUCCESS(status))
+        status = PeachAllocateDma(c->Device, &c->WmiTx, PAGE_SIZE);
+    for (i = 0; NT_SUCCESS(status) && i < CeRingCount; ++i) {
+        const PEACH_CE_RING_LAYOUT *layout = &CeLayout[i];
+        ULONG bytes = layout->Entries * layout->EntryWords * sizeof(ULONG);
+
+        status = PeachAllocateDma(c->Device, &c->Ring[i].Descriptors, bytes);
+    }
+    if (NT_SUCCESS(status))
+        status = AllocSlabs(c, c->Rx1, RTL_NUMBER_OF(c->Rx1), Ce1Buffer);
+    if (NT_SUCCESS(status))
+        status = AllocSlabs(c, c->Rx2, RTL_NUMBER_OF(c->Rx2), Ce2Buffer);
+    if (NT_SUCCESS(status))
+        status = PeachDpAllocate(c->Device, &c->Dp);
+    return status;
+}
+
+static NTSTATUS
+SelectCe(PEACH_CE *c)
+{
+    ULONG selected;
+    ULONG i;
+
+    if (PeachMhiStopped(c->Device))
+        return STATUS_CANCELLED;
+    c->SavedWindow = ReadReg(c, WindowSelect);
+    if (c->SavedWindow == MAXULONG)
+        return STATUS_DEVICE_NOT_CONNECTED;
+    selected = (c->SavedWindow & ~0x3fUL) | WindowEnable | CeWindow;
+    WriteReg(c, WindowSelect, selected);
+    c->WindowSelected = TRUE;
+    c->WindowReadback = ReadReg(c, WindowSelect);
+    if (c->WindowReadback != selected)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    // Refuse to reprogram a live ring, including on an unexpected warm start.
+    for (i = 0; i < CeRingCount; ++i) {
+        ULONG misc = ReadReg(c, RingReg(&CeLayout[i]) + RingMisc);
+
+        c->LastRing = i;
+        if (misc == MAXULONG)
+            return STATUS_DEVICE_NOT_CONNECTED;
+        if (misc & RingEnable)
+            return STATUS_DEVICE_BUSY;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ProgramRing(PEACH_CE *c, ULONG Index)
+{
+    const PEACH_CE_RING_LAYOUT *layout = &CeLayout[Index];
+    ULONG reg = RingReg(layout), head = RingHeadReg(layout);
+    ULONG address = c->Ring[Index].Descriptors.Logical.LowPart;
+    ULONG addressHi = (ULONG)c->Ring[Index].Descriptors.Logical.HighPart & 0xffUL;
+    ULONG pointer = c->Pointers.Logical.LowPart + Index * sizeof(ULONG);
+    ULONG pointerHi = (ULONG)c->Pointers.Logical.HighPart;
+    ULONG misc = RingEnable;
+
+    c->LastRing = Index;
+    if (PeachMhiStopped(c->Device))
+        return STATUS_CANCELLED;
+    c->Published = TRUE;
+    c->Device->Bhi.Retained = TRUE;
+    KeMemoryBarrier();
+    WriteReg(c, reg + RingMsiHigh, 0); // Keep CE interrupt delivery disabled.
+    WriteReg(c, reg, address);
+    WriteReg(c, reg + RingBaseHigh, addressHi | ((layout->Entries * layout->EntryWords) << 8));
+    if (layout->DeviceProduces) {
+        WriteReg(c, reg + RingId, ((CeStatusId + layout->Pipe) << 8) | layout->EntryWords);
+        WriteReg(c, reg + RingProducerInt, 0);
+        WriteReg(c, reg + RingHeadAddr, pointer);
+        WriteReg(c, reg + RingHeadAddr + 4, pointerHi);
+    } else {
+        WriteReg(c, reg + RingId, layout->EntryWords);
+        WriteReg(c, reg + RingConsumerInt, 0);
+        WriteReg(c, reg + RingLowThresh, 0);
+        WriteReg(c, reg + RingTailAddr, pointer);
+        WriteReg(c, reg + RingTailAddr + 4, pointerHi);
+        misc |= RingNoLoop;
+    }
+    WriteReg(c, head, 0);
+    WriteReg(c, head + CeTail, 0);
+    if (ReadReg(c, reg) != address)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    WriteReg(c, reg + RingMisc, misc);
+    return (ReadReg(c, reg + RingMisc) & (RingEnable | RingNoLoop)) == misc ?
+           STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+static VOID
+RingDoorbell(PEACH_CE *c, ULONG Index)
+{
+    KeMemoryBarrier();
+    WriteReg(c, ShadowBase + Index * sizeof(ULONG), c->Ring[Index].HostIndex * CeLayout[Index].EntryWords);
+}
+
+static UCHAR *
+RxBuffer(PEACH_DMA *Slabs, ULONG BufferBytes, ULONG Slot, ULONG *AddressLo, ULONG *AddressHi)
+{
+    PEACH_DMA *slab = &Slabs[Slot / CeSlabEntries];
+    ULONG offset = (Slot % CeSlabEntries) * BufferBytes;
+    ULONGLONG addr = (ULONGLONG)slab->Logical.QuadPart + offset;
+
+    *AddressLo = (ULONG)(addr & 0xffffffffULL);
+    *AddressHi = (ULONG)((addr >> 32) & 0xffULL);
+    return (UCHAR *)slab->Va + offset;
+}
+
+static VOID
+PostRx(PEACH_CE *c, ULONG Index, PEACH_DMA *Slabs)
+{
+    PEACH_CE_RING *ring = &c->Ring[Index];
+    ULONG *desc = ring->Descriptors.Va;
+    ULONG slot = ring->HostIndex;
+    ULONG lo = 0, hi = 0;
+
+    (void)RxBuffer(Slabs, CeLayout[Index].BufferBytes, slot, &lo, &hi);
+    desc[slot * 2] = lo;
+    desc[slot * 2 + 1] = hi;
+    ring->HostIndex = (slot + 1) % CeLayout[Index].Entries;
+}
+
+static NTSTATUS
+DeviceIndex(PEACH_CE *c, ULONG Index, ULONG *Slot)
+{
+    volatile ULONG *pointers = c->Pointers.Va;
+    const PEACH_CE_RING_LAYOUT *layout = &CeLayout[Index];
+    ULONG position = pointers[Index];
+
+    KeMemoryBarrier();
+    c->LastRing = Index;
+    c->LastPointer = position;
+    if (position >= layout->Entries * layout->EntryWords || position % layout->EntryWords)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    *Slot = position / layout->EntryWords;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ProgramCe(PEACH_CE *c)
+{
+    ULONG i;
+    NTSTATUS status = SelectCe(c);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    for (i = 0; i < CeRingCount; ++i) {
+        status = ProgramRing(c, i);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    for (i = Ce1Destination; i <= Ce2Destination; i += Ce2Destination - Ce1Destination) {
+        ULONG j, reg = RingReg(&CeLayout[i]) + CeMaxLength;
+        ULONG maxLength = ReadReg(c, reg);
+        ULONG bufBytes = CeLayout[i].BufferBytes;
+        PEACH_DMA *slabs = i == Ce1Destination ? c->Rx1 : c->Rx2;
+
+        if (maxLength == MAXULONG)
+            return STATUS_DEVICE_NOT_CONNECTED;
+        WriteReg(c, reg, (maxLength & ~0xffffUL) | bufBytes);
+        if ((ReadReg(c, reg) & 0xffff) != bufBytes)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        for (j = 0; j < CeLayout[i].Entries - 2; ++j)
+            PostRx(c, i, slabs);
+        if (PeachMhiStopped(c->Device))
+            return STATUS_CANCELLED;
+        RingDoorbell(c, i);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ParseWmiTlv(PEACH_CE *c, ULONG Id, ULONG Tag, const UCHAR *Data, ULONG Bytes)
+{
+    ULONG i;
+
+    switch (Tag) {
+    case WmiTagServiceReady:
+        if (Id != WmiServiceReady || Bytes < 32 * sizeof(ULONG))
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        c->PhyCaps = Le32(Data + 7 * 4);
+        c->MaxFrag = Le32(Data + 8 * 4);
+        c->RfChains = Le32(Data + 9 * 4);
+        c->NumMemReqs = Le32(Data + 18 * 4);
+        c->MaxSupportedMacs = Le32(Data + 26 * 4);
+        c->TxRxChains = Le32(Data + 29 * 4);
+        c->MaxTxMsdu = Le32(Data + 31 * 4);
+        c->BaseReady = TRUE;
+        break;
+    case WmiArrayU32:
+        if (Id == WmiServiceReady && !c->ServiceBitmapDone) {
+            if (Bytes < 32 * sizeof(ULONG))
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+            for (i = 0; i < 32; ++i)
+                c->ServiceBitmap[i / 8] |= (Le32(Data + i * 4) & 0xfUL) << ((i % 8) * 4);
+            c->ServiceBitmapDone = TRUE;
+        } else if (Id == WmiServiceAvailable && !c->Ext2BitmapDone) {
+            ULONG words = Bytes / sizeof(ULONG);
+
+            if (words < 4)
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+            for (i = 0; i < min(words, 8UL); ++i)
+                c->ServiceBitmap[8 + i] = Le32(Data + i * 4);
+            c->Ext2BitmapDone = TRUE;
+        }
+        break;
+    case WmiTagServiceAvailable:
+        if (Id == WmiServiceAvailable && Bytes >= 20) {
+            ULONG base = Le32(Data);
+
+            if (base >= 128 && base % 32 == 0 && base / 32 <= RTL_NUMBER_OF(c->ServiceBitmap) - 4)
+                for (i = 0; i < 4; ++i)
+                    c->ServiceBitmap[base / 32 + i] = Le32(Data + 4 + i * 4);
+        }
+        break;
+    case WmiTagHostMemReq:
+        if (Id == WmiServiceReady && Bytes >= 16 && c->MemReqParsedCount < WmiMemReqMax) {
+            PEACH_WMI_MEM_REQ *req = &c->MemReqs[c->MemReqParsedCount++];
+
+            req->ReqId = Le32(Data + 0);
+            req->UnitSize = Le32(Data + 4);
+            req->NumUnitInfo = Le32(Data + 8);
+            req->NumUnits = Le32(Data + 12);
+        }
+        break;
+    case WmiTagNumModes:
+        if (Bytes < 8)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        c->NumModes = Le32(Data);
+        break;
+    case WmiTagNumPhys:
+        if (Bytes < 4)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        c->NumPhys = Le32(Data);
+        break;
+    case WmiTagHwMode:
+        if (Bytes >= 12 && c->HwModeCount < WmiHwModeMax) {
+            PEACH_WMI_HW_MODE *mode = &c->HwModes[c->HwModeCount++];
+
+            mode->HwModeId = Le32(Data + 0);
+            mode->PhyIdMap = Le32(Data + 4);
+            mode->ConfigType = Le32(Data + 8);
+        }
+        break;
+    case WmiTagMacPhy:
+        if (Bytes >= 24 && c->MacPhyCount < WmiMacPhyMax) {
+            PEACH_WMI_MAC_PHY *cap = &c->MacPhyCaps[c->MacPhyCount++];
+
+            cap->HwModeId = Le32(Data + 0);
+            cap->PdevId = Le32(Data + 4);
+            cap->PhyId = Le32(Data + 8);
+            cap->SupportedFlags = Le32(Data + 12);
+            cap->SupportedBands = Le32(Data + 16);
+            cap->AmpduDensity = Le32(Data + 20);
+            if (Bytes >= 88) {
+                cap->Tx2G = Le32(Data + 48);
+                cap->Rx2G = Le32(Data + 52);
+                cap->Tx5G = Le32(Data + 80);
+                cap->Rx5G = Le32(Data + 84);
+            }
+        }
+        break;
+    case WmiTagPhyReg:
+        if (Bytes >= 40 && c->RegCapCount < WmiRegCapMax) {
+            PEACH_WMI_REG_CAP *reg = &c->RegCaps[c->RegCapCount++];
+
+            reg->PhyId = Le32(Data + 0);
+            reg->EepromRd = Le32(Data + 4);
+            reg->EepromRdExt = Le32(Data + 8);
+            reg->RegCap1 = Le32(Data + 12);
+            reg->RegCap2 = Le32(Data + 16);
+            reg->WirelessModes = Le32(Data + 20);
+            reg->Low2Ghz = Le32(Data + 24);
+            reg->High2Ghz = Le32(Data + 28);
+            reg->Low5Ghz = Le32(Data + 32);
+            reg->High5Ghz = Le32(Data + 36);
+        }
+        break;
+    case WmiTagReadyExt2:
+        if (Bytes < 4)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        c->RegDbVersion = Le32(Data);
+        if (Bytes >= 13 * sizeof(ULONG)) {
+            c->MaxMsduqPerTid = Le32(Data + 11 * sizeof(ULONG));
+            c->DefaultMsduqPerTid = Le32(Data + 12 * sizeof(ULONG));
+        }
+        break;
+    case WmiTagReady:
+        if (Id != WmiReady || Bytes < 52)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        RtlCopyMemory(c->Mac, Data + 24, sizeof(c->Mac));
+        c->MacValid = (c->Mac[0] | c->Mac[1] | c->Mac[2] | c->Mac[3] | c->Mac[4] | c->Mac[5]) != 0 &&
+                      !(c->Mac[0] & 1);
+        c->InitStatus = Le32(Data + 32);
+        c->NumMacs = Le32(Data + 40);
+        c->FinalReady = TRUE;
+        break;
+    case WmiArrayFixed:
+        if (Id == WmiReady && c->NumMacs) {
+            ULONG entries = Bytes / 8;
+
+            for (i = 0; i < min(c->NumMacs, min(entries, RTL_NUMBER_OF(c->ExtraMacs))); ++i)
+                RtlCopyMemory(c->ExtraMacs[i], Data + 8 * i, sizeof(c->ExtraMacs[i]));
+        }
+        break;
+    case WmiTagRegCaps:
+    case WmiTagRegChannels:
+    case WmiTagRegChannelsExt:
+    case WmiTagCountry:
+        break;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ParseWmiTlvs(PEACH_CE *c, ULONG Id, const UCHAR *Data, ULONG Bytes, ULONG Depth)
+{
+    while (Bytes) {
+        ULONG header, tag, len;
+        NTSTATUS status;
+
+        if (Bytes < sizeof(ULONG))
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        header = Le32(Data);
+        tag = header >> 16;
+        len = header & 0xffff;
+        Data += 4;
+        Bytes -= 4;
+        if (len > Bytes)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        if (tag == WmiArrayStruct && Depth < 4)
+            status = ParseWmiTlvs(c, Id, Data, len, Depth + 1);
+        else
+            status = ParseWmiTlv(c, Id, tag, Data, len);
+        if (!NT_SUCCESS(status))
+            return status;
+        Data += len;
+        Bytes -= len;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+WmiPacket(PEACH_CE *c, const UCHAR *Data, ULONG Bytes)
+{
+    ULONG id;
+    NTSTATUS status;
+
+    if (Bytes < sizeof(ULONG) || Bytes > Ce2Buffer - HtcHeader)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    id = Le32(Data) & 0xffffff;
+    c->LastWmi = id;
+    ++c->FramesSeen;
+    switch (id) {
+    case WmiServiceReady:
+    case WmiReady:
+    case WmiServiceAvailable:
+    case WmiServiceReadyExt:
+    case WmiServiceReadyExt2:
+    case WmiRegChannels:
+    case WmiRegChannelsExt:
+    case WmiCountry:
+        if (c->FramesSaved < WmiFrameLimit) {
+            PEACH_WMI_FRAME *frame = &c->Frames[c->FramesSaved++];
+
+            frame->Id = id;
+            frame->Bytes = Bytes - 4;
+            RtlCopyMemory(frame->Data, Data + 4, frame->Bytes);
+        }
+        status = ParseWmiTlvs(c, id, Data + 4, Bytes - 4, 0);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (id == WmiServiceReadyExt)
+            c->ExtReady = TRUE;
+        else if (id == WmiServiceReadyExt2)
+            c->Ext2Ready = TRUE;
+        else if (id == WmiReady && (!c->FinalReady || c->InitStatus))
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        break;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ProcessHtcTrailer(PEACH_CE *c, const UCHAR *Trailer, ULONG Bytes)
+{
+    while (Bytes) {
+        ULONG recId, recLen, count, i;
+
+        if (Bytes < 4)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        recId = Trailer[0];
+        recLen = Trailer[1];
+        if (recLen > Bytes - 4)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        if (recId == HtcRecordCredits) {
+            if (recLen < 4 || (recLen % 4))
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+            count = recLen / 4;
+            for (i = 0; i < count; ++i) {
+                UCHAR eid = Trailer[4 + i * 4];
+                UCHAR credits = Trailer[4 + i * 4 + 1];
+
+                if (eid < HtcMaxEndpoints && c->WmiEndpoint && eid == c->WmiEndpoint) {
+                    c->WmiTxCredits += credits;
+                    ++c->WmiCreditReports;
+                }
+            }
+        }
+        Trailer += 4 + recLen;
+        Bytes -= 4 + recLen;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+HtcPacket(PEACH_CE *c, const UCHAR *Data, ULONG Bytes)
+{
+    ULONG header, endpoint, flags, length, trailer, message, value, responseEndpoint, responseMax;
+    NTSTATUS status;
+
+    if (Bytes < HtcHeader)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    header = Le32(Data);
+    endpoint = header & 0xff;
+    flags = (header >> 8) & 0xff;
+    length = header >> 16;
+    trailer = (flags & HtcTrailer) ? Data[4] : 0;
+    if (length > Bytes - HtcHeader || trailer > length || (flags & HtcBundle))
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    Data += HtcHeader;
+    if (trailer) {
+        status = ProcessHtcTrailer(c, Data + (length - trailer), trailer);
+        if (!NT_SUCCESS(status))
+            return status;
+        length -= trailer;
+    }
+    if (!length)
+        return STATUS_SUCCESS;
+    if (endpoint != 0) {
+        if (endpoint == c->WmiEndpoint)
+            return WmiPacket(c, Data, length);
+        return STATUS_SUCCESS;
+    }
+    if (length < sizeof(ULONG))
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    message = Le32(Data);
+    c->LastHtc = message & 0xffff;
+    switch (c->LastHtc) {
+    case HtcReady:
+        if (length < 8)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        value = Le32(Data + 4);
+        c->HtcCredits = message >> 16;
+        c->HtcCreditSize = value & 0xffff;
+        c->MaxEndpoints = (value >> 16) & 0xff;
+        if (!c->HtcCredits || !c->HtcCreditSize)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        c->HtcBooted = TRUE;
+        break;
+    case HtcConnectResponse:
+        if (length < 12 || !c->ExpectedService || message >> 16 != c->ExpectedService)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        value = Le32(Data + 4);
+        c->LastConnectStatus = value & 0xff;
+        responseEndpoint = (value >> 8) & 0xff;
+        responseMax = value >> 16;
+        if (c->LastConnectStatus || !responseEndpoint || responseEndpoint >= HtcMaxEndpoints || !responseMax)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        if (c->ExpectedService == HtcWmi) {
+            c->WmiEndpoint = responseEndpoint;
+            c->WmiMaxMessage = responseMax;
+            c->WmiTxCredits = c->HtcCredits;
+            c->WmiSeqNo = 0;
+        } else {
+            c->HttEndpoint = responseEndpoint;
+            c->HttMaxMessage = responseMax;
+        }
+        if (c->WmiEndpoint == c->HttEndpoint)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        c->ExpectedService = 0;
+        break;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+PollRx(PEACH_CE *c, ULONG StatusIndex, PEACH_DMA *Slabs, ULONG *Count)
+{
+    PEACH_CE_RING *ring = &c->Ring[StatusIndex];
+    PEACH_CE_RING *dest = &c->Ring[StatusIndex - 1];
+    ULONG entries = CeLayout[StatusIndex].Entries;
+    ULONG bufferBytes = CeLayout[StatusIndex].BufferBytes;
+    ULONG writer, initial = ring->HostIndex;
+    volatile ULONG *statusDesc = ring->Descriptors.Va;
+    NTSTATUS status = DeviceIndex(c, StatusIndex, &writer);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    if ((writer + entries - initial) % entries > (dest->HostIndex + entries - initial) % entries)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    while (ring->HostIndex != writer) {
+        ULONG slot = ring->HostIndex, lo = 0, hi = 0;
+        ULONG bytes = statusDesc[slot * 4] >> 16;
+        const UCHAR *data = RxBuffer(Slabs, bufferBytes, slot, &lo, &hi);
+
+        if (!bytes || bytes > bufferBytes)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        status = HtcPacket(c, data, bytes);
+        if (!NT_SUCCESS(status))
+            return status;
+        statusDesc[slot * 4] = 0;
+        ring->HostIndex = (slot + 1) % entries;
+        ++*Count;
+        PostRx(c, StatusIndex - 1, Slabs);
+    }
+    if (initial != writer) {
+        if (PeachMhiStopped(c->Device))
+            return STATUS_CANCELLED;
+        RingDoorbell(c, StatusIndex);
+        RingDoorbell(c, StatusIndex - 1);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+PollCe(PEACH_CE *c)
+{
+    NTSTATUS status = PeachMhiControlPoll(c->Device);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    status = PollRx(c, Ce1Status, c->Rx1, &c->Rx1Count);
+    if (NT_SUCCESS(status))
+        status = PollRx(c, Ce2Status, c->Rx2, &c->Rx2Count);
+    return status;
+}
+
+static NTSTATUS
+WaitTxIdle(PEACH_CE *c, ULONG RingIndex, ULONG Index)
+{
+    ULONGLONG deadline = CeClock() + 10000000ULL;
+
+    for (;;) {
+        ULONG tail = 0;
+        NTSTATUS status = DeviceIndex(c, RingIndex, &tail);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (tail == Index)
+            return STATUS_SUCCESS;
+        status = PollCe(c);
+        if (!NT_SUCCESS(status) && status != STATUS_DEVICE_NOT_READY)
+            return status;
+        if (CeClock() >= deadline)
+            return STATUS_IO_TIMEOUT;
+        WaitTick(c);
+    }
+}
+
+static NTSTATUS
+SendHtcControl(PEACH_CE *c, const ULONG *Body, ULONG Bytes)
+{
+    PEACH_CE_RING *ring = &c->Ring[Ce0Source];
+    ULONG index = ring->HostIndex;
+    ULONG *data = c->ControlTx.Va;
+    ULONG *desc = (ULONG *)ring->Descriptors.Va + index * 4;
+    NTSTATUS status = WaitTxIdle(c, Ce0Source, index);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    if (PeachMhiStopped(c->Device))
+        return STATUS_CANCELLED;
+    data[0] = Bytes << 16;
+    data[1] = 0;
+    RtlCopyMemory(data + 2, Body, Bytes);
+    desc[0] = c->ControlTx.Logical.LowPart;
+    desc[1] = ((ULONG)c->ControlTx.Logical.HighPart & 0xffUL) | ((Bytes + HtcHeader) << 16);
+    desc[2] = desc[3] = 0;
+    ring->HostIndex = (index + 1) % CeLayout[Ce0Source].Entries;
+    RingDoorbell(c, Ce0Source);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+SendWmi(PEACH_CE *c, ULONG CmdId, const VOID *Payload, ULONG PayloadBytes)
+{
+    PEACH_CE_RING *ring = &c->Ring[Ce3Source];
+    ULONG index = ring->HostIndex;
+    ULONG wmiBytes = sizeof(ULONG) + PayloadBytes;
+    ULONG totalBytes = HtcHeader + wmiBytes;
+    ULONG credits = (totalBytes + c->HtcCreditSize - 1) / c->HtcCreditSize;
+    ULONG *data = c->WmiTx.Va;
+    ULONG *desc = (ULONG *)ring->Descriptors.Va + index * 4;
+    ULONGLONG deadline = CeClock() + 30000000ULL;
+    NTSTATUS status;
+
+    if (!c->WmiEndpoint || !c->HtcCreditSize || (PayloadBytes % sizeof(ULONG)) ||
+        totalBytes > PAGE_SIZE || wmiBytes > c->WmiMaxMessage)
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    while (c->WmiTxCredits < credits) {
+        status = PollCe(c);
+        if (!NT_SUCCESS(status) && status != STATUS_DEVICE_NOT_READY)
+            return status;
+        if (CeClock() >= deadline)
+            return STATUS_IO_TIMEOUT;
+        WaitTick(c);
+    }
+
+    status = WaitTxIdle(c, Ce3Source, index);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (PeachMhiStopped(c->Device))
+        return STATUS_CANCELLED;
+
+    c->WmiTxCredits -= credits;
+    ++c->WmiTxCount;
+    c->LastWmiCmd = CmdId;
+
+    data[0] = (c->WmiEndpoint & 0xffUL) | (HtcNeedCreditUpdate << 8) | (wmiBytes << 16);
+    data[1] = (c->WmiSeqNo++ & 0xffUL) << 8;
+    data[2] = CmdId & 0xffffffUL;
+    RtlCopyMemory(data + 3, Payload, PayloadBytes);
+
+    desc[0] = c->WmiTx.Logical.LowPart;
+    desc[1] = ((ULONG)c->WmiTx.Logical.HighPart & 0xffUL) | (totalBytes << 16);
+    desc[2] = c->WmiEndpoint & 0xffffUL;
+    desc[3] = 0;
+    ring->HostIndex = (index + 1) % CeLayout[Ce3Source].Entries;
+    RingDoorbell(c, Ce3Source);
+    return STATUS_SUCCESS;
+}
+
+typedef enum { WaitHtcReady, WaitConnection, WaitServiceReady, WaitFinalReady } PEACH_CE_WAIT;
+
+static NTSTATUS
+WaitCe(PEACH_CE *c, PEACH_CE_WAIT Stage, ULONG Ms)
+{
+    ULONGLONG deadline = CeClock() + Ms * 10000ULL;
+
+    for (;;) {
+        NTSTATUS status = PollCe(c);
+
+        if (NT_SUCCESS(status)) {
+            BOOLEAN ext = ServiceBit(c, WmiServiceExt2);
+            BOOLEAN done = (Stage == WaitHtcReady && c->HtcBooted) ||
+                           (Stage == WaitConnection && !c->ExpectedService) ||
+                           (Stage == WaitServiceReady && c->BaseReady && c->ExtReady && (!ext || c->Ext2Ready)) ||
+                           (Stage == WaitFinalReady && c->FinalReady);
+            if (done)
+                return STATUS_SUCCESS;
+        } else if (status != STATUS_DEVICE_NOT_READY) {
+            return status;
+        }
+        if (CeClock() >= deadline)
+            return STATUS_IO_TIMEOUT;
+        WaitTick(c);
+    }
+}
+
+static NTSTATUS
+Connect(PEACH_CE *c, ULONG Service)
+{
+    ULONG body[2];
+    NTSTATUS status;
+
+    c->ExpectedService = Service;
+    body[0] = (Service << 16) | HtcConnect;
+    body[1] = Service == HtcWmi ? min(c->HtcCredits, 255UL) << 8 : HtcNoCredit;
+    status = SendHtcControl(c, body, sizeof(body));
+    if (!NT_SUCCESS(status))
+        return status;
+    return WaitCe(c, WaitConnection, 5000);
+}
+
+static NTSTATUS
+AllocateWmiHostMem(PEACH_CE *c, ULONG NumVdevs, ULONG NumPeers)
+{
+    ULONG i;
+
+    for (i = 0; i < c->MemReqParsedCount; ++i) {
+        const PEACH_WMI_MEM_REQ *req = &c->MemReqs[i];
+        ULONG units = req->NumUnits;
+        ULONGLONG remaining;
+
+        if (!req->UnitSize)
+            continue;
+        if (req->NumUnitInfo & 1)
+            units = NumVdevs;
+        else if (req->NumUnitInfo & 2)
+            units = NumPeers;
+        if (!units)
+            continue;
+        remaining = (ULONGLONG)units * req->UnitSize;
+        while (remaining) {
+            ULONG chunkBytes = (ULONG)min(remaining, (ULONGLONG)WmiHostChunkBytesMax);
+            ULONG allocBytes = (chunkBytes + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+            PEACH_DMA *dma;
+            NTSTATUS status;
+
+            if (c->HostChunkCount >= WmiHostChunkMax)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            if (PeachMhiStopped(c->Device))
+                return STATUS_CANCELLED;
+            dma = &c->HostMemDma[c->HostChunkCount];
+            status = PeachAllocateDma(c->Device, dma, allocBytes);
+            if (!NT_SUCCESS(status))
+                return status;
+            c->HostChunks[c->HostChunkCount].ReqId = req->ReqId;
+            c->HostChunks[c->HostChunkCount].Address = dma->Logical.LowPart;
+            c->HostChunks[c->HostChunkCount].Bytes = chunkBytes;
+            c->HostMemBytes += allocBytes;
+            ++c->HostChunkCount;
+            remaining -= chunkBytes;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+SendWmiInit(PEACH_CE *c)
+{
+    enum {
+        NumVdevs = 4,
+        NumPeers = 16,
+        NumTids = 32,
+        MaxInitBytes = sizeof(PEACH_WMI_INIT_CMD) + sizeof(PEACH_WMI_RESOURCE_CONFIG) +
+                       sizeof(ULONG) + WmiHostChunkMax * sizeof(PEACH_WMI_HOST_MEM_CHUNK_TLV)
+    };
+    UCHAR buffer[MaxInitBytes];
+    PEACH_WMI_INIT_CMD *cmd = (PEACH_WMI_INIT_CMD *)buffer;
+    PEACH_WMI_RESOURCE_CONFIG *cfg = (PEACH_WMI_RESOURCE_CONFIG *)(cmd + 1);
+    ULONG *arrHdr = (ULONG *)(cfg + 1);
+    PEACH_WMI_HOST_MEM_CHUNK_TLV *chunks = (PEACH_WMI_HOST_MEM_CHUNK_TLV *)(arrHdr + 1);
+    ULONG chains = (c->RfChains && c->RfChains <= 8) ? ((1UL << c->RfChains) - 1) : 3;
+    ULONG peerMetaVer = ServiceBit(c, WmiServicePeerMetadataV1ab) ? 2 : 0;
+    ULONG payloadBytes, i;
+
+    RtlZeroMemory(buffer, sizeof(*cmd) + sizeof(*cfg) + sizeof(ULONG));
+    cmd->TlvHeader = WmiTlvHdr(WmiTagInitCmd, sizeof(*cmd) - sizeof(ULONG));
+    cmd->NumHostMemChunks = c->HostChunkCount;
+
+    cfg->TlvHeader = WmiTlvHdr(WmiTagResourceConfig, sizeof(*cfg) - sizeof(ULONG));
+    cfg->NumVdevs = NumVdevs;
+    cfg->NumPeers = NumPeers;
+    cfg->NumOffloadPeers = 3;
+    cfg->NumOffloadReorderBuffs = 3;
+    cfg->NumPeerKeys = 2;
+    cfg->NumTids = NumTids;
+    cfg->AstSkidLimit = 16;
+    cfg->TxChainMask = chains;
+    cfg->RxChainMask = chains;
+    cfg->RxTimeoutPri[0] = 100;
+    cfg->RxTimeoutPri[1] = 100;
+    cfg->RxTimeoutPri[2] = 100;
+    cfg->RxTimeoutPri[3] = 40;
+    cfg->RxDecapMode = 1; // NATIVE_WIFI
+    cfg->ScanMaxPendingReq = 4;
+    cfg->BmissOffloadMaxVdev = 3;
+    cfg->RoamOffloadMaxVdev = 3;
+    cfg->RoamOffloadMaxApProfiles = 8;
+    cfg->TxDbgLogSize = 1024;
+    cfg->VowConfig = 0;
+    cfg->GtkOffloadMaxVdev = 2;
+    cfg->NumMsduDesc = 0x400;
+    cfg->MaxFragEntries = 0x0a;
+    cfg->NumTdlsVdevs = 1;
+    cfg->NumTdlsConnTableEntries = 8;
+    cfg->BeaconTxOffloadMaxVdev = 2;
+    cfg->NumMulticastFilterEntries = 0x20;
+    cfg->NumWowFilters = 0x16;
+    cfg->Flag1 = (1UL << 5) | (1UL << 18); // BSS_CHANNEL_INFO_64 | ACK_RSSI
+    cfg->UsePdevId = 1;
+    cfg->PeerMapUnmapVersion = 1;
+    cfg->Flags2 = (1UL << 9) | ((peerMetaVer & 0x3UL) << 4);
+    if (ServiceBit(c, WmiServiceRegCcExt))
+        cfg->HostServiceFlags = 1UL << 4;
+
+    *arrHdr = WmiTlvHdr(WmiArrayStruct, c->HostChunkCount * sizeof(*chunks));
+    for (i = 0; i < c->HostChunkCount; ++i) {
+        chunks[i].TlvHeader = WmiTlvHdr(WmiTagHostMemChunk, sizeof(*chunks) - sizeof(ULONG));
+        chunks[i].ReqId = c->HostChunks[i].ReqId;
+        chunks[i].Ptr = c->HostChunks[i].Address;
+        chunks[i].Size = c->HostChunks[i].Bytes;
+    }
+
+    if (c->HostChunkCount) {
+        c->HostMemPublished = TRUE;
+        c->Published = TRUE;
+        c->Device->Bhi.Retained = TRUE;
+        KeMemoryBarrier();
+    }
+    payloadBytes = sizeof(*cmd) + sizeof(*cfg) + sizeof(ULONG) + c->HostChunkCount * sizeof(*chunks);
+    return SendWmi(c, WmiInitCmdId, buffer, payloadBytes);
+}
+
+static VOID
+ReportCe(PEACH_CE *c, PCWSTR Phase, NTSTATUS Status)
+{
+    UNICODE_STRING phase;
+
+    RtlInitUnicodeString(&phase, Phase);
+    Save(c, L"WmiPhase", REG_SZ, phase.Buffer, phase.Length + sizeof(WCHAR));
+    SaveUlong(c, L"WmiNtStatus", (ULONG)Status);
+}
+
+NTSTATUS
+PeachWmiBoot(PEACH_DEVICE *p, WDFKEY Key)
+{
+    PEACH_CE *c = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), 'ecPN');
+    static const ULONG setup[3] = { HtcSetupEx, 0, 0 };
+    PCWSTR phase = L"wmi-ce-allocate";
+    NTSTATUS status;
+    ULONG i;
+
+    if (!c)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    c->Device = p;
+    c->Key = Key;
+    c->InitStatus = MAXULONG;
+    SaveUlong(c, L"WmiSchema", 11);
+    ReportCe(c, phase, STATUS_PENDING);
+    status = AllocateRings(c);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-ce-program";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = WaitForM0(c);
+    if (!NT_SUCCESS(status))
+        goto done;
+    status = ProgramCe(c);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-dp-common";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = PeachDpInitCommon(c->Dp, &c->DpLastReg, &c->DpLastRingId, &c->CmemBaseUsed);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-htc-ready";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = WaitCe(c, WaitHtcReady, 5000);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-htc-connect-htt";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = Connect(c, HtcHtt);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-htc-connect-wmi";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = Connect(c, HtcWmi);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-htc-setup";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = SendHtcControl(c, setup, sizeof(setup));
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-service-ready";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = WaitCe(c, WaitServiceReady, 5000);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-dp-reo-setup";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = PeachDpInitPdev(c->Dp, &c->DpLastReg, &c->DpLastRingId);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-host-mem";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = AllocateWmiHostMem(c, 4, 16);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-init-send";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = SendWmiInit(c);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    phase = L"wmi-wait-ready";
+    ReportCe(c, phase, STATUS_PENDING);
+    status = WaitCe(c, WaitFinalReady, 10000);
+    if (NT_SUCCESS(status))
+        phase = L"wmi-ready";
+
+done:
+    if (c->WindowSelected && !PeachMhiStopped(p) && status != STATUS_DEVICE_NOT_CONNECTED &&
+        ReadReg(c, WindowSelect) != MAXULONG) {
+        WriteReg(c, WindowSelect, c->SavedWindow);
+        (void)ReadReg(c, WindowSelect);
+    }
+    {
+        BOOLEAN dpPublished = PeachDpPublished(c->Dp);
+
+        if (c->Published || dpPublished) {
+            // The chip may still have queued RX transfers or SRNG pointer writes.
+            p->Bhi.Retained = TRUE;
+        } else {
+            PeachFreeDma(p, &c->Pointers);
+            PeachFreeDma(p, &c->ControlTx);
+            PeachFreeDma(p, &c->WmiTx);
+            for (i = 0; i < CeRingCount; ++i)
+                PeachFreeDma(p, &c->Ring[i].Descriptors);
+            for (i = 0; i < RTL_NUMBER_OF(c->Rx1); ++i)
+                PeachFreeDma(p, &c->Rx1[i]);
+            for (i = 0; i < RTL_NUMBER_OF(c->Rx2); ++i)
+                PeachFreeDma(p, &c->Rx2[i]);
+        }
+        if (!c->HostMemPublished) {
+            for (i = 0; i < c->HostChunkCount; ++i)
+                PeachFreeDma(p, &c->HostMemDma[i]);
+        }
+        PeachDpCleanup(c->Dp);
+        c->Dp = NULL;
+
+        SaveUlong(c, L"WmiDmaPinned", c->Published || dpPublished);
+        SaveUlong(c, L"WmiDpPublished", dpPublished);
+    }
+    SaveUlong(c, L"WmiDpLastReg", c->DpLastReg);
+    SaveUlong(c, L"WmiDpLastRingId", c->DpLastRingId);
+    SaveUlong(c, L"WmiCmemBaseUsed", c->CmemBaseUsed);
+    SaveUlong(c, L"WmiCeWindow", c->WindowReadback);
+    SaveUlong(c, L"WmiCeLastRing", c->LastRing);
+    SaveUlong(c, L"WmiCeLastPointer", c->LastPointer);
+    SaveUlong(c, L"WmiCe1Rx", c->Rx1Count);
+    SaveUlong(c, L"WmiCe2Rx", c->Rx2Count);
+    SaveUlong(c, L"WmiHtcLast", c->LastHtc);
+    SaveUlong(c, L"WmiHtcCredits", c->HtcCredits);
+    SaveUlong(c, L"WmiHtcCreditSize", c->HtcCreditSize);
+    SaveUlong(c, L"WmiHtcMaxEndpoints", c->MaxEndpoints);
+    SaveUlong(c, L"WmiHtcConnectResult", c->LastConnectStatus);
+    SaveUlong(c, L"WmiHtcEndpoint", c->WmiEndpoint);
+    SaveUlong(c, L"WmiHttEndpoint", c->HttEndpoint);
+    SaveUlong(c, L"WmiHtcMaxMessage", c->WmiMaxMessage);
+    SaveUlong(c, L"WmiHttMaxMessage", c->HttMaxMessage);
+    SaveUlong(c, L"WmiTxCredits", c->WmiTxCredits);
+    SaveUlong(c, L"WmiTxCount", c->WmiTxCount);
+    SaveUlong(c, L"WmiLastCmd", c->LastWmiCmd);
+    SaveUlong(c, L"WmiCreditReports", c->WmiCreditReports);
+    SaveUlong(c, L"WmiLastEvent", c->LastWmi);
+    SaveUlong(c, L"WmiEventCount", c->FramesSeen);
+    SaveUlong(c, L"WmiBaseServiceReady", c->BaseReady);
+    SaveUlong(c, L"WmiServiceReadyExt", c->ExtReady);
+    SaveUlong(c, L"WmiServiceReadyExt2", c->Ext2Ready);
+    SaveUlong(c, L"WmiFinalReady", c->FinalReady);
+    SaveUlong(c, L"WmiInitStatus", c->InitStatus);
+    SaveUlong(c, L"WmiMacValid", c->MacValid);
+    SaveUlong(c, L"WmiPhyCaps", c->PhyCaps);
+    SaveUlong(c, L"WmiRfChains", c->RfChains);
+    SaveUlong(c, L"WmiNumPhys", c->NumPhys);
+    SaveUlong(c, L"WmiNumHwModes", c->NumModes);
+    SaveUlong(c, L"WmiHostMemRequests", c->NumMemReqs);
+    SaveUlong(c, L"WmiHostMemParsed", c->MemReqParsedCount);
+    SaveUlong(c, L"WmiHostMemChunks", c->HostChunkCount);
+    SaveUlong(c, L"WmiHostMemBytes", c->HostMemBytes);
+    SaveUlong(c, L"WmiMaxTxMsduDesc", c->MaxTxMsdu);
+    SaveUlong(c, L"WmiMaxFragmentEntries", c->MaxFrag);
+    SaveUlong(c, L"WmiMaxMsduqPerTid", c->MaxMsduqPerTid);
+    SaveUlong(c, L"WmiDefaultMsduqPerTid", c->DefaultMsduqPerTid);
+    SaveUlong(c, L"WmiRegDbVersion", c->RegDbVersion);
+    SaveUlong(c, L"WmiMaxSupportedMacs", c->MaxSupportedMacs);
+    SaveUlong(c, L"WmiTxRxChainMask", c->TxRxChains);
+    SaveUlong(c, L"WmiExtraMacCount", c->NumMacs);
+    Save(c, L"WmiMac", REG_BINARY, c->Mac, sizeof(c->Mac));
+    Save(c, L"WmiExtraMacs", REG_BINARY, c->ExtraMacs, sizeof(c->ExtraMacs));
+    Save(c, L"WmiServiceBitmap", REG_BINARY, c->ServiceBitmap, sizeof(c->ServiceBitmap));
+    if (c->HostChunkCount)
+        Save(c, L"WmiHostMemPlan", REG_BINARY, c->HostChunks, c->HostChunkCount * sizeof(*c->HostChunks));
+    if (c->HwModeCount)
+        Save(c, L"WmiHwModes", REG_BINARY, c->HwModes, c->HwModeCount * sizeof(*c->HwModes));
+    if (c->MacPhyCount)
+        Save(c, L"WmiMacPhyCaps", REG_BINARY, c->MacPhyCaps, c->MacPhyCount * sizeof(*c->MacPhyCaps));
+    if (c->RegCapCount)
+        Save(c, L"WmiRegCaps", REG_BINARY, c->RegCaps, c->RegCapCount * sizeof(*c->RegCaps));
+    SaveUlong(c, L"WmiCaptureCount", c->FramesSaved);
+    if (c->FramesSaved)
+        Save(c, L"WmiFrames", REG_BINARY, c->Frames, c->FramesSaved * sizeof(*c->Frames));
+    ReportCe(c, phase, status);
+    ExFreePoolWithTag(c, 'ecPN');
+    return status;
+}

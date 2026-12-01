@@ -32,7 +32,8 @@ enum {
     OverflowCode = 3, EndBlockCode = 4, ChannelEnabled = 1, BurstDisabled = 2 << 8,
     TransferEot = (2 << 16) | (1 << 9), SequenceMask = 0x3fffffff,
     StageReady = 1, StageSbl, StageM0, StageBhie, StageMission, StageTx, StageRx, StagePackets,
-    StageObserve, StageWlfw
+    StageObserve, StageWlfw, StartTraceLimit = 8, EventSweepLimit = 4,
+    StartSubmitted = 1, StartDeadline, StartRering, StartFinished
 };
 
 typedef struct {
@@ -66,6 +67,14 @@ typedef struct {
 } MHI_SAMPLE;
 
 typedef struct {
+    ULONG Channel, Step, ElapsedMs, Status, Isr, Ack, Dpc, NoLatch, Coalesced;
+    ULONG CmdReadLow, CmdReadHigh, CmdWrite, CmdCode, CompletionRing, MhiStatus, EeEvent;
+    struct {
+        ULONG ReadLow, ReadHigh, Consumer, Write, NextType, NextCode;
+    } Ring[StockPostedEvents];
+} MHI_START_SAMPLE;
+
+typedef struct {
     ULONG Size;
     UCHAR Data[RxBytes];
 } PEACH_IPCR_PACKET;
@@ -84,13 +93,16 @@ struct _PEACH_MHI_CONTEXT {
     ULONG RddmSequence, RddmStatus, RddmEe, RddmWritten;
     ULONG ControlRegister, StatusRegister, ExecEnv, BhieStatus;
     ULONG StateEventCode, EeEventCode, EventsSeen;
+    ULONG CommandRingSeen, StartSamples;
     ULONGLONG Start;
     MHI_SAMPLE Samples[SampleLimit];
+    MHI_START_SAMPLE StartTrace[StartTraceLimit];
 };
 
 C_ASSERT(sizeof(MHI_RING_CONTEXT) == 44);
 C_ASSERT(FIELD_OFFSET(MHI_RING_CONTEXT, Read) == 28);
 C_ASSERT(sizeof(MHI_TRE) == 16);
+C_ASSERT(sizeof(MHI_START_SAMPLE) == 136);
 C_ASSERT(sizeof(MHI_VECTOR) == 16);
 C_ASSERT(SegmentCount * sizeof(MHI_VECTOR) == 0xd0);
 C_ASSERT(RddmSegments * sizeof(MHI_VECTOR) == 0xf0);
@@ -184,6 +196,9 @@ Report(PEACH_MHI_CONTEXT *m, PCWSTR Phase, NTSTATUS Status)
     SaveDword(m, L"MhiLastStateEvent", m->StateEventCode);
     SaveDword(m, L"MhiLastEeEvent", m->EeEventCode);
     SaveDword(m, L"MhiLastCommandCode", m->CommandCode);
+    SaveDword(m, L"MhiStartSampleCount", m->StartSamples);
+    if (m->StartSamples)
+        SaveValue(m, L"MhiStartSamples", REG_BINARY, m->StartTrace, m->StartSamples * sizeof(MHI_START_SAMPLE));
     SaveDword(m, L"MhiPacketCount", m->Packets);
     SaveDword(m, L"MhiSampleCount", m->SampleCount);
     if (m->SampleCount)
@@ -253,6 +268,7 @@ PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
     m->SkipIpcr = p->Mode == PeachMhi && ReadFlag(m->Key, L"MhiSkipIpcr");
     m->ReadMisc = ReadFlag(m->Key, L"MhiReadMisc");
     SaveDword(m, L"MhiReportSchema", 6);
+    SaveDword(m, L"MhiStartSampleCount", 0);
     SaveDword(m, L"MhiEffectiveEventCount", m->UseStockEvents ? StockEvents : DefaultEvents);
     SaveDword(m, L"MhiEffectiveSkipIpcr", m->SkipIpcr);
     SaveDword(m, L"MhiMiscRead", FALSE);
@@ -277,7 +293,7 @@ PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
         status = PeachAllocateDma(p, &m->Control, m->UseStockEvents ? StockControlBytes : ControlBytes);
     if (NT_SUCCESS(status))
         status = PeachAllocateDma(p, &m->Rx, RxCount * RxBytes);
-    if (NT_SUCCESS(status) && p->Mode == PeachWlfw) {
+    if (NT_SUCCESS(status) && p->Mode >= PeachWlfw) {
         status = PeachAllocateDma(p, &m->Tx, RxBytes);
         if (NT_SUCCESS(status)) {
             m->Inbox = ExAllocatePool2(POOL_FLAG_NON_PAGED, InboxCount * sizeof(*m->Inbox), 'niPN');
@@ -410,7 +426,9 @@ StartController(PEACH_DEVICE *p)
         ring->Count = counts[i];
         ring->Doorbell = EventDb + i * 8;
         InitRing(ring->Context, ring->Address, ring->Count);
-        ring->Context->Type = 1; // valid; Index (MSI vector) remains 0 on both rings
+        ring->Context->Config = 0; // INTMODC/INTMODT disabled.
+        ring->Context->Type = 1;
+        ring->Context->Index = 0; // Every posted ring shares the sole MSI.
         ring->Context->Write.Low += (ring->Count - 1) * sizeof(MHI_TRE);
     }
     if (m->UseStockEvents) {
@@ -502,7 +520,7 @@ PublishRx(PEACH_DEVICE *p)
 }
 
 static NTSTATUS
-HandleEvent(PEACH_MHI_CONTEXT *m, const MHI_TRE *tre)
+HandleEvent(PEACH_MHI_CONTEXT *m, const MHI_TRE *tre, ULONG RingIndex)
 {
     static const PCWSTR names[PacketLimit] = {
         L"MhiPacket0", L"MhiPacket1", L"MhiPacket2", L"MhiPacket3"
@@ -524,6 +542,7 @@ HandleEvent(PEACH_MHI_CONTEXT *m, const MHI_TRE *tre)
         m->EeEventCode = code;
         break;
     case CommandCompletion:
+        m->CommandRingSeen = RingIndex;
         if (!m->CommandPending ||
             tre->Pointer != (ULONGLONG)base + CommandRingOffset + m->CommandIndex * sizeof(MHI_TRE))
             return STATUS_DEVICE_PROTOCOL_ERROR;
@@ -593,7 +612,7 @@ HandleEvent(PEACH_MHI_CONTEXT *m, const MHI_TRE *tre)
 }
 
 static NTSTATUS
-DrainEvents(PEACH_DEVICE *p)
+SweepEvents(PEACH_DEVICE *p)
 {
     PEACH_MHI_CONTEXT *m = p->Mhi;
     ULONG i;
@@ -611,7 +630,7 @@ DrainEvents(PEACH_DEVICE *p)
         producer = (next - ring->Address) / sizeof(MHI_TRE);
         while (ring->Consumer != producer) {
             MHI_TRE tre = ring->Elements[ring->Consumer];
-            NTSTATUS status = HandleEvent(m, &tre);
+            NTSTATUS status = HandleEvent(m, &tre, i);
             if (!NT_SUCCESS(status))
                 return status;
             ring->Consumer = (ring->Consumer + 1) % ring->Count;
@@ -620,10 +639,32 @@ DrainEvents(PEACH_DEVICE *p)
             ULONG last = (producer + ring->Count - 1) % ring->Count;
             ring->Context->Write.Low = ring->Address + last * sizeof(MHI_TRE);
             KeMemoryBarrier();
+            if (PeachMhiStopped(p))
+                return STATUS_CANCELLED;
             WriteAddress(p, ring->Doorbell, ring->Context->Write.Low);
         }
     }
     return m->StateEventCode == 0xff ? STATUS_DEVICE_PROTOCOL_ERROR : STATUS_SUCCESS;
+}
+
+static NTSTATUS
+DrainEvents(PEACH_DEVICE *p)
+{
+    ULONG pass;
+
+    // The worker is the sole consumer. Sweep again if a device update could
+    // have landed on an earlier ring while another ring was being drained.
+    for (pass = 0; pass < EventSweepLimit; ++pass) {
+        LONG irq = InterlockedCompareExchange(&p->IsrCount, 0, 0);
+        ULONG events = p->Mhi->EventsSeen;
+        NTSTATUS status = SweepEvents(p);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (events == p->Mhi->EventsSeen && irq == InterlockedCompareExchange(&p->IsrCount, 0, 0))
+            break;
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -635,8 +676,10 @@ WaitForStage(PEACH_DEVICE *p, ULONG Stage, ULONG TimeoutMs)
     NTSTATUS status;
     BOOLEAN met = FALSE, first = TRUE;
 
-    delay.QuadPart = -100000; // 10 ms fallback for transitions without an interrupt.
-    do {
+    delay.QuadPart = Stage == StageTx || Stage == StageRx ? -10000 : -100000;
+    for (;;) {
+        LONG irq = InterlockedCompareExchange(&p->IsrCount, 0, 0);
+
         status = Sample(p, Stage, first);
         if (!NT_SUCCESS(status))
             return status;
@@ -688,9 +731,12 @@ WaitForStage(PEACH_DEVICE *p, ULONG Stage, ULONG TimeoutMs)
         }
         if (met)
             return STATUS_SUCCESS;
-        (void)KeWaitForSingleObject(&p->Bhi.Event, Executive, KernelMode, FALSE, &delay);
-    } while (Now100ns() < limit);
-    return STATUS_IO_TIMEOUT;
+        // Check the deadline only after a final scan of all posted event rings.
+        if (Now100ns() >= limit)
+            return STATUS_IO_TIMEOUT;
+        if (irq == InterlockedCompareExchange(&p->IsrCount, 0, 0))
+            (void)KeWaitForSingleObject(&p->Bhi.Event, Executive, KernelMode, FALSE, &delay);
+    }
 }
 
 static NTSTATUS
@@ -915,6 +961,43 @@ PeachMhiCollectRddm(PEACH_DEVICE *p)
     ReportRddm(m, phase, status);
 }
 
+static VOID
+TraceStart(PEACH_DEVICE *p, MHI_RING_CONTEXT *Command, ULONG Channel, ULONG Step, NTSTATUS Status)
+{
+    PEACH_MHI_CONTEXT *m = p->Mhi;
+    MHI_START_SAMPLE *s = &m->StartTrace[m->StartSamples++];
+    ULONG i;
+
+    s->Channel = Channel;
+    s->Step = Step;
+    s->ElapsedMs = (ULONG)((Now100ns() - m->Start) / 10000);
+    s->Status = (ULONG)Status;
+    s->Isr = (ULONG)InterlockedCompareExchange(&p->IsrCount, 0, 0);
+    s->Ack = (ULONG)InterlockedCompareExchange(&p->IsrAckCount, 0, 0);
+    s->Dpc = (ULONG)InterlockedCompareExchange(&p->DpcCount, 0, 0);
+    s->NoLatch = (ULONG)InterlockedCompareExchange(&p->IsrNoLatch, 0, 0);
+    s->Coalesced = (ULONG)InterlockedCompareExchange(&p->IsrDpcCoalesced, 0, 0);
+    s->CmdReadLow = Command->Read.Low;
+    s->CmdReadHigh = Command->Read.High;
+    s->CmdWrite = Command->Write.Low;
+    s->CmdCode = m->CommandCode;
+    s->CompletionRing = m->CommandRingSeen;
+    s->MhiStatus = m->StatusRegister;
+    s->EeEvent = m->EeEventCode;
+    for (i = 0; i < (m->UseStockEvents ? StockPostedEvents : DefaultEvents); ++i) {
+        PEACH_EVENT_RING *ring = &m->Events[i];
+        volatile MHI_TRE *next = &ring->Elements[ring->Consumer];
+
+        s->Ring[i].ReadLow = ring->Context->Read.Low;
+        s->Ring[i].ReadHigh = ring->Context->Read.High;
+        s->Ring[i].Consumer = ring->Address + ring->Consumer * sizeof(*next);
+        s->Ring[i].Write = ring->Context->Write.Low;
+        KeMemoryBarrier();
+        s->Ring[i].NextType = next->TypeAndChannel;
+        s->Ring[i].NextCode = next->LengthOrCode;
+    }
+}
+
 static NTSTATUS
 StartChannel(PEACH_DEVICE *p, ULONG Channel, ULONG Index)
 {
@@ -924,18 +1007,41 @@ StartChannel(PEACH_DEVICE *p, ULONG Channel, ULONG Index)
     MHI_RING_CONTEXT *channels = (MHI_RING_CONTEXT *)buffer;
     MHI_RING_CONTEXT *cmd = (MHI_RING_CONTEXT *)(buffer + CommandContextOffset);
     MHI_TRE *commands = (MHI_TRE *)(buffer + CommandRingOffset);
+    ULONG stage = Channel == IpcrTx ? StageTx : StageRx;
+    ULONG address = base + CommandRingOffset + Index * sizeof(MHI_TRE);
+    NTSTATUS status;
 
     if (PeachMhiStopped(p))
         return STATUS_CANCELLED;
     channels[Channel].Config = BurstDisabled | ChannelEnabled;
+    commands[Index].Pointer = 0;
+    commands[Index].LengthOrCode = 0;
     commands[Index].TypeAndChannel = (Channel << 24) | (StartCommand << 16);
     m->CommandPending = TRUE;
     m->CommandCode = 0;
+    m->CommandRingSeen = MAXULONG;
     m->CommandIndex = Index;
-    cmd->Write.Low = base + CommandRingOffset + (Index + 1) * sizeof(MHI_TRE);
+    cmd->Write.Low = base + CommandRingOffset + ((Index + 1) % CommandEntries) * sizeof(MHI_TRE);
     KeMemoryBarrier();
     WriteAddress(p, MhiCommandDb, cmd->Write.Low);
-    return WaitForStage(p, Channel == IpcrTx ? StageTx : StageRx, 3000);
+    (void)ReadMmio(p, MhiStatus); // Flush the posted command doorbell.
+    TraceStart(p, cmd, Channel, StartSubmitted, STATUS_PENDING);
+    status = WaitForStage(p, stage, 3000);
+    if (status == STATUS_IO_TIMEOUT) {
+        TraceStart(p, cmd, Channel, StartDeadline, status);
+        // Repeat the notification for the same published producer once if the
+        // device still reports the old slot. Do not enqueue a second START.
+        if (!PeachMhiStopped(p) && m->ExecEnv == EeAmss && (m->StatusRegister & StateMask) == StateM0 &&
+            !cmd->Read.High && cmd->Read.Low == address) {
+            KeMemoryBarrier();
+            WriteAddress(p, MhiCommandDb, cmd->Write.Low);
+            (void)ReadMmio(p, MhiStatus);
+            TraceStart(p, cmd, Channel, StartRering, STATUS_PENDING);
+        }
+        status = WaitForStage(p, stage, 1000);
+    }
+    TraceStart(p, cmd, Channel, StartFinished, status);
+    return status;
 }
 
 static VOID
@@ -986,6 +1092,16 @@ WaitIpcrEvent(PEACH_DEVICE *p)
 
     delay.QuadPart = -100000;
     (void)KeWaitForSingleObject(&p->Bhi.Event, Executive, KernelMode, FALSE, &delay);
+}
+
+NTSTATUS
+PeachMhiControlPoll(PEACH_DEVICE *p)
+{
+    NTSTATUS status = PollIpcr(p);
+
+    if (NT_SUCCESS(status) && (p->Mhi->StatusRegister & StateMask) != StateM0)
+        return STATUS_DEVICE_NOT_READY;
+    return status;
 }
 
 static VOID
@@ -1172,13 +1288,13 @@ PeachMhiRun(WDFDEVICE Device)
         goto done;
     }
     PostReceive(p);
-    if (p->Mode == PeachWlfw) {
-        phase = L"mhi-wlfw";
+    if (p->Mode >= PeachWlfw) {
+        phase = p->Mode == PeachWmi ? L"mhi-wmi" : L"mhi-wlfw";
         SaveDword(m, L"MhiIpcrTxConsumedOnStop", FALSE);
         Report(m, phase, STATUS_SUCCESS);
         status = PeachWlfwRun(p, m->Key);
         if (NT_SUCCESS(status))
-            phase = L"mhi-wlfw-ready";
+            phase = p->Mode == PeachWmi ? L"mhi-wmi-ready" : L"mhi-wlfw-ready";
         SaveDword(m, L"MhiIpcrTxCompletion", m->TxCompletion);
         SaveDword(m, L"MhiIpcrTxOutstanding", m->TxPending);
         goto done;

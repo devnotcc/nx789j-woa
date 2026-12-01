@@ -10,7 +10,8 @@ enum {
     QrtrData = 1, QrtrHello = 2, QrtrBye = 3, QrtrNewServer = 4, QrtrDelServer = 5,
     QrtrDelClient = 6, QrtrResumeTx = 7, QrtrNewLookup = 10,
     QmiHeader = 7, QmiReq = 0, QmiResp = 2, QmiInd = 4, WlfwService = 0x45,
-    WlfwIndRegister = 0x20, WlfwFwReady = 0x21, WlfwCap = 0x24, WlfwBdf = 0x25,
+    WlfwIndRegister = 0x20, WlfwFwReady = 0x21, WlfwWlanMode = 0x22, WlfwWlanCfg = 0x23,
+    WlfwCap = 0x24, WlfwBdf = 0x25, WlfwWlanIni = 0x2f,
     WlfwHostCap = 0x34, WlfwRequestMem = 0x35, WlfwRespondMem = 0x36,
     WlfwMemReady = 0x37, WlfwInitDone = 0x38, WlfwM3 = 0x3c, WlfwAux = 0x5a, WlfwTme = 0x5b,
     WlfwCalDownload = 0x28, WlfwCalUpdate = 0x2a, WlfwCalDone = 0x3e, WlfwQdssMem = 0x3f,
@@ -18,7 +19,7 @@ enum {
     WlfwChunk = 6144, WlfwAssetLimit = 1024 * 1024, WlfwBdfLimit = 256 * 1024,
     WlfwMemSlots = 52, WlfwMemLimit = 64 * 1024 * 1024, WlfwLogLimit = 512,
     WlfwAlignment = 64 * 1024,
-    TlvPrefix = 48, StageMs = 10000, ReadyMs = 20000, RunMs = 120000, TxMs = 3000,
+    TlvPrefix = 48, StageMs = 10000, ReadyMinMs = 20000, ReadyMs = 60000, RunMs = 120000, TxMs = 3000,
     BdfElf = 1, BdfRegdb = 4,
     TmeNotAttempted = 0, TmeMissing, TmeAccepted, TmeRejected, TmeRestrictedContinued
 };
@@ -147,11 +148,11 @@ MemoryOptions(WLFW_CONTEXT *w)
     if (NT_SUCCESS(status))
         status = ReadOption(w, L"QmiForceDelayed", 0, &w->ForceDelayed);
     if (NT_SUCCESS(status))
-        status = ReadOption(w, L"QmiTmeContinue53", 0, &w->TmeContinue53);
+        status = ReadOption(w, L"QmiTmeContinue53", 1, &w->TmeContinue53);
     if (NT_SUCCESS(status))
-        status = ReadOption(w, L"QmiQdssConfig", 0, &w->QdssConfig);
+        status = ReadOption(w, L"QmiQdssConfig", 1, &w->QdssConfig);
     if (NT_SUCCESS(status))
-        status = ReadOption(w, L"QmiCalIndications", 0, &w->CalIndications);
+        status = ReadOption(w, L"QmiCalIndications", 1, &w->CalIndications);
     if (NT_SUCCESS(status))
         status = ReadOption(w, L"QmiReadyWaitMs", ReadyMs, &w->ReadyWaitMs);
     Dword(w, L"QmiEffectiveMemMax", w->MemMaximum);
@@ -166,7 +167,7 @@ MemoryOptions(WLFW_CONTEXT *w)
     if ((w->MemMaximum != 0xafffffffUL && w->MemMaximum != MAXULONG) ||
         (w->MemAlign != PAGE_SIZE && w->MemAlign != WlfwAlignment) || w->ForceDelayed > 1 ||
         w->TmeContinue53 > 1 || w->QdssConfig > 1 || w->CalIndications > 1 ||
-        w->ReadyWaitMs < ReadyMs || w->ReadyWaitMs > 60000)
+        w->ReadyWaitMs < ReadyMinMs || w->ReadyWaitMs > ReadyMs)
         return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }
@@ -727,6 +728,13 @@ ReadCaps(WLFW_CONTEXT *w)
     if (p && size == 8)
         w->Capabilities = Get64(p);
     Save(w, L"QmiFwCapabilities", REG_QWORD, &w->Capabilities, sizeof(w->Capabilities));
+    p = FindTlv(w->Reply, w->ResponseSize, 0x1c, &size);
+    if (p && size >= 16) {
+        w->Device->CmemBase = (ULONG)Get64(p);
+        w->Device->CmemSize = (ULONG)Get64(p + 8);
+    }
+    Dword(w, L"QmiCmemBase", w->Device->CmemBase);
+    Dword(w, L"QmiCmemSize", w->Device->CmemSize);
     p = FindTlv(w->Reply, w->ResponseSize, 0x22, &size);
     Dword(w, L"QmiOlCprBytes", size);
     if (p && size)
@@ -868,6 +876,61 @@ SendDmaFile(WLFW_CONTEXT *w, PCWSTR Path, PCWSTR AlternatePath, USHORT Id, PEACH
 }
 
 static NTSTATUS
+StartWlan(WLFW_CONTEXT *w)
+{
+    enum { In = 1, Out, InOut, Host, NoInterrupt = 8 };
+    // WCN7850 target tables used by the Peach v2 ath12k profile.
+    static const ULONG pipes[][5] = {
+        {0, Out, 32, 2048, 0}, {1, In, 32, 2048, 0}, {2, In, 32, 2048, 0},
+        {3, Out, 32, 2048, 0}, {4, Out, 256, 256, NoInterrupt},
+        {5, In, 32, 2048, 0}, {6, InOut, 32, 16384, 0},
+        {7, Host, 0, 0, NoInterrupt}, {8, InOut, 32, 16384, 0}
+    };
+    static const ULONG services[][3] = {
+        {0x104, Out, 3}, {0x104, In, 2}, {0x102, Out, 3}, {0x102, In, 2},
+        {0x101, Out, 3}, {0x101, In, 2}, {0x103, Out, 3}, {0x103, In, 2},
+        {0x100, Out, 3}, {0x100, In, 2}, {0x001, Out, 0}, {0x001, In, 2},
+        {0x300, Out, 4}, {0x300, In, 1}, {0, 0, 0}
+    };
+    ULONG shadow[PEACH_CE_SHADOW_COUNT];
+    ULONG count;
+    NTSTATUS status;
+
+    Phase(w, L"wlfw-wlan-ini");
+    ByteTlv(w, 0x10, 1);
+    status = Request(w, WlfwWlanIni);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    Phase(w, L"wlfw-wlan-cfg");
+    AddTlv(w, 0x10, "WIN", 3);
+    w->Chunk[0] = RTL_NUMBER_OF(pipes);
+    RtlCopyMemory(w->Chunk + 1, pipes, sizeof(pipes));
+    AddTlv(w, 0x11, w->Chunk, 1 + sizeof(pipes));
+    w->Chunk[0] = RTL_NUMBER_OF(services);
+    RtlCopyMemory(w->Chunk + 1, services, sizeof(services));
+    AddTlv(w, 0x12, w->Chunk, 1 + sizeof(services));
+    count = PeachCeShadowConfig(shadow);
+    if (count != RTL_NUMBER_OF(shadow))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    w->Chunk[0] = (UCHAR)count;
+    RtlCopyMemory(w->Chunk + 1, shadow, sizeof(shadow));
+    AddTlv(w, 0x17, w->Chunk, 1 + sizeof(shadow));
+    status = Request(w, WlfwWlanCfg);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    Phase(w, L"wlfw-wlan-mode-on");
+    DwordTlv(w, 0x01, 0); // Mission mode.
+    ByteTlv(w, 0x10, 0);  // Hardware debug disabled.
+    status = Request(w, WlfwWlanMode);
+    if (!NT_SUCCESS(status))
+        return status;
+    Phase(w, L"wlfw-wlan-on");
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 BootWlfw(WLFW_CONTEXT *w)
 {
     static const WCHAR hex[] = L"0123456789abcdef";
@@ -1003,7 +1066,7 @@ BootWlfw(WLFW_CONTEXT *w)
     Phase(w, L"wlfw-wait-ready");
     w->ReadyWaitStart = (ULONG)((Clock100ns() - w->Start) / 10000);
     deadline = Until(w, w->ReadyWaitMs);
-    while (!w->InitDone && !w->FwReady) {
+    while (!w->InitDone && (!w->FwReady || w->Device->Mode == PeachWmi)) {
         status = Pump(w, deadline);
         if (!NT_SUCCESS(status))
             return status;
@@ -1024,15 +1087,20 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
     w->Device = p;
     w->Key = Key;
     w->Board = MAXULONG;
+    p->CmemBase = 0;
+    p->CmemSize = 0;
     w->Start = Clock100ns();
     w->Budget = w->Start + RunMs * 10000ULL;
     KeQuerySystemTimePrecise(&time);
     Save(w, L"QmiReportTime", REG_QWORD, &time, sizeof(time));
     Dword(w, L"QmiSchema", 7);
+    Dword(w, L"WmiSchema", 0);
     Dword(w, L"QmiServerPort", 0);
     Dword(w, L"QmiServerInstance", 0);
     Dword(w, L"QmiRegistrationFwStatusPresent", FALSE);
     Dword(w, L"QmiBoardId", MAXULONG);
+    Dword(w, L"QmiCmemBase", 0);
+    Dword(w, L"QmiCmemSize", 0);
     Dword(w, L"QmiOlCprBytes", 0);
     Text(w, L"QmiFwTimestamp", (const UCHAR *)"", 0);
     Text(w, L"QmiFwBuildId", (const UCHAR *)"", 0);
@@ -1058,6 +1126,8 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
     status = MemoryOptions(w);
     if (NT_SUCCESS(status))
         status = BootWlfw(w);
+    if (NT_SUCCESS(status) && p->Mode == PeachWmi)
+        status = StartWlan(w);
     Dword(w, L"QmiNtStatus", (ULONG)status);
     Dword(w, L"QmiElapsedMs", (ULONG)((Clock100ns() - w->Start) / 10000));
     Dword(w, L"QmiMessageCount", w->LogCount);
@@ -1090,5 +1160,7 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
         PeachFreeDma(p, &w->Tme);
     // The existing mode 5/6 stop path pins the adapter through the next fresh PCIe boot.
     ExFreePoolWithTag(w, 'flWN');
+    if (NT_SUCCESS(status) && p->Mode == PeachWmi)
+        status = PeachWmiBoot(p, Key);
     return status;
 }

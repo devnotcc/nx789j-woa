@@ -36,7 +36,7 @@ if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters') {
 pnputil /add-driver .\package\nxpeach.inf /install
 ```
 
-The expected public certificate SHA-1 thumbprint is `D26B8FAA9A354F93EE1273964E4D21ECB6747072`. Note the published `oemNN.inf` and verify that the installed driver is version `0.9.0.0`. The INF retains one native PCI MSI and the historical `LineGsiv=1` setting. The driver leaves the resource requirements intact. It binds only the PCI function.
+The expected public certificate SHA-1 thumbprint is `D26B8FAA9A354F93EE1273964E4D21ECB6747072`. Note the published `oemNN.inf` and verify that the installed driver is version `0.10.0.0`. The INF retains one native PCI MSI and the historical `LineGsiv=1` setting. The driver leaves the resource requirements intact. It binds only the PCI function.
 
 ## Arm the current platform
 
@@ -339,7 +339,7 @@ Both existing real dumps now decode as twelve-member RDDM tables. [WLFW-MEMORY.m
 
 ## Round 9 TME-L and firmware ready
 
-Use the signed 0.9.0.0 package, mode 6 with one native MSI, and the same memory options as the successful owner 0.8.0.2 run. Keep the existing stock REGDB, `bdwlan.eff`, M3 and AUX. Stage the verified TME-L file in `C:\peach-stage1\fw\` for every comparison below. Stage the QDSS v2 file there for the QDSS trial. These assets come from `wifi/fw/peach`.
+This section records the 0.9.0.0 experiments and asset hashes. Use the Round 10 instructions for the current package and defaults. The Round 9 trials used mode 6, one native MSI, the owner 0.8.0.2 memory options, and stock REGDB, `bdwlan.eff`, M3 and AUX. TME-L and QDSS v2 stage in `C:\peach-stage1\fw\` from `wifi/fw/peach`.
 
 | Asset | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -361,3 +361,41 @@ Use fresh owner-controlled boots with the usual one-shot PCIe/MSI/arm steps and 
 4. If the terminal indications are still absent, change only `QmiQdssConfig` first. If QDSS receives two ACKs and firmware still waits, test the CAL_DONE registration and longer ready wait in separate runs. Use the same boot PDC setting for each pair being compared.
 
 Retain `qmi.txt`, `mhi.txt`, `bhi.txt`, the registry capture, UEFI PDC results and any new RDDM. `QmiTmeOutcome` values are 0 not reached, 1 asset missing, 2 accepted, 3 failed, and 4 restricted response followed by continuation. Raw result/error `0xffffffff` means no matched result was available. For the QDSS v2 file expect 6144 and 97 accepted bytes in its two ACKed segments, for 6241 total. In `qmi.txt` compare the registration status with actual indication frames. `wlfw-ready` requires `0x21` or `0x38` on the wire. `wlfw-wait-ready` with MHI still in AMSS means the host observed neither indication before its deadline.
+
+## Round 10 START reliability and mode 7
+
+Install the signed 0.10.0.0 package. Keep the known one-MSI UEFI/ACPI path, stock v2 assets and `SmmuShare=1`. The assets include `tmel_peach_20.elf` and `qdss_trace_config_v2.cfg` with the Round 9 hashes above. Keep the same UEFI PDC setting used for the successful 0.9.0.0 run so the START comparison changes only the driver. Use the normal fresh-boot and one-shot arming instructions from modes 5 and 6.
+
+Remove stale overrides for `QmiTmeContinue53`, `QmiQdssConfig`, `QmiCalIndications` and `QmiReadyWaitMs` or set them explicitly as below. The defaults in 0.10.0.0 are now continuation on the exact `0x53` response, QDSS v2 upload, CAL_DONE registration, and 60000 ms. Overrides of 0 still disable the corresponding experiment. A shorter wait can be selected down to 20000 ms. Mode 6 stops at WLFW as before.
+
+```powershell
+$key = 'HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
+reg add $key /v ImsiMode /t REG_DWORD /d 6 /f
+reg add $key /v SmmuShare /t REG_DWORD /d 1 /f
+reg add $key /v QmiTmeContinue53 /t REG_DWORD /d 1 /f
+reg add $key /v QmiQdssConfig /t REG_DWORD /d 1 /f
+reg add $key /v QmiCalIndications /t REG_DWORD /d 1 /f
+reg add $key /v QmiReadyWaitMs /t REG_DWORD /d 60000 /f
+reg add $key /v BhiArm /t REG_DWORD /d 1 /f
+```
+
+1. Repeat mode 6 on at least six fresh runs with the same settings. Retain the report for every run. Compare channel 20 and 21 START separately.
+2. After mode 6 shows `QmiInitDone=1` and a received `0x38` in `qmi.txt`, use a fresh trial with `ImsiMode=7` and re-arm. Mode 7 specifically waits for `0x38` before sending WLAN_INI, WLAN_CFG or WLAN_MODE. Gather `mhi.txt`, `qmi.txt`, `wmi.txt`, the registry export and any new RDDM. Wait for the terminal status before collecting.
+3. Use `ImsiMode=6` for fallback, or clear arming and the owner boot flags to revert to ordinary enumeration. Keep the existing fresh-start requirement after any DMA-publishing run.
+
+| Report | Interpretation |
+| --- | --- |
+| START finishes with command code 1 | `completionRing` shows where the matching completion arrived. Compare ISR, receiver ACK, DPC and ring pointers between the submitted and finished rows. The worker polls both posted rings even when the DPC is coalesced. |
+| START reaches `deadline`, and command RP is still at the submitted slot | With AMSS/M0 present, one `re-ring` may follow. WP is identical to the first write. A subsequent code 1 establishes recovery of the original command. |
+| START reaches `deadline`, and command RP has reached WP | The device advanced past the command. The worker gives the event rings one final bounded wait. A timeout here points to completion publication or delivery, with no second START submitted. If a ring's device RP advanced, compare the host RP, WP and sampled TRE. The raw next TRE is only meaningful with the pointers. |
+| `wlfw-wlan-ini`, `wlfw-wlan-cfg`, `wlfw-wlan-mode-on` | Inspect the QMI result/error and TLV tags for `0x2f`, `0x23` and `0x22` respectively. All three must be acknowledged before CE programming. |
+| `wmi-ce-program` | Compare selected window, last CE ring, pointer and phase status. The driver refuses to program a ring whose enable bit is already set. |
+| `wmi-htc-ready`, `wmi-htc-connect-htt`, `wmi-htc-connect-wmi` | Compare CE1/CE2 completions and HTC credit/response fields. The driver posts RX to both pipes and uses CE0 for HTC control. |
+| `wmi-service-ready` | Check events `0x1`, `0x4009`, and `0x4022` when service 220 is advertised. The report retains the service bitmap, PHY and HW mode caps, per-PHY regulatory TLVs, and the reported MSDU/fragment limits. Country data requires the firmware to emit the corresponding event. |
+| `wmi-init-prerequisites` with `STATUS_NOT_SUPPORTED` | WMI service readiness cleared. This package stops at the missing QCC2072 common DP/REO ring and negotiated host-memory prerequisites for WMI_INIT. Final READY normally follows WMI_INIT. |
+| `wmi-ready` | A real WMI event `0x2` with init status zero came over CE. Base and any supplied extra MAC addresses appear in `wmi.txt`. |
+
+## Round 11 result (0.11.0.0, phone, 2026-12-01 17:17)
+`m10_arm.ps1 -Mode 7`: SERVICE_READY, SERVICE_READY_EXT, SERVICE_READY_EXT2, DP common + pdev (REO/WBM/TCL) setup,
+WMI_INIT (no host memory requests), **WMI READY, init status 0, MAC 00:03:7f:12:31:7c**, `WmiPhase=wmi-ready`,
+2 PHYs, 2 HW modes, 10 events, firmware healthy (MHISTATUS 0x201, no RDDM). Interpretation: control plane complete.

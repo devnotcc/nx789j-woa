@@ -24,10 +24,12 @@ clang-19 "${opts[@]}" -Wall -Wextra -Werror -o nxpeach.obj "$here/nxpeach.c"
 clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_bhi.obj "$here/peach_bhi.c"
 clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_mhi.obj "$here/peach_mhi.c"
 clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_wlfw.obj "$here/peach_wlfw.c"
+clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_ce.obj "$here/peach_ce.c"
+clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_dp.obj "$here/peach_dp.c"
 lld-link-19 /driver /subsystem:native,10.0 /dynamicbase /fixed:no /include:NxRelocAnchor \
   /include:_load_config_used /guard:cf \
   /machine:arm64 /entry:FxDriverEntry /nodefaultlib /release /version:10.0 /tsaware:no \
-  /out:"$here/package/nxpeach.sys" nxpeach.obj peach_bhi.obj peach_mhi.obj peach_wlfw.obj \
+  /out:"$here/package/nxpeach.sys" nxpeach.obj peach_bhi.obj peach_mhi.obj peach_wlfw.obj peach_ce.obj peach_dp.obj \
   "/libpath:$wdk/Lib/$kit/km/ARM64" "/libpath:$wdk/Lib/wdf/kmdf/ARM64/$kmdf" \
   wdfdriverentry.lib wdfldr.lib bufferoverflowfastfailk.lib ntoskrnl.lib hal.lib
 cp "$here/nxpeach.inf" "$here/package/nxpeach.inf"

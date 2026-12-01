@@ -4,7 +4,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 
-enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4, PeachMhi = 5, PeachWlfw = 6 };
+enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4, PeachMhi = 5, PeachWlfw = 6, PeachWmi = 7 };
 
 #define PEACH_SBL_BYTES 0x80000UL
 #define PEACH_FW_BYTES  6869056UL
@@ -51,9 +51,13 @@ typedef struct {
     ULONG MsiCapability, MsiAddress, MsiData, MsiMask;
     ULONG DbiId, DbiAddressLo, DbiAddressHi, DbiEnable, DbiMask, DbiStatus;
     volatile LONG IsrArmed, IsrCount, IsrAckCount, LastIsrStatus, LastIsrReadback;
+    volatile LONG DpcCount, IsrNoLatch, IsrDpcCoalesced;
+    ULONG CmemBase, CmemSize;
     PEACH_BHI_CONTEXT Bhi;
     PEACH_MHI_CONTEXT *Mhi;
 } PEACH_DEVICE;
+
+typedef struct _PEACH_DP PEACH_DP;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PEACH_DEVICE, PeachGet)
 
@@ -78,5 +82,15 @@ BOOLEAN PeachMhiStopped(PEACH_DEVICE *p);
 NTSTATUS PeachIpcrSend(PEACH_DEVICE *p, const UCHAR *Data, ULONG Size, ULONGLONG Deadline);
 NTSTATUS PeachIpcrReceive(PEACH_DEVICE *p, UCHAR *Data, ULONG *Size, ULONGLONG Deadline);
 NTSTATUS PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key);
+NTSTATUS PeachMhiControlPoll(PEACH_DEVICE *p);
+NTSTATUS PeachWmiBoot(PEACH_DEVICE *p, WDFKEY Key);
+ULONG PeachCeShadowConfig(ULONG *Addresses);
+NTSTATUS PeachDpAllocate(PEACH_DEVICE *p, PEACH_DP **OutDp);
+NTSTATUS PeachDpInitCommon(PEACH_DP *dp, ULONG *LastReg, ULONG *LastRingId, ULONG *CmemBaseUsed);
+NTSTATUS PeachDpInitPdev(PEACH_DP *dp, ULONG *LastReg, ULONG *LastRingId);
+BOOLEAN PeachDpPublished(const PEACH_DP *dp);
+VOID PeachDpCleanup(PEACH_DP *dp);
+
+#define PEACH_CE_SHADOW_COUNT 8
 
 #endif

@@ -31,6 +31,9 @@ original license header is kept in the file. Nothing from these projects is reli
 - Parts of the `nxpeach` Wi-Fi driver and its design notes (`wifi/drv/*.md`, the round 1-5 task results) were
   written by ChatGPT (OpenAI Codex) from the briefs in `wifi/drv/BRIEF*.md`, then reviewed, changed and tested on the
   phone by the owner's agent.
+- The round 11 code of `nxpeach` (`peach_dp.c` datapath rings, WMI SERVICE_READY_EXT/EXT2, WMI_INIT up to WMI READY)
+  was written by Gemini (Google Antigravity) from `wifi/drv/BRIEF11.md`, then built and tested on the phone by the
+  owner's agent.
 - Toolchain: LLVM/clang/lld (Windows driver builds in WSL), the Windows Driver Kit packages, Python.
 
 If you find something here that came from your work and is not credited correctly, please open an issue.

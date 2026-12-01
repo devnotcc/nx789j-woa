@@ -1,4 +1,4 @@
-"""Send commands to the already-open UEFI shell on COM3.  python serial_com3.py out.log "cmd1" "cmd2" ..."""
+"""Send commands to the already-open UEFI shell on COM3.  python com3.py out.log "cmd1" "cmd2" ..."""
 import re, serial, sys, time
 s = serial.Serial("COM3", 115200, timeout=0.3); log = open(sys.argv[1], "a", newline="\n")
 def pump(n):
