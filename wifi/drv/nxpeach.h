@@ -4,7 +4,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 
-enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4, PeachMhi = 5, PeachWlfw = 6, PeachWmi = 7 };
+enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4, PeachMhi = 5, PeachWlfw = 6, PeachWmi = 7, PeachScan = 8 };
 
 #define PEACH_SBL_BYTES 0x80000UL
 #define PEACH_FW_BYTES  6869056UL
@@ -90,6 +90,25 @@ NTSTATUS PeachDpInitCommon(PEACH_DP *dp, ULONG *LastReg, ULONG *LastRingId, ULON
 NTSTATUS PeachDpInitPdev(PEACH_DP *dp, ULONG *LastReg, ULONG *LastRingId);
 BOOLEAN PeachDpPublished(const PEACH_DP *dp);
 VOID PeachDpCleanup(PEACH_DP *dp);
+
+#define PEACH_HTT_RX_RINGS 6
+enum { PeachRxMpduOffset = 140, PeachRxHeaderOffset = 264, PeachRxPayloadOffset = 392 };
+typedef struct {
+    ULONG HostId, PdevId, HttId, Type, Entries, EntryWords;
+    ULONG Base, Head, Tail;
+} PEACH_HTT_RX_RING;
+
+typedef struct {
+    ULONG RefillPosted, RefillTaken, MonitorPosted, MonitorTaken, Returned, Reposted;
+    ULONG ReoCompleted, WbmCompleted, RxdmaErrors, Unmatched, DpMgmt, LastPointer;
+    ULONG MacTaken[2];
+} PEACH_HTT_RX_STATS;
+
+typedef VOID (*PEACH_DP_MGMT)(PVOID Context, const UCHAR *Data, ULONG Bytes, ULONG Frequency, LONG Rssi);
+NTSTATUS PeachDpRxPrepare(PEACH_DP *dp, PEACH_HTT_RX_RING *Rings);
+VOID PeachDpRxPublish(PEACH_DP *dp);
+NTSTATUS PeachDpRxPoll(PEACH_DP *dp, PEACH_DP_MGMT Mgmt, PVOID Context);
+VOID PeachDpRxStats(const PEACH_DP *dp, PEACH_HTT_RX_STATS *Stats);
 
 #define PEACH_CE_SHADOW_COUNT 8
 

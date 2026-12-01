@@ -147,7 +147,7 @@ ReadMode(WDFDRIVER Driver)
         status = WdfRegistryQueryULong(key, &name, &mode);
         WdfRegistryClose(key);
     }
-    return NT_SUCCESS(status) && mode >= PeachMsi && mode <= PeachWmi ? mode : PeachMemoryOnly;
+    return NT_SUCCESS(status) && mode >= PeachMsi && mode <= PeachScan ? mode : PeachMemoryOnly;
 }
 
 BOOLEAN

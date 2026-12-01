@@ -68,7 +68,26 @@ enum {
 
     DpRdpMaxRings = 256,
     DpDscpTidTblBytes = 24,
-    DpDscpTidEntries = 32
+    DpDscpTidEntries = 32,
+
+    RxRefill = 0, RxMac0, RxMac1, RxError, RxMonitor0, RxMonitor1,
+    RxLmacBase = 160, RxBufferBytes = 2048, RxBuffers = 2048, RxMonitorBuffers = 1023,
+    RxSlabBuffers = 32, RxDataSlabs = RxBuffers / RxSlabBuffers,
+    RxMonSlabs = (2 * RxMonitorBuffers + RxSlabBuffers - 1) / RxSlabBuffers,
+    RxRefillEntries = 4096, RxRbm = 6, RxReapBudget = 32,
+    QccRxPaddingWord = 44, QccRxLength = 76, QccRxDecap = 80, QccRxRssi = 92,
+    QccRxFrequency = 104, QccRxError = 124,
+    QccRxDone = 128
+};
+
+// HTT ring IDs and target pdev numbering from ath12k_dp_tx_get_ring_id_type.
+static const PEACH_HTT_RX_RING LmacRings[PEACH_HTT_RX_RINGS] = {
+    {160, 0, 5, 2, RxRefillEntries, 2, 0, 0, 0}, // Common host-to-firmware buffer supply.
+    {161, 1, 0, 1, 2048, 2, 0, 0, 0}, // Firmware fills these two MAC buffer rings.
+    {169, 2, 0, 1, 2048, 2, 0, 0, 0},
+    {186, 1, 7, 0, 1024, 8, 0, 0, 0},
+    {185, 1, 1, 1, 1024, 2, 0, 0, 0},
+    {193, 2, 1, 1, 1024, 2, 0, 0, 0}
 };
 
 typedef enum {
@@ -140,6 +159,12 @@ struct _PEACH_DP {
     PEACH_DMA WbmIdleRing;
     PEACH_DMA LinkBanks[DpLinkDescBanks];
     PEACH_DMA Rings[DpRingCount];
+    PEACH_DMA RxWrp, RxLmac[PEACH_HTT_RX_RINGS], RxData[RxDataSlabs], RxMon[RxMonSlabs];
+    ULONG RxCursor[PEACH_HTT_RX_RINGS], DpConsumer[DpRingCount];
+    ULONG RxHead, RxPendingRead, RxPendingUsed;
+    USHORT RxCookies[RxBuffers], RxPending[RxBuffers];
+    PEACH_HTT_RX_STATS RxStats;
+    BOOLEAN RxPublished;
     BOOLEAN Published;
     ULONG SavedWindow;
     ULONG CurrentWindow;
@@ -671,6 +696,290 @@ PeachDpPublished(const PEACH_DP *dp)
     return dp && dp->Published;
 }
 
+static ULONG
+RxAddress(const PEACH_DMA *Slabs, ULONG Index)
+{
+    const PEACH_DMA *slab = &Slabs[Index / RxSlabBuffers];
+
+    return slab->Logical.LowPart + (Index % RxSlabBuffers) * RxBufferBytes;
+}
+
+static VOID
+SetRxToken(PEACH_DP *dp, ULONG Cookie, ULONG Address)
+{
+    ULONG page = Cookie / 512;
+    PUCHAR sptSlab = dp->SptSlabs[page / DpSptSlabPages].Va;
+    ULONGLONG *spt = (ULONGLONG *)(sptSlab + (page % DpSptSlabPages) * PAGE_SIZE);
+
+    // The converter copies this opaque token into the completion descriptor.
+    // Reaping validates both the cookie and the token against our own pool.
+    spt[Cookie % 512] = Address;
+}
+
+static VOID
+SetRefill(PEACH_DP *dp, ULONG Index, ULONG Cookie)
+{
+    ULONG slot = dp->RxHead, address = RxAddress(dp->RxData, Index);
+    PULONG words = dp->RxLmac[RxRefill].Va;
+
+    SetRxToken(dp, Cookie, address);
+    words[2 * slot] = address;
+    words[2 * slot + 1] = (Cookie << 12) | (RxRbm << 8);
+    dp->RxCookies[Index] = (USHORT)Cookie;
+    dp->RxHead = (slot + 1) % RxRefillEntries;
+}
+
+static NTSTATUS
+AllocRxSlabs(PEACH_DP *dp, PEACH_DMA *Slabs, ULONG Count)
+{
+    ULONG i;
+
+    for (i = 0; i < Count; ++i) {
+        NTSTATUS status;
+        if (PeachMhiStopped(dp->Device))
+            return STATUS_CANCELLED;
+        status = PeachAllocateDma(dp->Device, &Slabs[i], RxSlabBuffers * RxBufferBytes);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+PeachDpRxPrepare(PEACH_DP *dp, PEACH_HTT_RX_RING *Rings)
+{
+    NTSTATUS status;
+    ULONG i;
+    volatile ULONG *writePtr;
+
+    if (!dp || dp->RxWrp.Va || PeachMhiStopped(dp->Device))
+        return STATUS_DEVICE_NOT_READY;
+    status = PeachAllocateDma(dp->Device, &dp->RxWrp, PAGE_SIZE);
+    for (i = 0; NT_SUCCESS(status) && i < PEACH_HTT_RX_RINGS; ++i) {
+        PEACH_HTT_RX_RING ring = LmacRings[i];
+        ULONG wr = dp->RxWrp.Logical.LowPart + (ring.HostId - RxLmacBase) * sizeof(ULONG);
+        ULONG rd = dp->Rdp.Logical.LowPart + ring.HostId * sizeof(ULONG);
+
+        status = PeachAllocateDma(dp->Device, &dp->RxLmac[i], ring.Entries * ring.EntryWords * sizeof(ULONG));
+        if (!NT_SUCCESS(status))
+            return status;
+        ring.Base = dp->RxLmac[i].Logical.LowPart;
+        ring.Head = ring.Type ? wr : rd;
+        ring.Tail = ring.Type ? rd : wr;
+        Rings[i] = ring;
+    }
+    if (NT_SUCCESS(status))
+        status = AllocRxSlabs(dp, dp->RxData, RxDataSlabs);
+    if (NT_SUCCESS(status))
+        status = AllocRxSlabs(dp, dp->RxMon, RxMonSlabs);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    for (i = 0; i < RxBuffers; ++i)
+        SetRefill(dp, i, i + 1);
+    for (i = 0; i < 2; ++i) {
+        ULONG j, id = RxMonitor0 + i;
+        PULONG words = dp->RxLmac[id].Va;
+
+        for (j = 0; j < RxMonitorBuffers; ++j) {
+            ULONG index = i * RxMonitorBuffers + j;
+            ULONG cookie = 2 * RxBuffers + 1 + index;
+            ULONG address = RxAddress(dp->RxMon, index);
+
+            SetRxToken(dp, cookie, address);
+            words[2 * j] = address;
+            words[2 * j + 1] = (cookie << 12) | (RxRbm << 8);
+        }
+    }
+    writePtr = dp->RxWrp.Va;
+    KeMemoryBarrier();
+    writePtr[0] = RxBuffers * 2;
+    writePtr[LmacRings[RxMonitor0].HostId - RxLmacBase] = RxMonitorBuffers * 2;
+    writePtr[LmacRings[RxMonitor1].HostId - RxLmacBase] = RxMonitorBuffers * 2;
+    dp->RxStats.RefillPosted = RxBuffers;
+    dp->RxStats.MonitorPosted = 2 * RxMonitorBuffers;
+    return STATUS_SUCCESS;
+}
+
+VOID
+PeachDpRxPublish(PEACH_DP *dp)
+{
+    dp->RxPublished = TRUE;
+    dp->Device->Bhi.Retained = TRUE;
+    KeMemoryBarrier();
+}
+
+static VOID
+ReapRxBuffer(PEACH_DP *dp, ULONG Cookie, ULONG Address, BOOLEAN CheckToken, ULONG Token, ULONG Hi,
+             BOOLEAN Deliver, PEACH_DP_MGMT Mgmt, PVOID Context)
+{
+    ULONG index, taken;
+    const ULONG *rx;
+
+    if (!Cookie || Cookie > 2 * RxBuffers) {
+        ++dp->RxStats.Unmatched;
+        return;
+    }
+    index = (Cookie - 1) % RxBuffers;
+    if (dp->RxCookies[index] != Cookie || Address != RxAddress(dp->RxData, index) ||
+        (CheckToken && (Token != Address || Hi))) {
+        ++dp->RxStats.Unmatched;
+        return;
+    }
+    dp->RxCookies[index] = 0;
+    ++dp->RxStats.Returned;
+    taken = (dp->RxPendingRead + dp->RxPendingUsed) % RxBuffers;
+    dp->RxPending[taken] = (USHORT)Cookie;
+    ++dp->RxPendingUsed;
+    rx = (const ULONG *)((const UCHAR *)dp->RxData[index / RxSlabBuffers].Va +
+                         (index % RxSlabBuffers) * RxBufferBytes);
+    if (Deliver && (rx[QccRxDone / 4] & 0x80000000UL) &&
+        !(rx[QccRxError / 4] & 0x80000000UL)) {
+        ULONG length = rx[QccRxLength / 4] & 0x3fff;
+        ULONG phy = rx[QccRxFrequency / 4], channel = phy & 0xff, freq = 0;
+        ULONG decap = (rx[QccRxDecap / 4] >> 8) & 3;
+        ULONG payload = PeachRxPayloadOffset + ((rx[QccRxPaddingWord / 4] >> 26) & 3);
+        ULONG snr = rx[QccRxRssi / 4] & 0xff;
+        const UCHAR *frame = (const UCHAR *)rx + payload;
+
+        if ((phy >> 16) >= 5925 && (phy >> 16) <= 7125)
+            freq = phy >> 16; // The scan's channel list excludes 6 GHz.
+        else if (channel >= 1 && channel <= 14)
+            freq = channel == 14 ? 2484 : 2407 + 5 * channel;
+        else if (channel >= 36 && channel <= 173)
+            freq = 5000 + 5 * channel;
+        if (decap == 0 && length >= 4)
+            length -= 4; // Raw MSDU length includes the trailing FCS.
+        if (decap <= 1 && length >= 36 && length <= RxBufferBytes - payload - (decap == 0 ? 4 : 0) &&
+            snr < 95 && freq &&
+            (frame[0] == 0x80 || frame[0] == 0x50)) {
+            ++dp->RxStats.DpMgmt;
+            Mgmt(Context, frame, length, freq, (LONG)snr - 95);
+        }
+    }
+    RtlZeroMemory((PVOID)rx, RxBufferBytes);
+}
+
+static NTSTATUS
+PollHostRing(PEACH_DP *dp, ULONG RingIndex, PEACH_DP_MGMT Mgmt, PVOID Context)
+{
+    const PEACH_DP_RING_SPEC *ring = &DpRingSpecs[RingIndex];
+    volatile ULONG *readPtr = dp->Rdp.Va;
+    const ULONG *descriptors = dp->Rings[RingIndex].Va;
+    ULONG words = readPtr[ring->RingId], head, n = 0;
+    ULONG cursor = dp->DpConsumer[RingIndex];
+
+    KeMemoryBarrier();
+    if (words >= ring->Entries * ring->EntryWords || words % ring->EntryWords) {
+        dp->RxStats.LastPointer = words;
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    head = words / ring->EntryWords;
+    while (cursor != head && n < RxReapBudget) {
+        const ULONG *desc = descriptors + cursor * ring->EntryWords;
+        if (RingIndex == DpRingRxRel) {
+            ULONG info = desc[2], source = info & 7;
+
+            ++dp->RxStats.WbmCompleted;
+            if ((source == 1 || source == 2) && !(info & 0x800001c0UL)) {
+                if (info & 0x10000)
+                    ReapRxBuffer(dp, (desc[7] >> 8) & 0xfffff, desc[6], TRUE, desc[0], desc[1], FALSE, Mgmt, Context);
+                else if (!(desc[1] & 0xff))
+                    ReapRxBuffer(dp, desc[1] >> 12, desc[0], FALSE, 0, 0, FALSE, Mgmt, Context);
+            }
+        } else {
+            ++dp->RxStats.ReoCompleted;
+            if (!(desc[7] & 1) && !(desc[1] & 0xff))
+                ReapRxBuffer(dp, desc[1] >> 12, desc[0], FALSE, 0, 0,
+                             RingIndex != DpRingReoExcept && !(desc[4] & 4), Mgmt, Context);
+        }
+        cursor = (cursor + 1) % ring->Entries;
+        ++n;
+    }
+    if (!n)
+        return STATUS_SUCCESS;
+    dp->DpConsumer[RingIndex] = cursor;
+    KeMemoryBarrier();
+    return WriteAbs(dp, ring->R2Base + DpRingTpOffset, cursor * ring->EntryWords, NULL);
+}
+
+NTSTATUS
+PeachDpRxPoll(PEACH_DP *dp, PEACH_DP_MGMT Mgmt, PVOID Context)
+{
+    volatile ULONG *readPtr, *writePtr;
+    ULONG i, delta, tail = 0, startHead;
+    NTSTATUS status;
+
+    if (!dp || !dp->RxPublished)
+        return STATUS_SUCCESS;
+    if (PeachMhiStopped(dp->Device))
+        return STATUS_CANCELLED;
+    readPtr = dp->Rdp.Va;
+    writePtr = dp->RxWrp.Va;
+    for (i = 0; i < PEACH_HTT_RX_RINGS; ++i) {
+        const PEACH_HTT_RX_RING *ring = &LmacRings[i];
+        ULONG words = readPtr[ring->HostId], slot;
+
+        KeMemoryBarrier();
+        if (words >= ring->Entries * ring->EntryWords || words % ring->EntryWords) {
+            dp->RxStats.LastPointer = words;
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        slot = words / ring->EntryWords;
+        delta = (slot + ring->Entries - dp->RxCursor[i]) % ring->Entries;
+        dp->RxCursor[i] = slot;
+        if (i == RxRefill) {
+            tail = slot;
+            dp->RxStats.RefillTaken += delta;
+        } else if (i == RxError && delta) {
+            // These completions can reference WBM link descriptors. Drain the
+            // ring without treating a link as a host packet or reusing its DMA.
+            dp->RxStats.RxdmaErrors += delta;
+            writePtr[ring->HostId - RxLmacBase] = words;
+        } else if (i >= RxMonitor0) {
+            dp->RxStats.MonitorTaken += delta;
+        } else if (i == RxMac0 || i == RxMac1) {
+            dp->RxStats.MacTaken[i - RxMac0] += delta;
+        }
+    }
+    status = EnterWindowed(dp);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = PollHostRing(dp, DpRingRxRel, Mgmt, Context);
+    if (NT_SUCCESS(status))
+        status = PollHostRing(dp, DpRingReoExcept, Mgmt, Context);
+    for (i = DpRingReoDst0; NT_SUCCESS(status) && i <= DpRingReoDst7; ++i)
+        status = PollHostRing(dp, i, Mgmt, Context);
+    LeaveWindowed(dp);
+    if (!NT_SUCCESS(status))
+        return status;
+    startHead = dp->RxHead;
+    while (dp->RxPendingUsed && (dp->RxHead + 1) % RxRefillEntries != tail) {
+        ULONG old = dp->RxPending[dp->RxPendingRead];
+        ULONG index = (old - 1) % RxBuffers;
+        ULONG cookie = old <= RxBuffers ? old + RxBuffers : old - RxBuffers;
+
+        SetRefill(dp, index, cookie);
+        dp->RxPendingRead = (dp->RxPendingRead + 1) % RxBuffers;
+        --dp->RxPendingUsed;
+        ++dp->RxStats.Reposted;
+    }
+    if (dp->RxHead != startHead) {
+        KeMemoryBarrier();
+        writePtr[0] = dp->RxHead * 2;
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID
+PeachDpRxStats(const PEACH_DP *dp, PEACH_HTT_RX_STATS *Stats)
+{
+    if (dp)
+        *Stats = dp->RxStats;
+    else
+        RtlZeroMemory(Stats, sizeof(*Stats));
+}
+
 VOID
 PeachDpCleanup(PEACH_DP *dp)
 {
@@ -678,6 +987,15 @@ PeachDpCleanup(PEACH_DP *dp)
 
     if (!dp)
         return;
+    if (!dp->RxPublished) {
+        PeachFreeDma(dp->Device, &dp->RxWrp);
+        for (i = 0; i < PEACH_HTT_RX_RINGS; ++i)
+            PeachFreeDma(dp->Device, &dp->RxLmac[i]);
+        for (i = 0; i < RxDataSlabs; ++i)
+            PeachFreeDma(dp->Device, &dp->RxData[i]);
+        for (i = 0; i < RxMonSlabs; ++i)
+            PeachFreeDma(dp->Device, &dp->RxMon[i]);
+    }
     if (dp->Published) {
         dp->Device->Bhi.Retained = TRUE;
     } else {

@@ -1,5 +1,6 @@
 #include <ntifs.h>
 #include "nxpeach.h"
+#include "peach_scan.h"
 
 // QCC2072 CE SRNG layout and WCN7850 pipe sizes, checked against the Peach
 // patch 0078, Linux ath12k wifi7 HAL and the stock Peach MMIO trace.
@@ -19,6 +20,8 @@ enum {
     HtcNoCredit = 8, HtcNeedCreditUpdate = 1, HtcMaxEndpoints = 9, HtcTrailer = 2,
     HtcBundle = 0xf0, HtcRecordCredits = 1,
     HtcHtt = 0x300, HtcWmi = 0x100,
+    HttVersion = 0, HttSrngSetup = 0x0b, HttRxFilter = 0x0c, HttPpduCfg = 0x11,
+    HttPpduInd = 0x1d, HttVersionMajor = 3, HttControlCeLimit = 256,
 
     WmiInitCmdId = 1, WmiServiceReady = 1, WmiReady = 2, WmiServiceAvailable = 3,
     WmiServiceReadyExt = 0x4009, WmiServiceReadyExt2 = 0x4022,
@@ -128,7 +131,8 @@ typedef struct {
     PEACH_DEVICE *Device;
     WDFKEY Key;
     PEACH_DP *Dp;
-    PEACH_DMA Pointers, ControlTx, WmiTx;
+    PEACH_SCAN *Scan;
+    PEACH_DMA Pointers, ControlTx, WmiTx, HttTx;
     PEACH_DMA Rx1[512 / CeSlabEntries], Rx2[64 / CeSlabEntries];
     PEACH_DMA HostMemDma[WmiHostChunkMax];
     PEACH_CE_RING Ring[CeRingCount];
@@ -137,10 +141,15 @@ typedef struct {
     BOOLEAN ServiceBitmapDone, Ext2BitmapDone;
     ULONG SavedWindow, WindowReadback, FramesSeen, FramesSaved, LastHtc, LastWmi, Rx1Count, Rx2Count;
     ULONG ExpectedService, WmiEndpoint, HttEndpoint, WmiMaxMessage, HttMaxMessage;
+    ULONG HttTxCount, HttRxCount, HttLastTx, HttLastRx, HttVersionWord;
+    ULONG HttSetupCount, HttFilterCount, HttPpduCount, HttPpduCfgCount, HttMirror;
+    BOOLEAN HttVersionSeen;
+    PEACH_HTT_RX_RING HttRings[PEACH_HTT_RX_RINGS];
     ULONG HtcCredits, HtcCreditSize, MaxEndpoints, LastConnectStatus, LastRing, LastPointer;
     ULONG WmiTxCredits, WmiSeqNo, WmiTxCount, LastWmiCmd, WmiCreditReports;
     ULONG DpLastReg, DpLastRingId, CmemBaseUsed;
     ULONG InitStatus, RfChains, PhyCaps, NumPhys, NumModes, NumMemReqs, MaxTxMsdu, MaxFrag;
+    ULONG MaxScanChannels;
     ULONG NumMacs, MaxSupportedMacs, TxRxChains, RegDbVersion;
     ULONG MaxMsduqPerTid, DefaultMsduqPerTid;
     ULONG MemReqParsedCount, HostChunkCount, HostMemBytes;
@@ -484,6 +493,7 @@ ParseWmiTlv(PEACH_CE *c, ULONG Id, ULONG Tag, const UCHAR *Data, ULONG Bytes)
         c->MaxFrag = Le32(Data + 8 * 4);
         c->RfChains = Le32(Data + 9 * 4);
         c->NumMemReqs = Le32(Data + 18 * 4);
+        c->MaxScanChannels = Le32(Data + 19 * 4);
         c->MaxSupportedMacs = Le32(Data + 26 * 4);
         c->TxRxChains = Le32(Data + 29 * 4);
         c->MaxTxMsdu = Le32(Data + 31 * 4);
@@ -653,6 +663,8 @@ WmiPacket(PEACH_CE *c, const UCHAR *Data, ULONG Bytes)
     id = Le32(Data) & 0xffffff;
     c->LastWmi = id;
     ++c->FramesSeen;
+    if (c->Scan)
+        PeachScanEvent(c->Scan, id, Data + sizeof(ULONG), Bytes - sizeof(ULONG));
     switch (id) {
     case WmiServiceReady:
     case WmiReady:
@@ -742,6 +754,21 @@ HtcPacket(PEACH_CE *c, const UCHAR *Data, ULONG Bytes)
     if (endpoint != 0) {
         if (endpoint == c->WmiEndpoint)
             return WmiPacket(c, Data, length);
+        if (endpoint == c->HttEndpoint && c->Scan) {
+            ULONG word;
+
+            if (length < sizeof(word))
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+            word = Le32(Data);
+            ++c->HttRxCount;
+            c->HttLastRx = word & 0xff;
+            if (c->HttLastRx == HttVersion && !c->HttVersionSeen) {
+                c->HttVersionWord = word;
+                c->HttVersionSeen = TRUE;
+            }
+            if (c->HttLastRx == HttPpduInd)
+                ++c->HttPpduCount;
+        }
         return STATUS_SUCCESS;
     }
     if (length < sizeof(ULONG))
@@ -825,6 +852,14 @@ PollRx(PEACH_CE *c, ULONG StatusIndex, PEACH_DMA *Slabs, ULONG *Count)
     return STATUS_SUCCESS;
 }
 
+static VOID
+DpMgmtFrame(PVOID Context, const UCHAR *Data, ULONG Bytes, ULONG Frequency, LONG Rssi)
+{
+    PEACH_CE *c = Context;
+
+    PeachScanDpFrame(c->Scan, Data, Bytes, Frequency, Rssi);
+}
+
 static NTSTATUS
 PollCe(PEACH_CE *c)
 {
@@ -835,6 +870,8 @@ PollCe(PEACH_CE *c)
     status = PollRx(c, Ce1Status, c->Rx1, &c->Rx1Count);
     if (NT_SUCCESS(status))
         status = PollRx(c, Ce2Status, c->Rx2, &c->Rx2Count);
+    if (NT_SUCCESS(status) && c->Scan)
+        status = PeachDpRxPoll(c->Dp, DpMgmtFrame, c);
     return status;
 }
 
@@ -1107,13 +1144,210 @@ ReportCe(PEACH_CE *c, PCWSTR Phase, NTSTATUS Status)
     SaveUlong(c, L"WmiNtStatus", (ULONG)Status);
 }
 
+static NTSTATUS
+ScanSend(PVOID Context, ULONG Cmd, const VOID *Payload, ULONG Bytes)
+{
+    return SendWmi(Context, Cmd, Payload, Bytes);
+}
+
+static NTSTATUS
+ScanPoll(PVOID Context)
+{
+    return PollCe(Context);
+}
+
+static VOID
+ScanWait(PVOID Context)
+{
+    WaitTick(Context);
+}
+
+static ULONG
+StreamCount(ULONG mask)
+{
+    ULONG count = 0;
+
+    while (mask) {
+        mask &= mask - 1;
+        ++count;
+    }
+    return min(count, 2UL); // Peach v2 has two RF chains.
+}
+
+static NTSTATUS
+SendHtt(PEACH_CE *c, const ULONG *Body, ULONG Bytes)
+{
+    PEACH_CE_RING *ring = &c->Ring[Ce4Source];
+    ULONG index = ring->HostIndex, *data = c->HttTx.Va;
+    ULONG *desc = (ULONG *)ring->Descriptors.Va + index * 4;
+    ULONG total = HtcHeader + Bytes;
+    NTSTATUS status;
+
+    if (!c->HttEndpoint || !Bytes || Bytes > c->HttMaxMessage || total > HttControlCeLimit)
+        return STATUS_INVALID_BUFFER_SIZE;
+    status = WaitTxIdle(c, Ce4Source, index);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (PeachMhiStopped(c->Device))
+        return STATUS_CANCELLED;
+    data[0] = c->HttEndpoint | (Bytes << 16);
+    data[1] = (c->HttTxCount & 0xffUL) << 8;
+    RtlCopyMemory(data + 2, Body, Bytes);
+    desc[0] = c->HttTx.Logical.LowPart;
+    desc[1] = ((ULONG)c->HttTx.Logical.HighPart & 0xffUL) | (total << 16);
+    desc[2] = c->HttEndpoint;
+    desc[3] = 0;
+    c->HttLastTx = Body[0] & 0xff;
+    ++c->HttTxCount;
+    ring->HostIndex = (index + 1) % CeLayout[Ce4Source].Entries;
+    RingDoorbell(c, Ce4Source);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+WaitHttVersion(PEACH_CE *c)
+{
+    ULONGLONG deadline = CeClock() + 30000000ULL;
+
+    while (!c->HttVersionSeen) {
+        NTSTATUS status = PollCe(c);
+
+        if (!NT_SUCCESS(status) && status != STATUS_DEVICE_NOT_READY)
+            return status;
+        if (c->HttVersionSeen)
+            break;
+        if (CeClock() >= deadline)
+            return STATUS_IO_TIMEOUT;
+        WaitTick(c);
+    }
+    return ((c->HttVersionWord >> 16) & 0xff) == HttVersionMajor ?
+           STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS
+ConfigureHttRings(PEACH_CE *c)
+{
+    ULONG i;
+    NTSTATUS status = PeachDpRxPrepare(c->Dp, c->HttRings);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    PeachDpRxPublish(c->Dp);
+    for (i = 0; i < RTL_NUMBER_OF(c->HttRings); ++i) {
+        const PEACH_HTT_RX_RING *ring = &c->HttRings[i];
+        ULONG req[13] = {0};
+
+        req[0] = HttSrngSetup | (ring->PdevId << 8) | (ring->HttId << 16) | (ring->Type << 24);
+        req[1] = ring->Base;
+        req[3] = ring->Entries * ring->EntryWords | (ring->EntryWords << 16);
+        if (ring->Type == 1)
+            req[3] |= 1UL << 25;
+        req[4] = ring->Head;
+        req[6] = ring->Tail;
+        status = SendHtt(c, req, sizeof(req)); // MSI words and response_required remain zero.
+        if (!NT_SUCCESS(status))
+            return status;
+        ++c->HttSetupCount;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+ConfigureHttFilters(PEACH_CE *c)
+{
+    UNICODE_STRING name;
+    ULONG mac;
+
+    if (c->Key) {
+        RtlInitUnicodeString(&name, L"HttMgmtMirror");
+        (void)WdfRegistryQueryULong(c->Key, &name, &c->HttMirror);
+    }
+    for (mac = 0; mac < 2; ++mac) {
+        ULONG filter[17] = {0};
+        ULONG ppdu = HttPpduCfg | (1UL << (9 + mac)) | (0xe67UL << 16);
+        NTSTATUS status;
+
+        filter[0] = HttRxFilter | ((mac + 1) << 8) | (1UL << 26) | (1UL << 28);
+        filter[1] = 2048;
+        filter[4] = 1UL << 24; // BAR.
+        filter[5] = (1UL << 18) | (1UL << 21) | (1UL << 24);
+        filter[6] = 0x0d; // MPDU start, packet, MSDU end.
+        if (c->HttMirror == 1) {
+            filter[2] = (1UL << 15) | (1UL << 24); // Fast-path probe response and beacon.
+            filter[6] |= 1UL << 5; // RX header.
+        }
+        filter[7] = PeachRxPayloadOffset | (PeachRxHeaderOffset << 16);
+        filter[8] = PeachRxMpduOffset << 16;
+        status = SendHtt(c, filter, sizeof(filter));
+        if (!NT_SUCCESS(status))
+            return status;
+        ++c->HttFilterCount;
+        status = SendHtt(c, &ppdu, sizeof(ppdu));
+        if (!NT_SUCCESS(status))
+            return status;
+        ++c->HttPpduCfgCount;
+    }
+    return WaitTxIdle(c, Ce4Source, c->Ring[Ce4Source].HostIndex);
+}
+
+static NTSTATUS
+ScanPrepareRx(PVOID Context)
+{
+    PEACH_CE *c = Context;
+    const ULONG version[2] = { HttVersion, 0x00020405 };
+    NTSTATUS status = PeachAllocateDma(c->Device, &c->HttTx, PAGE_SIZE);
+
+    if (NT_SUCCESS(status))
+        status = SendHtt(c, version, sizeof(version));
+    if (NT_SUCCESS(status))
+        status = WaitHttVersion(c);
+    if (NT_SUCCESS(status))
+        status = ConfigureHttRings(c);
+    if (NT_SUCCESS(status))
+        status = ConfigureHttFilters(c);
+    SaveUlong(c, L"HttSetupStatus", (ULONG)status);
+    return status;
+}
+
+static NTSTATUS
+ScanAfterReady(PEACH_CE *c)
+{
+    PEACH_SCAN_CAPS caps = {0};
+    ULONG i;
+
+    if (!c->MacValid)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    RtlCopyMemory(caps.Mac, c->Mac, sizeof(caps.Mac));
+    caps.MaxScanChannels = c->MaxScanChannels ? c->MaxScanChannels : 64;
+    caps.SyncDelete = (c->ServiceBitmap[92 / 32] & (1UL << (92 % 32))) != 0;
+    caps.RssiDbm = (c->ServiceBitmap[178 / 32] & (1UL << (178 % 32))) != 0;
+    for (i = 0; i < c->HwModeCount; ++i)
+        if (c->HwModes[i].HwModeId == 1 || c->HwModes[i].HwModeId == 4 || c->HwModes[i].HwModeId == 5)
+            caps.Dbs = TRUE; // owner 0.12.0.1: Peach lists SINGLE(0) + DBS_OR_SBS(5); ath12k sends DBS for single_pdev_only
+    for (i = 0; i < c->MacPhyCount; ++i) {
+        const PEACH_WMI_MAC_PHY *phy = &c->MacPhyCaps[i];
+
+        if (phy->HwModeId != 1 && phy->HwModeId != 4 && phy->HwModeId != 5)
+            continue; // owner 0.12.0.1
+        if (phy->SupportedBands & 1) {
+            caps.Tx2G = max(caps.Tx2G, StreamCount(phy->Tx2G));
+            caps.Rx2G = max(caps.Rx2G, StreamCount(phy->Rx2G));
+        }
+        if (phy->SupportedBands & 2) {
+            caps.Tx5G = max(caps.Tx5G, StreamCount(phy->Tx5G));
+            caps.Rx5G = max(caps.Rx5G, StreamCount(phy->Rx5G));
+        }
+    }
+    return PeachScanRun(c->Scan, &caps);
+}
+
 NTSTATUS
 PeachWmiBoot(PEACH_DEVICE *p, WDFKEY Key)
 {
     PEACH_CE *c = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), 'ecPN');
     static const ULONG setup[3] = { HtcSetupEx, 0, 0 };
     PCWSTR phase = L"wmi-ce-allocate";
-    NTSTATUS status;
+    NTSTATUS status, scanStatus = STATUS_SUCCESS;
     ULONG i;
 
     if (!c)
@@ -1123,6 +1357,16 @@ PeachWmiBoot(PEACH_DEVICE *p, WDFKEY Key)
     c->InitStatus = MAXULONG;
     SaveUlong(c, L"WmiSchema", 11);
     ReportCe(c, phase, STATUS_PENDING);
+    if (p->Mode == PeachScan) {
+        PEACH_SCAN_IO io = { p, Key, c, ScanSend, ScanPoll, ScanWait, ScanPrepareRx };
+
+        SaveUlong(c, L"HttSetupStatus", (ULONG)STATUS_DEVICE_NOT_READY);
+        c->Scan = PeachScanCreate(&io);
+        if (!c->Scan) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto done;
+        }
+    }
     status = AllocateRings(c);
     if (!NT_SUCCESS(status))
         goto done;
@@ -1193,10 +1437,38 @@ PeachWmiBoot(PEACH_DEVICE *p, WDFKEY Key)
     phase = L"wmi-wait-ready";
     ReportCe(c, phase, STATUS_PENDING);
     status = WaitCe(c, WaitFinalReady, 10000);
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
         phase = L"wmi-ready";
+        if (c->Scan) {
+            ReportCe(c, phase, STATUS_SUCCESS);
+            scanStatus = ScanAfterReady(c);
+        }
+    }
 
 done:
+    PeachScanRelease(c->Scan, NT_SUCCESS(status) ? scanStatus : status);
+    if (p->Mode == PeachScan) {
+        PEACH_HTT_RX_STATS rx;
+
+        PeachDpRxStats(c->Dp, &rx);
+        SaveUlong(c, L"HttTxCount", c->HttTxCount);
+        SaveUlong(c, L"HttRxCount", c->HttRxCount);
+        SaveUlong(c, L"HttLastTx", c->HttLastTx);
+        SaveUlong(c, L"HttLastRx", c->HttLastRx);
+        SaveUlong(c, L"HttVersionSeen", c->HttVersionSeen);
+        SaveUlong(c, L"HttVersionWord", c->HttVersionWord);
+        SaveUlong(c, L"HttVersionMajor", (c->HttVersionWord >> 16) & 0xff);
+        SaveUlong(c, L"HttVersionMinor", (c->HttVersionWord >> 8) & 0xff);
+        SaveUlong(c, L"HttRingsSent", c->HttSetupCount);
+        SaveUlong(c, L"HttFiltersSent", c->HttFilterCount);
+        SaveUlong(c, L"HttPpduConfigsSent", c->HttPpduCfgCount);
+        SaveUlong(c, L"HttPpduIndications", c->HttPpduCount);
+        SaveUlong(c, L"HttMgmtMirrorEffective", c->HttMirror == 1);
+        Save(c, L"HttRxStats", REG_BINARY, &rx, sizeof(rx));
+        Save(c, L"HttRxRings", REG_BINARY, c->HttRings, sizeof(c->HttRings));
+        if (!c->HttTxCount)
+            PeachFreeDma(p, &c->HttTx);
+    }
     if (c->WindowSelected && !PeachMhiStopped(p) && status != STATUS_DEVICE_NOT_CONNECTED &&
         ReadReg(c, WindowSelect) != MAXULONG) {
         WriteReg(c, WindowSelect, c->SavedWindow);
@@ -1290,5 +1562,5 @@ done:
         Save(c, L"WmiFrames", REG_BINARY, c->Frames, c->FramesSaved * sizeof(*c->Frames));
     ReportCe(c, phase, status);
     ExFreePoolWithTag(c, 'ecPN');
-    return status;
+    return NT_SUCCESS(status) ? scanStatus : status;
 }

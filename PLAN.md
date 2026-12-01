@@ -385,3 +385,6 @@ Quick win: RDP over Tailscale (needs a password on user nx) -- use the desktop f
   WMI_INIT) and ran out of usage before docs/done11; I built, signed and tested it. **WMI READY on the first run**:
   init status 0, MAC 00:03:7f:12:31:7c, 2 PHYs, 2 HW modes, chip healthy. Wi-Fi control plane is up under Windows.
   Next: vdev create + scan (WMI), then the Windows network driver (DATA-PATH.md).
+- 2026-12-01 18:12 Round 12 to ChatGPT (BRIEF12.md): ImsiMode 8 = STA vdev + first scan, BSS list in registry (ScanList), 0.12.0.0. Watcher on done12.
+- 2026-12-01 18:40 Round 12 (ChatGPT 0.12.0.0 + owner 0.12.0.1: DBS accepted for HW mode 5, REG ext rules tag 0x260): mode 8 scan RUNS ON AIR (US, 39 ch, 2412..5745 visited) but MgmtSeen=0 and firmware asserts (cmnos_assert_patched.c line 3356, RDDM live/wifi_mode8). Cause: no HTT messages at all (no version req / SRING_SETUP / rx filter). Round 13 to ChatGPT (BRIEF13.md). Note: peach_reinstall wipes Parameters when the device isn't started; re-arm after reinstall and set LineGsiv 0.
+- 2026-12-01 19:01 Round 13 (ChatGPT 0.13.0.0, HTT v3 + RX rings/filters): **FIRST WI-FI SCAN UNDER WINDOWS**: scan completes, 5 BSS with SSID/RSSI/security, chip healthy. Only 6 frames, all 2.4 GHz -> next: RX replenish / 5 GHz, then connect (WPA2).

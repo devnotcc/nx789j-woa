@@ -36,7 +36,7 @@ if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters') {
 pnputil /add-driver .\package\nxpeach.inf /install
 ```
 
-The expected public certificate SHA-1 thumbprint is `D26B8FAA9A354F93EE1273964E4D21ECB6747072`. Note the published `oemNN.inf` and verify that the installed driver is version `0.10.0.0`. The INF retains one native PCI MSI and the historical `LineGsiv=1` setting. The driver leaves the resource requirements intact. It binds only the PCI function.
+The expected public certificate SHA-1 thumbprint is `D26B8FAA9A354F93EE1273964E4D21ECB6747072`. Note the published `oemNN.inf` and verify that the installed driver is version `0.13.0.0`. The INF retains one native PCI MSI and the historical `LineGsiv=1` setting. The driver leaves the resource requirements intact. It binds only the PCI function.
 
 ## Arm the current platform
 
@@ -399,3 +399,50 @@ reg add $key /v BhiArm /t REG_DWORD /d 1 /f
 `m10_arm.ps1 -Mode 7`: SERVICE_READY, SERVICE_READY_EXT, SERVICE_READY_EXT2, DP common + pdev (REO/WBM/TCL) setup,
 WMI_INIT (no host memory requests), **WMI READY, init status 0, MAC 00:03:7f:12:31:7c**, `WmiPhase=wmi-ready`,
 2 PHYs, 2 HW modes, 10 events, firmware healthy (MHISTATUS 0x201, no RDDM). Interpretation: control plane complete.
+
+## Round 12 first STA scan
+
+Install the test-signed 0.12.0.0 package. Keep the one-MSI UEFI/ACPI path, stock v2 assets and mode-7 owner settings. Stage the same firmware, use `SmmuShare=1` and arm the usual fresh diagnostic boot with `BhiArm=1`. Set `ImsiMode=8` in the same service Parameters key. Leave `ScanCountry` absent or set to zero for the first run. Mode 7 remains the control test and stops at WMI READY.
+
+```powershell
+$key = 'HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
+reg add $key /v ImsiMode /t REG_DWORD /d 8 /f
+reg add $key /v SmmuShare /t REG_DWORD /d 1 /f
+reg add $key /v ScanCountry /t REG_DWORD /d 0 /f
+reg add $key /v BhiArm /t REG_DWORD /d 1 /f
+```
+
+Allow up to 10 seconds for the scan after `scan-in-progress`, plus command and teardown time. Run the existing owner collector with the updated [Collect-Peach.ps1](Collect-Peach.ps1) after the terminal phase. Preserve `scan.txt`, `wmi.txt`, `qmi.txt`, `mhi.txt`, the registry export and any new RDDM. Keep the new START trace on every trial. The scan is one-shot. Use the existing fresh-start procedure for another trial because published DMA stays pinned.
+
+| Report | Interpretation |
+| --- | --- |
+| `WmiPhase=wmi-ready`, `WmiInitStatus=0` | Round-11 baseline reached. `ScanPhase` and `ScanNtStatus` report the independent mode-8 result. |
+| `scan-hw-mode` | Firmware must advertise DBS. A matching explicit response is recorded as `ScanHwMode` and `ScanHwStatus`. An absent response uses the same bounded continuation as the Linux single-pdev startup. |
+| `scan-regulatory` | Inspect regulatory event IDs `0x3a001` / `0x3a003` and their PHY rule sets. The scan requires a usable set of rules returned by firmware. The EEPROM capability ranges alone give no active-scan permission. If the owner knows the location and an explicit country is required, set `ScanCountry` to the two uppercase ASCII bytes packed little-endian in a REG_DWORD. A fresh firmware response for that country is required. Clear the override to restore the default. |
+| `scan-in-progress` with success | The expected terminal phase is `scan-complete` with NTSTATUS 0, at least one matched STARTED, COMPLETED with reason 0, and a delete completion if service 92 advertises synchronous deletes. `ScanChannels` and `ScanTransitions` give planned and observed frequencies respectively. |
+| `scan-in-progress` with a failure | Inspect terminal reason (1 cancel, 2 preempt, 3 firmware timeout, 4 internal failure), last WMI command, and `ScanStopStatus` / `ScanDeleteStatus`. When the host times out while the firmware may still be scanning, it requests stop and then deletes the vdev if the device remains reachable. |
+| Scan completes and `ScanMgmtSeen=0` | The WMI scan commands ran. This firmware run delivered no WMI management frames during the window. An owner run with a known nearby BSSID can distinguish an empty RF environment from firmware routing scan results through another event or HTT. |
+
+`ScanBss` uses 52-byte little-endian rows with BSSID at 0, SSID length at 6, security flags at 7, MHz at 8, signed RSSI at 12, 802.11 capability at 16, and 32 SSID bytes at 20. Security flags are privacy 1, WPA 2, RSN 4, SAE 8, OWE 16, PSK 32 and enterprise AKM 64. `ScanList` is REG_MULTI_SZ and escapes nonprintable SSID bytes. A scan can complete with zero entries. `ScanMgmtSeen`, `ScanMgmtRejected`, `ScanMgmtBss`, and `ScanBssOverflow` distinguish frame delivery, parse rejection, accepted observations and a full results table.
+
+## Round 13 mode 8 HTT receive test
+
+Use the local 0.13.0.0 package with the same mode-8 settings and assets as the round-12 test. Leave `ScanCountry` and `HttMgmtMirror` absent or zero for the first run. Place a known AP on a permitted 2.4 or 5 GHz channel for the comparison. Use `Collect-Peach.ps1` to capture `scan.txt`, the raw registry values, and any RDDM dump. Mode 7 still stops at WMI READY and can serve as the boot control.
+
+| Observe | Expected result or interpretation |
+|---|---|
+| `ScanPhase=scan-htt-rx` on failure | No STA or scan command was issued. Check `HttSetupStatus`, `HttVersionSeen`, and the counts to distinguish a version timeout, unsupported major, local allocation failure or CE transport error. |
+| `HttSetupStatus=0`, `HttVersionSeen=1`, major 3 | CE4 consumed 11 control commands. `HttRingsSent=6`, `HttFiltersSent=2`, `HttPpduConfigsSent=2` and `HttRxCount` is at least 1. HTT setup and filter commands have no requested firmware acknowledgement. |
+| `HttRxStats` | Expect 2,048 data buffers and 2,046 monitor status buffers initially posted. The taken counters are device ring progress. Returned and reposted count matched data-buffer completions. A nonzero taken count with no returns should be compared with the RXDMA error, REO, WBM and unmatched counters. |
+| `ScanStarted=1`, terminal event 2, `ScanNtStatus=0` | The scan completed. Compare `ScanMgmtSeen` (WMI) and `ScanDpMgmtSeen` (DMA) with `ScanList` and the known AP. DMA RSSI is an estimate based on a −95 dBm noise floor. |
+| Scan completes but no frames arrive | For one separate fresh boot, set DWORD `HttMgmtMirror=1` to request fast-path beacon/probe-response delivery and the packet-header TLV. Compare WMI and DMA counters against the default run. |
+| Another RDDM | Preserve the dump and compare the Q6-SFR addresses and assert line against round 12. Capture the HTT and scan counters even if the assertion differs. |
+
+This is a one-scan diagnostic. The monitor status buffers stay pinned and have a finite supply. A new monitor buffer is never posted based solely on a source-ring tail advance. The existing DMA retention rules apply once a ring or transfer has been published.
+
+## Round 13 result (0.13.0.0, phone, 2026-12-01 19:01)
+Mode 8: HTT v3.0x88 negotiated, 6 RX rings + 2 filters + 2 PPDU configs sent (`HttSetupStatus=0`), scan over 39
+channels **completed** (`ScanPhase=scan-complete`, terminal event 2, reason 0), **6 management frames, 5 BSS entries**
+(BSSID, SSID, channel, RSSI -29..-84 dBm, WPA/WPA2/WPA3 flags parsed correctly), vdev deleted, firmware healthy
+(MHISTATUS 0x201, no RDDM). All BSS were on 2.4 GHz (2427-2457 MHz); none on 5 GHz although 5 GHz channels were
+scanned (last 5885 MHz). Only 6 frames total: check RX buffer replenish / ring reuse before blaming 5 GHz.

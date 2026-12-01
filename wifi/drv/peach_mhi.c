@@ -1289,12 +1289,13 @@ PeachMhiRun(WDFDEVICE Device)
     }
     PostReceive(p);
     if (p->Mode >= PeachWlfw) {
-        phase = p->Mode == PeachWmi ? L"mhi-wmi" : L"mhi-wlfw";
+        phase = p->Mode >= PeachWmi ? L"mhi-wmi" : L"mhi-wlfw";
         SaveDword(m, L"MhiIpcrTxConsumedOnStop", FALSE);
         Report(m, phase, STATUS_SUCCESS);
         status = PeachWlfwRun(p, m->Key);
         if (NT_SUCCESS(status))
-            phase = p->Mode == PeachWmi ? L"mhi-wmi-ready" : L"mhi-wlfw-ready";
+            phase = p->Mode == PeachScan ? L"mhi-scan-complete" :
+                    p->Mode == PeachWmi ? L"mhi-wmi-ready" : L"mhi-wlfw-ready";
         SaveDword(m, L"MhiIpcrTxCompletion", m->TxCompletion);
         SaveDword(m, L"MhiIpcrTxOutstanding", m->TxPending);
         goto done;

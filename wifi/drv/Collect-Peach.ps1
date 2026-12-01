@@ -223,7 +223,7 @@ if (Test-Path -LiteralPath $key) {
             )
             $decoded | Set-Content -LiteralPath (Join-Path $capture 'qmi.txt')
         }
-        if ($props.WmiSchema -in 10,11 -and $props.EffectiveImsiMode -eq 7) {
+        if ($props.WmiSchema -in 10,11 -and $props.EffectiveImsiMode -in 7,8) {
             $frameDataMax = if ($props.WmiSchema -eq 11) { 4096 } else { 2048 }
             $frameStride = 8 + $frameDataMax
             $decoded = @(
@@ -378,6 +378,77 @@ if (Test-Path -LiteralPath $key) {
                 }
             )
             $decoded | Set-Content -LiteralPath (Join-Path $capture 'wmi.txt')
+        }
+        if ($props.ScanSchema -eq 12 -and $props.EffectiveImsiMode -eq 8) {
+            $decoded = @(
+                'Phase={0} status=0x{1:x8} HWMode={2} HWStatus=0x{3:x8}' -f
+                    $props.ScanPhase, $props.ScanNtStatus, $props.ScanHwMode, $props.ScanHwStatus
+                'Regulatory events={0} rejected={1} alpha2 LE=0x{2:x4} requested=0x{3:x4} PHY mask=0x{4:x} country event word=0x{5:x8}' -f
+                    $props.ScanRegEvents, $props.ScanRegMalformed, $props.ScanAlpha2, $props.ScanRequestedAlpha2,
+                    $props.ScanPhyMask, $props.ScanCountryEventValue
+                'Channels={0} active={1} passive={2} started={3} foreign={4} terminal=0x{5:x} reason={6}' -f
+                    $props.ScanChannelCount, $props.ScanActiveChannels, $props.ScanPassiveChannels, $props.ScanStarted,
+                    $props.ScanForeignChannels, $props.ScanTerminalEvent, $props.ScanCompletionReason
+                'Management events={0} rejected={1} accepted BSS frames={2} unique BSS={3} overflow={4}' -f
+                    $props.ScanMgmtSeen, $props.ScanMgmtRejected, $props.ScanMgmtBss, $props.ScanBssCount, $props.ScanBssOverflow
+                if ($null -ne $props.HttTxCount) {
+                    'HTT setup=0x{0:x8} version={1}.{2} seen={3} tx={4} rx={5} last tx/rx=0x{6:x}/0x{7:x}' -f
+                        $props.HttSetupStatus, $props.HttVersionMajor, $props.HttVersionMinor, $props.HttVersionSeen,
+                        $props.HttTxCount, $props.HttRxCount, $props.HttLastTx, $props.HttLastRx
+                    'HTT ring commands={0} filters={1} PPDU configs={2} indications={3} mirror={4} DP management seen={5} rejected={6}' -f
+                        $props.HttRingsSent, $props.HttFiltersSent, $props.HttPpduConfigsSent, $props.HttPpduIndications,
+                        $props.HttMgmtMirrorEffective, $props.ScanDpMgmtSeen, $props.ScanDpMgmtRejected
+                    $stats = $props.HttRxStats
+                    if ($stats -is [byte[]] -and $stats.Length -eq 56) {
+                        $rx = for ($j = 0; $j -lt 14; $j++) { [BitConverter]::ToUInt32($stats, 4 * $j) }
+                        'RX refill posted={0} taken={1} monitor posted={2} taken={3} returned={4} reposted={5}' -f $rx
+                        'RX REO completed={6} WBM completed={7} RXDMA errors={8} unmatched={9} DP management={10} invalid pointer=0x{11:x} MAC0/1 taken={12}/{13}' -f $rx
+                    }
+                    $rings = $props.HttRxRings
+                    if ($rings -is [byte[]] -and $rings.Length -eq 216) {
+                        for ($i = 0; $i -lt 6; $i++) {
+                            $row = for ($j = 0; $j -lt 9; $j++) { [BitConverter]::ToUInt32($rings, 36 * $i + 4 * $j) }
+                            if ($row[0]) {
+                                'HTT ring host={0} pdev={1} target={2} type={3} entries={4} entry words={5} base=0x{6:x8} head=0x{7:x8} tail=0x{8:x8}' -f $row
+                            }
+                        }
+                    }
+                }
+                'Stop status=0x{0:x8} delete status=0x{1:x8} delete ACK={2} WMI 0x1d021 count={3} trace overflow={4}' -f
+                    $props.ScanStopStatus, $props.ScanDeleteStatus, $props.ScanDeleteAck, $props.ScanMisc1d021, $props.ScanEventDropped
+                $reg = $props.ScanRegulatory
+                if ($reg -is [byte[]] -and $reg.Length -eq 2000) {
+                    for ($phy = 0; $phy -lt 4; $phy++) {
+                        $offset = 500 * $phy
+                        $count = [BitConverter]::ToUInt32($reg, $offset+16)
+                        if (!$count -or $count -gt 20) { continue }
+                        'PHY {0} alpha2={1} country={2} domain=0x{3:x} DFS region={4} rules={5}' -f
+                            $phy, [Text.Encoding]::ASCII.GetString($reg, $offset, 2), [BitConverter]::ToUInt32($reg, $offset+4),
+                            [BitConverter]::ToUInt32($reg, $offset+8), [BitConverter]::ToUInt32($reg, $offset+12), $count
+                        for ($rule = 0; $rule -lt $count; $rule++) {
+                            $at = $offset + 20 + 24 * $rule
+                            $row = for ($j = 0; $j -lt 6; $j++) { [BitConverter]::ToUInt32($reg, $at + 4 * $j) }
+                            '  {0}-{1} MHz BW={2} MHz max={3} dBm gain={4} dBi flags=0x{5:x}' -f $row
+                        }
+                    }
+                }
+                foreach ($entry in @(
+                    @{ Name='ScanChannels'; Count='ScanChannelCount'; Limit=64; Format='Channel {0} MHz flags=0x{1:x} max={2} dBm gain={3} dBi' },
+                    @{ Name='ScanTransitions'; Count='ScanTransitionCount'; Limit=80; Format='Scan event type=0x{0:x} reason={1} frequency={2} vdev={3}' },
+                    @{ Name='ScanWmiEvents'; Count='ScanEventCount'; Limit=96; Format='WMI event id=0x{0:x} bytes={1} first tag=0x{2:x} first word=0x{3:x}' }
+                )) {
+                    $bytes = $props.($entry.Name)
+                    $count = [int]$props.($entry.Count)
+                    if ($count -gt 0 -and $count -le $entry.Limit -and $bytes -is [byte[]] -and $bytes.Length -eq 16 * $count) {
+                        for ($i = 0; $i -lt $count; $i++) {
+                            $row = for ($j = 0; $j -lt 4; $j++) { [BitConverter]::ToUInt32($bytes, 16 * $i + 4 * $j) }
+                            $entry.Format -f $row
+                        }
+                    }
+                }
+                $props.ScanList
+            )
+            $decoded | Set-Content -LiteralPath (Join-Path $capture 'scan.txt')
         }
     } elseif ($props.ReportSchema -eq 3) {
         $vectorCounts = $props.ImsiPerVectorDispatches

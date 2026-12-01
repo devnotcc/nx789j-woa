@@ -1066,7 +1066,7 @@ BootWlfw(WLFW_CONTEXT *w)
     Phase(w, L"wlfw-wait-ready");
     w->ReadyWaitStart = (ULONG)((Clock100ns() - w->Start) / 10000);
     deadline = Until(w, w->ReadyWaitMs);
-    while (!w->InitDone && (!w->FwReady || w->Device->Mode == PeachWmi)) {
+    while (!w->InitDone && (!w->FwReady || w->Device->Mode >= PeachWmi)) {
         status = Pump(w, deadline);
         if (!NT_SUCCESS(status))
             return status;
@@ -1095,6 +1095,7 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
     Save(w, L"QmiReportTime", REG_QWORD, &time, sizeof(time));
     Dword(w, L"QmiSchema", 7);
     Dword(w, L"WmiSchema", 0);
+    Dword(w, L"ScanSchema", 0);
     Dword(w, L"QmiServerPort", 0);
     Dword(w, L"QmiServerInstance", 0);
     Dword(w, L"QmiRegistrationFwStatusPresent", FALSE);
@@ -1126,7 +1127,7 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
     status = MemoryOptions(w);
     if (NT_SUCCESS(status))
         status = BootWlfw(w);
-    if (NT_SUCCESS(status) && p->Mode == PeachWmi)
+    if (NT_SUCCESS(status) && p->Mode >= PeachWmi)
         status = StartWlan(w);
     Dword(w, L"QmiNtStatus", (ULONG)status);
     Dword(w, L"QmiElapsedMs", (ULONG)((Clock100ns() - w->Start) / 10000));
@@ -1160,7 +1161,7 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
         PeachFreeDma(p, &w->Tme);
     // The existing mode 5/6 stop path pins the adapter through the next fresh PCIe boot.
     ExFreePoolWithTag(w, 'flWN');
-    if (NT_SUCCESS(status) && p->Mode == PeachWmi)
+    if (NT_SUCCESS(status) && p->Mode >= PeachWmi)
         status = PeachWmiBoot(p, Key);
     return status;
 }

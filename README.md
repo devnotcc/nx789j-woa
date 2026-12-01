@@ -17,7 +17,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | USB | host mode set up by the UEFI boot app: USB keyboard/mouse/hub work in Windows |
 | Network / remote control | USB tethering (RNDIS) from another phone; OpenSSH for remote work |
 | CPU frequency | raised to ~2.75 GHz by a UEFI app (`CpuFreq`); no OS-side DVFS yet |
-| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read). Scan and the Windows network driver are next |
+| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), and a first **Wi-Fi scan** completes (nearby 2.4 GHz networks with SSID, RSSI and security). 5 GHz RX, connecting and the Windows network driver are next |
 | GPU (Adreno 830) | research only (`gpu/RESEARCH.md`) |
 | Audio, battery/charging (ADSP), sensors, display controller, camera, modem | not started |
 
