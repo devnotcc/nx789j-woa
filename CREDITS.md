@@ -1,0 +1,35 @@
+# Credits and sources
+
+This project reused or learned from the following work. Thank you to everyone involved. Where code was adapted, the
+original license header is kept in the file. Nothing from these projects is relicensed by this repository.
+
+## Code and build material adapted here
+
+| Source | Used for | License |
+| --- | --- | --- |
+| [Project-WyUEFI](https://github.com/tanaiporserver/Project-WyUEFI) (commit `9a89af2`) | The base of the whole UEFI: its SM8750 Mu-Silicium tree and the **nubia NP05J (REDMAGIC Astra) hybrid port** (`np05jPkg`, ACPI tables, DXE patch list, `build_np05j_hybrid.sh`, which `tools/build_nx789j.sh` derives from). `routeb/selector/` (BootSelect, BootRequest, EarlyKeys, EarlyMmio, EarlySplash, EarlyTrace, Entry.S) is adapted from its `uefi/handoff/bootselect`. Its boot-image repack helper informed `tools/appb.sh`. | file-level (BSD-2-Clause-Patent / GPL-2.0-only as marked) |
+| [Project Mu](https://microsoft.github.io/mu/) / [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) / [EDK2](https://github.com/tianocore/edk2) | UEFI framework and libraries that the boot apps and the UEFI build use | BSD-2-Clause-Patent |
+| Linux kernel ([torvalds/linux](https://github.com/torvalds/linux)) | Register-level reference: `sm8750.dtsi` (PCIe0, SMMU SIDs, iMSI SPIs), `pcie-qcom.c` / `pcie-designware-host.c` (DWC iMSI, BDF-to-SID table), `phy-qcom-qmp-pcie.c`, `spmi-pmic-arb.c` (via EarlyKeys), MHI host (`drivers/bus/mhi`), ath11k/ath12k (`mhi.c`, `pci.c`), `arm-gic-v3.h`. `drivers/nxpeek_ko` is a GPL-2.0 Linux module. | GPL-2.0 |
+
+## Research and references (no code copied)
+
+| Source | What we learned |
+| --- | --- |
+| [oneplus-open-windows](https://github.com/kevinshroff/oneplus-open-windows) by Kevin Shroff and contributors (commit `ab6b0c4`) | The template for a whole Snapdragon phone Windows port: SM8550 IORT layout (PCIe root-complex to SMMU SID mapping), the observation that stock Qualcomm WLAN drivers run once the platform is right, the PMIC sleep-clock requirement, ADSP battery/charging/sensors approach, and the Adreno WDDM + Mesa (Turnip/Zink/d3d10umd) GPU path in `gpu/RESEARCH.md`. Its repository states that original files are not licensed for reuse, so none were copied. |
+| [UniXNU-Pagani_SM8750](https://github.com/349942669lh-art/UniXNU-Pagani_SM8750) (commit `fe36b30`) | Adreno 830 "gen8" facts and the GPU firmware list for SM8750 (GPU research). BSD-2-Clause-Patent. |
+| [Banners-Turnip](https://github.com/The412Banner/Banners-Turnip) (commit `1b9f3e2`) | Mesa Turnip A8xx patches and build state (GPU research). GPL-3.0. |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa) | freedreno/Turnip a8xx support (chip ID 0x44050001) for the GPU plan. |
+| Microsoft documentation and the public symbol server | WDF/KMDF, PCI, DMA and Wi-Fi docs. Public PDBs for `ntoskrnl.exe` and `pci.sys` were used locally to understand the GICv2m MSI, PCIe topology (`_OSC`) and SMMUv2/IORT code paths. No Microsoft binaries or symbols are included. |
+| Arm GIC architecture specification (IHI 0069) and the IORT spec (DEN0049) | MADT GIC MSI frame and IORT layouts. |
+| ZTE / nubia stock firmware for the NX789J | The device's own DXEs, panel data, device tree and a register trace of the stock Wi-Fi bring-up are inputs at build/analysis time. They are **not** redistributed here. |
+| Qualcomm | SoC, PCIe controller, SMMU and Wi-Fi chip; public product briefs only. |
+
+## People and tools
+
+- Port, bring-up, testing on hardware: the repository owner, with Claude (Anthropic) as the engineering agent.
+- Parts of the `nxpeach` Wi-Fi driver and its design notes (`wifi/drv/*.md`, the round 1-5 task results) were
+  written by ChatGPT (OpenAI Codex) from the briefs in `wifi/drv/BRIEF*.md`, then reviewed, changed and tested on the
+  phone by the owner's agent.
+- Toolchain: LLVM/clang/lld (Windows driver builds in WSL), the Windows Driver Kit packages, Python.
+
+If you find something here that came from your work and is not credited correctly, please open an issue.

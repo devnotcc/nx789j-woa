@@ -1,0 +1,17 @@
+*.efi
+*.sys
+*.obj
+*.o
+*.ko
+*.img
+*.bin
+*.dtb
+*.pdb
+*.cat
+*.pfx
+*.cer
+build/
+out/
+package*/
+fw/
+captures/

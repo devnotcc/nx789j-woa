@@ -1,0 +1,23 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = BootWrite
+  FILE_GUID      = 6E2B8F7A-3C1D-4E55-9A0B-0F1789A5E005
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = UefiMain
+[Sources]
+  BootWrite.c
+[Packages]
+  MdePkg/MdePkg.dec
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+  BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiPartitionInfoProtocolGuid

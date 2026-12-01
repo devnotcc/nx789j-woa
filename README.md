@@ -1,0 +1,73 @@
+# nx789j-woa — Windows 11 ARM64 on the RedMagic 10 Pro (NX789J, Snapdragon 8 Elite / SM8750)
+
+Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia RedMagic 10 Pro (NX789J), dual-booted
+with Android. UEFI is chainloaded from the boot partition by the stock ABL (like a Linux kernel); XBL, the primary
+bootloader and every anti-rollback-bearing image stay untouched.
+
+> **Warning.** This is research code for one specific phone. It talks to PMIC rails, PCIe PHYs, the SMMU and boot
+> partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
+> Nothing here is supported. Never flash XBL/ABL/TZ/HYP/modem or any anti-rollback image: the ARB fuse is one-way.
+
+## Status (2026-12-01)
+
+| Area | State |
+| --- | --- |
+| UEFI (Mu-Silicium hybrid, from WyUEFI's NP05J port) | boots, portrait boot menu, Windows autoboot, Android passthrough |
+| Windows 11 ARM64 | boots from internal UFS, desktop on the GOP framebuffer |
+| USB | host mode set up by the UEFI boot app: USB keyboard/mouse/hub work in Windows |
+| Network / remote control | USB tethering (RNDIS) from another phone; OpenSSH for remote work |
+| CPU frequency | raised to ~2.75 GHz by a UEFI app (`CpuFreq`); no OS-side DVFS yet |
+| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`) | link up from UEFI, **MSI and DMA proven under Windows**, first firmware stage (BHI) loads — MHI/WLAN driver in progress |
+| GPU (Adreno 830) | research only (`gpu/RESEARCH.md`) |
+| Audio, battery/charging (ADSP), sensors, display controller, camera, modem | not started |
+
+`PLAN.md` is the full, dated engineering log (hard rules, findings, every hardware test and its result).
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `PLAN.md` | engineering log, newest entries at the end |
+| `tools/` | UEFI workspace overlay (`nx789j_overlay.py`, `build_nx789j.sh`), partition/FV tools, small UEFI apps (`usbhost`, `fbtest`, `kepprobe`, `cpufreq`, `wdtarm`, `bootw`), the autoboot menu patch, Windows-side helper scripts (`tools/win`) |
+| `tools/usbhost/` | `UsbHost.efi`: runs before Windows; USB role/power, PCIe0 bring-up (`PcieSeq.h`, generated from a stock-kernel register trace), ACPI patches, one-shot experiment flags in `\EFI\nx\` |
+| `routeb/selector/` | early boot selector (Android vs UEFI) chainloaded by ABL, adapted from WyUEFI's `uefi/handoff/bootselect` |
+| `drivers/` | small Windows test drivers (clock/RPMh/peek) and PCIe/PHY analysis scripts |
+| `wifi/drv/` | `nxpeach` KMDF driver for the Wi-Fi chip, the UEFI side of its interrupt/DMA setup (`PeachV2m.h`, `PeachSmmu.h`, `stage_*.py`, `build_*.sh`), test runbook `TEST.md`, design notes and the task briefs |
+| `gpu/RESEARCH.md` | Adreno 830 driver plan |
+| `re/` | small reverse-engineering helpers |
+
+## Key techniques worth knowing (details in `PLAN.md`)
+
+- **MSI without an ITS.** Under Gunyah the GIC ITS is unusable from EL1 (access raises an SError). The boot app adds a
+  MADT **GIC MSI frame** (GICv2m style, SPI 178) whose doorbell address is caught by the PCIe controller's DesignWare
+  internal MSI receiver, so Windows' own GICv2m support delivers PCIe MSIs. `PCI0._OSC` is patched so `pci.sys` uses
+  its compatibility Express path (the root port stays hidden).
+- **DMA without an IORT.** The booted ACPI has no IORT, so Windows never programs the apps SMMU and DMA adapters return
+  physical addresses. Firmware leaves `sCR0.USFCFG=1` (unmatched streams fault) and only a few stream entries. The
+  driver adds one SMR for the PCIe0 SIDs (0x1400/0x1401) that shares the UFS context bank (identity for HLOS RAM).
+- **One-shot experiments.** Risky features only run when a flag file exists on the ESP (`\EFI\nx\pcie-once`,
+  `peach-v2m-once`, `smmu-once`, `stay`); the boot app deletes it before acting, so a hang never repeats.
+
+## Not included (obtain yourself; not redistributable)
+
+Stock ZTE/nubia/Qualcomm firmware and DXE binaries (`uefi_a`, `abl`, panel XML, Wi-Fi firmware), Windows media,
+Microsoft binaries/symbols, WDK/SDK packages, EDL programmers, device dumps and logs, the boot splash assets, signing
+keys and certificates. Scripts that reach the phone use the placeholder `PHONE_IP`; set your own address and SSH key.
+
+## Build overview
+
+- UEFI: stage WyUEFI's NP05J hybrid workspace, then run `tools/nx789j_overlay.py` (swaps in your device's own stock
+  DXEs, panel and memory map) and `tools/build_nx789j.sh` / `tools/build_routeb.sh`.
+- Boot apps (`UsbHost.efi`, test apps): EDK2/Mu application builds; Wi-Fi experiment build via `wifi/drv/build_v2m.sh`.
+- Windows drivers: WSL clang + lld-link against the WDK NuGet packages (`drivers/build.sh`, `wifi/drv/build.sh`),
+  test-signed with `Package.ps1` (test signing on the target).
+
+## Credits
+
+See [CREDITS.md](CREDITS.md). This port stands on Project-WyUEFI's SM8750/NP05J work, Project Mu / Mu-Silicium / EDK2,
+the Linux kernel's Qualcomm drivers and device trees, and the OnePlus Open Windows project's published research.
+
+## License
+
+Original files: MIT (see [LICENSE](LICENSE)). Files carrying their own SPDX header (BSD-2-Clause-Patent, GPL-2.0-only,
+GPL-2.0) keep that license. See CREDITS.md for third-party origins.

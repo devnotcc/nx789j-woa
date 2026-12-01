@@ -1,0 +1,63 @@
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+CatalogFile = nxpeach.cat
+DriverVer = 11/30/2026,0.4.3.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64.10.0...22000
+
+[Models.NTarm64.10.0...22000]
+%Description% = Peach,PCI\VEN_17CB&DEV_110E
+
+[DestinationDirs]
+Peach.Copy = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxpeach.sys = 1
+
+[Peach.NT]
+CopyFiles = Peach.Copy
+
+[Peach.Copy]
+nxpeach.sys
+
+[Peach.NT.HW]
+AddReg = Peach.OneMSI
+
+; v2m experiment: one MSI message (MADT GIC MSI frame offers a single SPI)
+[Peach.OneMSI]
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MessageNumberLimit,0x00010001,1
+
+[Peach.NT.Services]
+AddService = nxpeach,0x00000002,Peach.Service
+
+[Peach.Service]
+DisplayName   = %Description%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxpeach.sys
+AddReg        = Peach.Parameters
+
+[Peach.Parameters]
+HKR,Parameters,ReportSchema,0x00010001,4
+HKR,Parameters,LineGsiv,0x00010001,1
+
+[Peach.NT.Wdf]
+KmdfService = nxpeach,Peach.Kmdf
+
+[Peach.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Provider    = "NX789J Lab"
+Description = "Qualcomm Peach PCIe Probe"
+Disk        = "NX789J Peach Probe"
