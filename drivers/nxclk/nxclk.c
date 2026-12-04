@@ -7,10 +7,11 @@
 //   Mode      0 = fixed (Level0 / Level1), 1 = auto (default), 2 = performance (always MaxLevel)
 //   MinLevel0/1, MaxLevel0/1 (defaults 0 / 15), Level0/1 (mode 0), Headroom (percent, default 125),
 //   DownHoldMs (default 200: a lower level must be wanted this long before stepping down),
-//   ThermalC10 (default 900 = 90 C TSENS hotspot) / ThermalBandC10 (50): every 250 ms the cap on both clusters
-//   drops one level while hotter than ThermalC10 and rises one while cooler than ThermalC10 - band, never below
-//   ThermalFloor (5); HotC10 (1050): emergency cap to level 4. CPUCP/LMh still limits on its own (e.g. both prime
-//   cores busy -> 4.09 GHz; 4.47 GHz only with one busy).
+//   Thermal: by default the driver does not throttle; Qualcomm's CPUCP/LMh firmware limits clocks itself (e.g.
+//   both prime cores busy -> 4.09 GHz; 4.47 GHz only with one busy). Eco = 1 adds an eco cap: every 250 ms both
+//   clusters drop one level while the TSENS hotspot is above ThermalC10 (900 = 90 C) and rise one while it is below
+//   ThermalC10 - ThermalBandC10 (50), never below ThermalFloor (5). HotC10 (1150 = 115 C) is a last-resort
+//   failsafe (cap level 4) that only matters if the firmware does not act.
 // Out: Cur0/Cur1 (level), MHz0/MHz1, Util0/Util1 (percent), SocC10, Throttle, PeakThrottle, Sets, SetErrors,
 //   Ticks, LastStatus.
 #include <ntddk.h>
@@ -107,7 +108,7 @@ static LONG SocC10(void)
 }
 
 typedef struct {
-    ULONG mode, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, hot, period;
+    ULONG mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, hot, period;
 } CFG;
 
 static void LoadCfg(HANDLE h, CFG *c)
@@ -121,10 +122,11 @@ static void LoadCfg(HANDLE h, CFG *c)
     c->fixL[1] = RegGetD(h, L"Level1", 9);
     c->headroom = RegGetD(h, L"Headroom", 125);
     c->downHoldMs = RegGetD(h, L"DownHoldMs", 200);
+    c->eco = RegGetD(h, L"Eco", 0);
     c->target = RegGetD(h, L"ThermalC10", 900);
     c->band = RegGetD(h, L"ThermalBandC10", 50);
     c->floorL = RegGetD(h, L"ThermalFloor", 5);
-    c->hot = RegGetD(h, L"HotC10", 1050);
+    c->hot = RegGetD(h, L"HotC10", 1150);
     c->period = RegGetD(h, L"PeriodMs", 40);
     for (ULONG d = 0; d < 2; d++) {
         if (c->maxL[d] > 15) c->maxL[d] = 15;
@@ -180,7 +182,8 @@ static void Worker(PVOID ctx)
         // thermal: every 250 ms step the cap down one level while above target, up one while below target - band
         if (ticks % (250 / c.period ? 250 / c.period : 1) == 0) {
             soc = SocC10();
-            if (soc < 0 || soc >= (LONG)c.hot) thr = 15;
+            if (!c.eco) thr = 0;   // default: leave throttling to Qualcomm's firmware (CPUCP / LMh)
+            else if (soc < 0) thr = 15;
             else if (soc > (LONG)c.target) { if (thr < 15) thr++; }
             else if (soc < (LONG)(c.target - c.band)) { if (thr > 0) thr--; }
             if (thr > peakThr) peakThr = thr;
@@ -189,7 +192,7 @@ static void Worker(PVOID ctx)
             ULONG fl = c.floorL < c.maxL[d] ? c.floorL : c.maxL[d];
             cap[d] = c.maxL[d] > thr ? c.maxL[d] - thr : 0;
             if (cap[d] < fl) cap[d] = fl;
-            if (soc >= (LONG)c.hot && cap[d] > 4) cap[d] = 4;   // emergency
+            if (soc >= (LONG)c.hot && cap[d] > 4) cap[d] = 4;   // last-resort failsafe, only if firmware fails
         }
 
         for (d = 0; d < 2; d++) {

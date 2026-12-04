@@ -238,3 +238,25 @@ s = s[:call.end()] + "\n  NxAutoBootWindows (&Ctx);" + s[call.end():]
 s = s[:m.start()] + code.replace("\r", "") + s[m.start():]
 bm.write_text(s, encoding="utf-8")
 print("[nx789j] auto-boot Windows after countdown")
+
+# ---------- 17. give Windows the RAM Android owns (12 GB SKU: 10.63 -> ~11.1 GiB usable) ----------
+# Checked against our Android memblock (live/memblock.txt): every range below is in Linux's /memory (not hyp/TZ owned)
+# and not NOMAP. Display_Reserved (scan-out buffer), RamConsole and the ADSP/PIL carve-outs 0x8BA00000-0xA2880000 stay.
+mm17 = PKG / "Library/MemoryMapLib/MemoryMapLib.c"
+CONV = "AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},"
+sub(mm17, r'\{"qdss_apps", 0x82800000, 0x02000000, [^\n]*', '{"qdss_apps", 0x82800000, 0x02000000, ' + CONV)
+sub(mm17, r'\{"PIL_Reserved", 0x89E00000, 0x19700000, ([^\n]*)',
+    '{"NxRam_PilLo", 0x89E00000, 0x01C00000, ' + CONV + '\n'
+    r'  {"PIL_Reserved", 0x8BA00000, 0x16E80000, \1' + '\n'
+    '  {"NxRam_PilHi", 0xA2880000, 0x00C80000, ' + CONV)
+sub(mm17, r'\{"Display_Demura", 0xA3500000, 0x02C80000, [^\n]*', '{"Display_Demura", 0xA3500000, 0x02C80000, ' + CONV)
+sub(mm17, r'\{"trust_ui_vm", 0xF3800000, 0x04400000, [^\n]*', '{"trust_ui_vm", 0xF3800000, 0x04400000, ' + CONV)
+sub(mm17, r'\{"oem_vm", 0xF7C00000, 0x04C00000, [^\n]*', '{"oem_vm", 0xF7C00000, 0x04C00000, ' + CONV)
+# combined layout: the boot image ABL loaded at 0xA8000000 is only needed until the OS loader runs -> BootServicesData
+if os.environ.get("NX789J_LAYOUT") == "combined":
+  sub(mm17, r'\{"Kernel", 0xA8000000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN\},',
+    '{"Kernel", 0xA8000000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},')
+# Android marks 0x8_8000_0000 + 2 MiB NOMAP; Windows used it as RAM until now
+sub(mm17, r'(\n\s*\{"hyp_high_gap1",)',
+    '\n  {"nx_nomap_880", 0x880000000, 0x00200000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},' + r'\1')
+print("[nx789j] memory map: qdss/PIL tails/demura/VM carve-outs -> Conv, boot image -> BsData, 0x880000000 reserved")
