@@ -5,3 +5,6 @@ $r = Get-ItemProperty $p
 Get-CimInstance Win32_Battery | Select-Object Name, EstimatedChargeRemaining, BatteryStatus, EstimatedRunTime | Format-List | Out-String
 Get-CimInstance -Namespace root\wmi BatteryStatus -ErrorAction SilentlyContinue | Select-Object PowerOnline, Charging, Discharging, RemainingCapacity, ChargeRate, DischargeRate, Voltage | Format-List | Out-String
 Get-CimInstance -Namespace root\wmi BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object FullChargedCapacity | Format-List | Out-String
+$r = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\nxbatt\Parameters'
+function S32($v) { if ($v -gt 2147483647) { $v - 4294967296 } else { $v } }
+"raw: volt $($r.BattVoltNow) curr $(S32 $r.BattCurrNow) power $(S32 $r.BattPowerNow) rounds $($r.Rounds) usbonline $($r.UsbOnline)"

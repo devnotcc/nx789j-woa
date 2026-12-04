@@ -456,7 +456,6 @@ static NTSTATUS BQueryInfo(PVOID C, ULONG Tag, BATTERY_QUERY_INFORMATION_LEVEL L
 {
     NXB *x = (NXB *)C;
     ULONG P[24], U[8], v;
-    UNREFERENCED_PARAMETER(AtRate);
     *Ret = 0;
     Snap(x, P, U, &v);
     if (!v || Tag != x->Tag) return STATUS_NO_SUCH_DEVICE;
@@ -478,7 +477,13 @@ static NTSTATUS BQueryInfo(PVOID C, ULONG Tag, BATTERY_QUERY_INFORMATION_LEVEL L
         ULONG t = P[12] / 10 + 2731;                      /* hundredths of deg C -> tenths of K */
         return Out(Buf, Len, Ret, &t, sizeof(t)); }
     case BatteryEstimatedTime: {
-        ULONG t = BATTERY_UNKNOWN_TIME;
+        /* seconds until empty at AtRate (mW, negative) or at the present rate; unknown while charging */
+        ULONG t = BATTERY_UNKNOWN_TIME, full = MwhFromUah(P[17] ? P[17] : P[16]);
+        ULONGLONG cap = ((ULONGLONG)full * (P[4] > 10000 ? 10000 : P[4])) / 10000;
+        LONGLONG mw = AtRate ? AtRate : ((LONGLONG)(LONG)P[7] / 1000) * ((LONGLONG)(LONG)P[9] / 1000) / 1000;
+        if (P[0] == 1 || U[0]) mw = 0;
+        else if (mw > 0) mw = -mw;
+        if (mw < -50) t = (ULONG)((cap * 3600ULL) / (ULONGLONG)(-mw));
         return Out(Buf, Len, Ret, &t, sizeof(t)); }
     case BatteryDeviceName: {
         static const WCHAR n[] = L"NX789J Battery";

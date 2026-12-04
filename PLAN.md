@@ -417,3 +417,6 @@ Quick win: RDP over Tailscale (needs a password on user nx) -- use the desktop f
   timer fires mid-winload otherwise). Auto-arm task re-arms adsp-once after a healthy boot if C:\peach-stage1\adsp.enabled.
   Also fixed autoarm wait (Stopwatch; clock sync jumps Get-Date by hours). Next: Windows GLINK/pmic_glink battmgr driver
   for battery % (ref refs/oneplus-open-windows drivers/charger + OpenBattery).
+- 2026-12-05 ~01:10 nxbatt 0.2.1.0: unplugged test OK: battmgr status 2 (discharging), USB offline, curr -164..-292 mA,
+  Win32_Battery BatteryStatus 1 (discharging); estimated time = capacity / |V*I| -> EstimatedRunTime 574 min at ~2 W. ADSP boot
+  with no charger attached also fine. Capacity still 100 % right after unplug (gauge holds; recheck later).
