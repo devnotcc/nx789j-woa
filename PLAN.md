@@ -420,3 +420,7 @@ Quick win: RDP over Tailscale (needs a password on user nx) -- use the desktop f
 - 2026-12-05 ~01:10 nxbatt 0.2.1.0: unplugged test OK: battmgr status 2 (discharging), USB offline, curr -164..-292 mA,
   Win32_Battery BatteryStatus 1 (discharging); estimated time = capacity / |V*I| -> EstimatedRunTime 574 min at ~2 W. ADSP boot
   with no charger attached also fine. Capacity still 100 % right after unplug (gauge holds; recheck later).
+- 2026-12-05 ~01:30 battery accuracy (tools/win/phone/stress.ps1, live/stress1.txt): 8-core CPU load, ~1.18 A at 8.6 V (~10.2 W),
+  10 min. Gauge held 100 % for ~3.5 min, then 99.76 -> 95.51 % in 6.5 min = 0.65 %/min; coulomb expectation (1.18 A pack,
+  full 6156 mAh 1S-eq = 3078 mAh pack) = 0.64 %/min -> gauge accurate. Windows % tracks it; runtime estimate ~140 min at 10 W
+  is consistent. BattPowerNow (prop 22) only refreshes every few minutes (use V*I). Temp 41 -> 47 C under load.
