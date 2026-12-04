@@ -1,0 +1,45 @@
+; nxbatt.inf: NX789J battery (ADSP pmic_glink battmgr over SMEM GLINK), root-enumerated
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGUID   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %Mfg%
+DriverVer   = 12/05/2026,0.2.0.0
+CatalogFile = nxbatt.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Mfg% = NX, NTarm64
+
+[NX.NTarm64]
+%Desc% = NxBatt, root\nxbatt
+
+[NxBatt.NTarm64]
+CopyFiles = NxBatt.Files
+
+[NxBatt.NTarm64.Services]
+AddService = nxbatt, 2, NxBatt.Service
+
+[NxBatt.Service]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxbatt.sys
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxbatt.sys = 1
+
+[DestinationDirs]
+NxBatt.Files = 13
+
+[NxBatt.Files]
+nxbatt.sys
+
+[Strings]
+Mfg  = "NX789J"
+Desc = "NX789J Battery (ADSP)"
+Disk = "nxbatt"

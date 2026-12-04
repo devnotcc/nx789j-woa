@@ -388,3 +388,32 @@ Quick win: RDP over Tailscale (needs a password on user nx) -- use the desktop f
 - 2026-12-01 18:12 Round 12 to ChatGPT (BRIEF12.md): ImsiMode 8 = STA vdev + first scan, BSS list in registry (ScanList), 0.12.0.0. Watcher on done12.
 - 2026-12-01 18:40 Round 12 (ChatGPT 0.12.0.0 + owner 0.12.0.1: DBS accepted for HW mode 5, REG ext rules tag 0x260): mode 8 scan RUNS ON AIR (US, 39 ch, 2412..5745 visited) but MgmtSeen=0 and firmware asserts (cmnos_assert_patched.c line 3356, RDDM live/wifi_mode8). Cause: no HTT messages at all (no version req / SRING_SETUP / rx filter). Round 13 to ChatGPT (BRIEF13.md). Note: peach_reinstall wipes Parameters when the device isn't started; re-arm after reinstall and set LineGsiv 0.
 - 2026-12-01 19:01 Round 13 (ChatGPT 0.13.0.0, HTT v3 + RX rings/filters): **FIRST WI-FI SCAN UNDER WINDOWS**: scan completes, 5 BSS with SSID/RSSI/security, chip healthy. Only 6 frames, all 2.4 GHz -> next: RX replenish / 5 GHz, then connect (WPA2).
+- 2026-12-01 19:03 Round 14 to ChatGPT (BRIEF14.md): RX refill/reuse, 0x1d011 events, 5 GHz scan, ScanRepeat, 0.14.0.0. Watcher on done14.
+- 2026-12-01 19:19 Round 14 (0.14.0.0): RX reuse works, ScanRepeat 2 ok, chip healthy; HttMgmtMirror=1 (new default) -> 0 frames (DMA buffers return but parser accepts none); HttMgmtMirror=0 -> 7 WMI frames, 5 BSS, 2.4 GHz only. Round 15 to ChatGPT (BRIEF15.md). Phone ssh shell is PowerShell: no '&' chaining in reg commands.
+- 2026-12-01 19:35 Round 15 (ChatGPT 0.15.0.0: RXDMA ring 186 decode, mirror default 0, ScanBand) + owner 0.15.0.1: channel reg_info_2 MAX_TX_PWR was 0 (probes likely never sent) + ALLOW_HE. Built/signed, not yet on phone (phone in Android).
+- 2026-12-02 19:08 0.15.0.1 (chan MAX_TX_PWR + ALLOW_HE) / 0.15.0.2 (ScanHwModeId) on phone: all scans complete, healthy, but 5 GHz never receives anything (DBS, SINGLE, ScanBand=5, bdwlan.elf all tried; .eff restored); mirror path rejects ring-186 buffers (reason 1); survey zero. Round 16 to ChatGPT (BRIEF16: decode 0x1d011 fw log, ring-186, ath12k post-READY diff). tools/win/scanrun.sh = arm+reboot+summary. Note peach_reinstall sometimes leaves the old version: verify DriverVersion before a run.
+- 2026-12-02 ~20:00 Wi-Fi 5 GHz: firmware log decoded (Data20.msc). Country US accepted (RegDmn 234) but no 5 GHz.
+  5 GHz dwells: probes transmitted, rx frame time zero (RX deaf). Leads: cnss2 host-cap MLO TLVs (0.16.0.6 switch
+  `QmiHostCapMlo`, untested), CTL regDmn 0 / Board_ID 0, coex UWB error 0x80, WMAC1_DIS. BRIEF17 written (not sent,
+  PC was locked). Phone went offline (no ssh/ping) at ~20:00 after the 0.16.0.5 runs.
+
+## 2026-12-04 Next: ADSP -> battery % + charging (user priority, Wi-Fi now frees the USB port)
+- Our UEFI already ships PILDxe, PILProxyDxe, GlinkDxe, PmicGlinkDxe (pakala). PILDxe works (it tried pil-SPSS: partition not found).
+  UEFI charging today = QcomChargerDxeLA, direct PMIC, NO ADSP; it logs "ChargerPlatform_Init Enabled WDOG" -> suspect the
+  charger watchdog expires in Windows (nobody pets it) = why the phone does not charge in Windows. Verify.
+- Path (same as OnePlus Open, refs/oneplus-open-windows G105..G180 + drivers/charger/OpenChargerKeeper):
+  1. Get adsp.mdt/.bNN + adsp_dtb from the Android firmware partition (read-only).
+  2. Tile app (UsbHost.efi) asks PILDxe to load+auth ADSP before ExitBootServices (PAS via TZ, no partition writes).
+  3. Windows KMDF driver: SMEM/IPCC GLINK -> pmic_glink battmgr (SOC, voltage, temp, charge status) -> Battery miniclass
+     so Windows shows %; ADSP does PD negotiation and fast charge itself; later UCSI for the PD dock.
+- Quick check first: battery % in Android, Windows on PC USB for 1 h, back to Android, compare.
+- 2026-12-05 ~00:15 MILESTONE: ADSP RUNS UNDER WINDOWS, USB-PD fast charge works (user meter 18 V, 2-3 A, ~40 W).
+  Boot app UsbHostPeachAdsp.efi (wifi/drv/build_adsp.sh = stage_uefi + stage_v2m + stage_adsp, AdspPil.h, flag \EFI\nx\adsp-once):
+  PILDxe protocol {1f4f1da3-4d8d-4894-ba2a-13d3207f9739} rev 0x10005 at image+0x161B8, [1]=ProcessPilImage(CHAR16*),
+  [2]=ProcessPilImageExt(cfg*). Stock cfg finds firmware by basic-data type GUID only -> hits Windows C: (LUN0) first -> Load Error.
+  Fix: copy cfgs from PILDxe .data (image+0x168C0, 0x238 each, name lowercase CHAR16 at +0xC), PartiLabel(+0x4C)=modem_a,
+  PartiGuid(+0x9C) ZEROED (label+guid fails), main PreImage(+0x16C) cleared, Ext(dtb) then Ext(main) -> Success.
+  Windows HUNG right after winload when started immediately; a 20 s wait in UEFI after the load fixes it (PILProxyDxe unvote
+  timer fires mid-winload otherwise). Auto-arm task re-arms adsp-once after a healthy boot if C:\peach-stage1\adsp.enabled.
+  Also fixed autoarm wait (Stopwatch; clock sync jumps Get-Date by hours). Next: Windows GLINK/pmic_glink battmgr driver
+  for battery % (ref refs/oneplus-open-windows drivers/charger + OpenBattery).

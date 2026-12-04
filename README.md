@@ -8,7 +8,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
 > Nothing here is supported. Never flash XBL/ABL/TZ/HYP/modem or any anti-rollback image: the ARB fuse is one-way.
 
-## Status (2026-12-01, evening)
+## Status (2026-12-05)
 
 | Area | State |
 | --- | --- |
@@ -19,7 +19,8 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | CPU frequency | raised to ~2.75 GHz by a UEFI app (`CpuFreq`); no OS-side DVFS yet |
 | PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. 5 GHz RX is still deaf; no chip power saving yet |
 | GPU (Adreno 830) | research only (`gpu/RESEARCH.md`) |
-| Audio, battery/charging (ADSP), sensors, display controller, camera, modem | not started |
+| ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
+| Audio, sensors, display controller, camera, modem | not started |
 
 `PLAN.md` is the full, dated engineering log (hard rules, findings, every hardware test and its result).
 
@@ -34,6 +35,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | `drivers/` | small Windows test drivers (clock/RPMh/peek) and PCIe/PHY analysis scripts |
 | `wifi/nxwlan/`, `wifi/nxlink.h` | `nxwlan` NDIS virtual Ethernet miniport ("NX Wi-Fi") and its callback-object link to `nxpeach` mode 10 |
 | `wifi/drv/` | `nxpeach` KMDF driver for the Wi-Fi chip, the UEFI side of its interrupt/DMA setup (`PeachV2m.h`, `PeachSmmu.h`, `stage_*.py`, `build_*.sh`), test runbook `TEST.md`, design notes and the task briefs |
+| `adsp/nxbatt/` | `nxbatt` WDM battery miniport: SMEM partition parsing + item allocation (TCSR mutex), GLINK over SMEM FIFOs with IPCC doorbell (polled), battmgr property queries, battery class |
 | `gpu/RESEARCH.md` | Adreno 830 driver plan |
 | `re/` | small reverse-engineering helpers |
 
