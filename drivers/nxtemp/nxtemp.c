@@ -2,7 +2,8 @@
 //  - TSENS v2 (DT tsens0..3: TM bases 0xC228000.., Sn_STATUS at +0xA0+4n, 12-bit signed deci-C, bit21 valid)
 //  - fan: TLMM GPIO210 = enable, GPIO183 = tach (DT qcom,fan@ef00). PWM comes from the PMIC and is NOT touched.
 // Service key values (in, all optional): FanEnable 0 = off, 1 = on, 2 = auto (default); FanOnC10 / FanOffC10 = auto
-// thresholds in 0.1 C (defaults 650 / 550). Out: MaxC10, Zone0C10..Zone3C10, FanOn, TachHz, Updates, pin readbacks.
+// thresholds in 0.1 C (defaults 650 / 550); auto also runs the fan while the battery (nxbatt BattTemp) is >= BattOnC10
+// until <= BattOffC10 (defaults 400 / 360). Out: MaxC10, Zone0C10..Zone3C10, FanOn, TachHz, Updates, pin readbacks.
 // The fan only has full speed: its PWM pin (PMIC, active low) is set low by the boot app (UsbHost).
 #include <ntddk.h>
 
@@ -70,10 +71,34 @@ static ULONG TachHz(void)
     return edges * 10;
 }
 
+// SoC rule with hysteresis; max < 0 = no valid sensor, cool to be safe
+static BOOLEAN socHot(LONG max, ULONG onC, ULONG offC, BOOLEAN *st)
+{
+    if (max < 0 || max >= (LONG)onC) *st = TRUE;
+    else if (max <= (LONG)offC) *st = FALSE;
+    return *st;
+}
+
+// battery temperature (0.01 C) from the nxbatt driver's published values
+static BOOLEAN BattTemp(ULONG *v)
+{
+    UNICODE_STRING n;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h;
+    BOOLEAN ok;
+    ULONG rounds = 0;
+    RtlInitUnicodeString(&n, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\nxbatt\\Parameters");
+    InitializeObjectAttributes(&oa, &n, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, KEY_READ, &oa))) return FALSE;
+    ok = RegGet(h, L"BattTemp", v) && RegGet(h, L"Rounds", &rounds) && rounds > 0 && *v < 10000;
+    ZwClose(h);
+    return ok;
+}
+
 static void Worker(PVOID ctx)
 {
     ULONG updates = 0, z, i;
-    BOOLEAN on = FALSE;
+    BOOLEAN on = FALSE, socOn = FALSE, battHot = FALSE;
     UNREFERENCED_PARAMETER(ctx);
     for (;;) {
         HANDLE h;
@@ -105,8 +130,21 @@ static void Worker(PVOID ctx)
                 RegGet(h, L"FanOnC10", &onC);
                 RegGet(h, L"FanOffC10", &offC);
                 if (fan != 2) on = fan != 0;
-                else if (max < 0 || max >= (LONG)onC) on = TRUE;   // max < 0: no valid sensor, cool to be safe
-                else if (max <= (LONG)offC) on = FALSE;
+                else on = socHot(max, onC, offC, &socOn);
+                if (fan == 2) {
+                    // battery trigger: the charger throttles (JEITA) when the pack gets warm, so cool it too.
+                    // nxbatt publishes BattTemp in 0.01 C; hysteresis BattOnC10 / BattOffC10 (defaults 400 / 360).
+                    ULONG bOn = 400, bOff = 360, bt;
+                    RegGet(h, L"BattOnC10", &bOn);
+                    RegGet(h, L"BattOffC10", &bOff);
+                    if (BattTemp(&bt)) {
+                        RegSet(h, L"BattC10", bt / 10);
+                        if (bt / 10 >= bOn) battHot = TRUE;
+                        else if (bt / 10 <= bOff) battHot = FALSE;
+                    } else battHot = FALSE;
+                    RegSet(h, L"BattHot", battHot);
+                    if (battHot) on = TRUE;
+                }
                 FanSet(on);
                 RegSet(h, L"FanOn", on);
                 RegSet(h, L"TachHz", on ? TachHz() : 0);

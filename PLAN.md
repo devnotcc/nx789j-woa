@@ -424,3 +424,4 @@ Quick win: RDP over Tailscale (needs a password on user nx) -- use the desktop f
   10 min. Gauge held 100 % for ~3.5 min, then 99.76 -> 95.51 % in 6.5 min = 0.65 %/min; coulomb expectation (1.18 A pack,
   full 6156 mAh 1S-eq = 3078 mAh pack) = 0.64 %/min -> gauge accurate. Windows % tracks it; runtime estimate ~140 min at 10 W
   is consistent. BattPowerNow (prop 22) only refreshes every few minutes (use V*I). Temp 41 -> 47 C under load.
+- 2026-12-05 charging stall = battery JEITA: at 45-47 C battery the ADSP held 5 V ~0.5 A (pack slowly discharging); at 44 C it renegotiated (8.3 V, then 6 V/3 A PPS taper at 95 %+). nxtemp (already auto-start, Start=2) only ran the fan at SoC >= 65 C. nxtemp now also runs the fan while nxbatt BattTemp >= 40 C until <= 36 C (BattOnC10/BattOffC10, out: BattC10, BattHot). Deployed + start=auto; tach 950 Hz, charging 1.5 A. tools/win/phone/fanstat.ps1.
