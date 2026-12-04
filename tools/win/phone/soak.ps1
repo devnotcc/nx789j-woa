@@ -8,7 +8,7 @@ while ((Get-Date) -lt $end) {
   $a = ($p | Select-String 'Average = (\d+)ms').Matches.Groups[1].Value; if ($a) { $rtt += [int]$a }
   $m++
   if ($m % 3 -eq 0) {
-    $d = & curl.exe -s -o NUL -w "%{http_code} %{speed_download}" --interface $ip --max-time 30 "https://speed.cloudflare.com/__down?bytes=10000000"
+    $d = & curl.exe -s -o NUL -w "%{http_code} %{speed_download}" --interface $ip --max-time 30 "https://proof.ovh.net/files/10Mb.dat"
     $u = & curl.exe -s -o NUL -w "%{http_code} %{speed_upload}" --interface $ip --max-time 30 -X POST --data-binary "@C:\Windows\System32\ntoskrnl.exe" https://speed.cloudflare.com/__up
     "{0:HH:mm:ss} ping lost {1}/{2} avg {3}ms | down {4} | up {5}" -f (Get-Date), $lost, $sent, $a, $d, $u
   }

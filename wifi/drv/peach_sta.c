@@ -37,7 +37,10 @@ struct _PEACH_STA {
     ULONG SaMismatch, SaMismatchByte; // owner 0.20.0.6
     ULONG TxType[8]; // owner 0.20.0.1: ucast, bcast, mcast4, mcast6, ipv6, fail-ucast, fail-group, filtered
     UCHAR LinkFrame[1536];
-    ULONG LinkFrameBytes; // owner 0.20.0.10 // owner 0.19.0.6: arp ipv4 ipv6 ucast udp67 other
+    ULONG LinkFrameBytes; // owner 0.20.0.10
+    // owner 0.20.0.13: HT20 (StaHt=1). AP HT cap info / A-MPDU params / RX MCS byte 0, WMM seen; Ht = in use.
+    ULONG HtEnable, ApHtCap, ApAmpdu, ApMcs0;
+    BOOLEAN ApHt, ApWmm, Ht; // owner 0.19.0.6: arp ipv4 ipv6 ucast udp67 other
 };
 
 static BOOLEAN LinkLoadMac(UCHAR mac[6]);
@@ -184,6 +187,9 @@ PeachStaCreate(const PEACH_SCAN_IO *io, PEACH_STA **out)
         RtlInitUnicodeString(&name, L"ConnectHoldSeconds");
         if (NT_SUCCESS(WdfRegistryQueryULong(io->Key, &name, &hold)))
             sta->HoldSeconds = min(hold, 120UL);
+        RtlInitUnicodeString(&name, L"StaHt");
+        if (!NT_SUCCESS(WdfRegistryQueryULong(io->Key, &name, &sta->HtEnable)))
+            sta->HtEnable = 1; // owner 0.20.0.14: HT20 on by default (StaHt=0 disables)
     }
     if (io->Device->Mode >= PeachLink) {
         status = PeachLinkCreate(&io->Device->Bhi.Event, &sta->Link);
@@ -235,7 +241,8 @@ PeachStaCandidate(PEACH_STA *s, const UCHAR *ssid, ULONG ssidBytes,
 {
     static const UCHAR supported[] = {2,4,11,22,12,18,24,36,48,72,96,108};
     UCHAR rates[StaRateLimit];
-    ULONG count = 0, rsnLen = 0;
+    ULONG count = 0, rsnLen = 0, htCap = 0, ampdu = 0, mcs0 = 0;
+    BOOLEAN ht = FALSE, wmm = FALSE;
     const UCHAR *rsn = NULL;
     if (!s || s->Active || (s->Frequency && rssi <= s->Rssi) || freq < 2412 || freq > 2484 ||
         !(caps & 1) || !(caps & 0x10) || !beacon || ssidBytes != s->SsidBytes ||
@@ -251,6 +258,15 @@ PeachStaCandidate(PEACH_STA *s, const UCHAR *ssid, ULONG ssidBytes,
             rsn = ies + 2;
             rsnLen = len;
         }
+        if (id == 45 && len >= 26) {
+            ht = TRUE;
+            htCap = StaU16(ies + 2);
+            ampdu = ies[4];
+            mcs0 = ies[5];
+        }
+        if (id == 221 && len >= 7 && ies[2] == 0x00 && ies[3] == 0x50 && ies[4] == 0xf2 && ies[5] == 2 &&
+            ies[6] <= 1)
+            wmm = TRUE;
         if (id == 1 || id == 50) {
             for (i = 0; i < len; ++i) {
                 UCHAR rate = ies[2 + i];
@@ -281,6 +297,11 @@ PeachStaCandidate(PEACH_STA *s, const UCHAR *ssid, ULONG ssidBytes,
     s->RateCount = count;
     RtlCopyMemory(s->Rates, rates, count);
     RtlCopyMemory(s->Bssid, bssid, sizeof(s->Bssid));
+    s->ApHt = ht;
+    s->ApWmm = wmm;
+    s->ApHtCap = htCap;
+    s->ApAmpdu = ampdu;
+    s->ApMcs0 = mcs0;
 }
 
 ULONG
@@ -478,7 +499,7 @@ TransmitMgmt(PEACH_STA *s, const UCHAR *frame, ULONG bytes, BOOLEAN cleanup)
 static NTSTATUS
 StaAuthAndAssoc(PEACH_STA *s)
 {
-    UCHAR frame[128] = {0};
+    UCHAR frame[192] = {0};
     ULONG pos = 28, firstRates = min(s->RateCount, 8UL);
     ULONG caps = (s->Caps & (0x20 | 0x400)) | 0x11;
     NTSTATUS status;
@@ -515,6 +536,14 @@ StaAuthAndAssoc(PEACH_STA *s)
     }
     RtlCopyMemory(frame + pos, PskRsn, sizeof(PskRsn));
     pos += sizeof(PskRsn);
+    if (s->Ht) { // owner 0.20.0.13: HT Capabilities (HT20, SGI20, SM PS off, 64K A-MPDU, MCS 0-7) + WMM info
+        static const UCHAR htIe[28] = {45, 26, 0x2c, 0x00, 0x17, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
+        static const UCHAR wmmIe[9] = {221, 7, 0x00, 0x50, 0xf2, 2, 0, 1, 0};
+        RtlCopyMemory(frame + pos, htIe, sizeof(htIe));
+        pos += sizeof(htIe);
+        RtlCopyMemory(frame + pos, wmmIe, sizeof(wmmIe));
+        pos += sizeof(wmmIe);
+    }
     StaPhase(&s->Io, L"connect-assoc", STATUS_PENDING);
     status = TransmitMgmt(s, frame, pos, FALSE);
     RtlSecureZeroMemory(frame, sizeof(frame));
@@ -531,7 +560,7 @@ StaPeerAssociation(PEACH_STA *s, ULONG mode)
     // Legacy rates only. Fixed portion follows the upstream non-MLO
     // peer_assoc_complete layout, including zero PPE/HE/EHT fields.
     enum { FixedWords = 62, VhtRateTag = 0x66 };
-    ULONG command[FixedWords + 1 + 3 + 1 + 6 + 4] = {0};
+    ULONG command[FixedWords + 1 + 3 + 1 + 2 + 6 + 4] = {0};
     ULONG rateWords = (s->RateCount + 3) / 4, n = FixedWords;
     command[0] = TLV(0x65, (FixedWords - 1) * 4);
     RtlCopyMemory(command + 1, s->Bssid, 6);
@@ -544,10 +573,26 @@ StaPeerAssociation(PEACH_STA *s, ULONG mode)
     command[13] = 1; // one legacy stream
     command[15] = mode;
     command[18] = s->RateCount;
+    if (s->Ht) { // owner 0.20.0.13: QoS + HT20, MCS 0-7 (ath12k_peer_assoc_h_ht/_qos)
+        static const UCHAR density[8] = {0, 1, 1, 1, 1, 2, 4, 8};
+        command[6] |= 0x2 | 0x1000;
+        command[9] = s->ApHtCap & 0x0060; // SGI20/40 as the AP offers
+        command[10] = (1UL << (13 + (s->ApAmpdu & 3))) - 1;
+        command[11] = density[(s->ApAmpdu >> 2) & 7];
+        command[12] = 0x08 | ((s->ApHtCap & 0x20) ? 0x04 : 0);
+        command[15] = 5; // MODE_11NG_HT20
+        command[19] = 8;
+    }
     command[n++] = TLV(0x11, rateWords * 4);
     RtlCopyMemory(command + n, s->Rates, s->RateCount);
     n += rateWords;
-    command[n++] = TLV(0x11, 0);
+    if (s->Ht) {
+        command[n++] = TLV(0x11, 8);
+        command[n++] = 0x03020100;
+        command[n++] = 0x07060504;
+    } else {
+        command[n++] = TLV(0x11, 0);
+    }
     command[n] = TLV(VhtRateTag, 20);
     n += 6;
     command[n++] = TLV(0x12, 0); // HE
@@ -1229,7 +1274,7 @@ LinkHold(PEACH_STA *s, PCWSTR *phase)
         (void)BCryptGenRandom(NULL, (PUCHAR)&s->DhcpXid, sizeof(s->DhcpXid), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
         (void)SendDiscover(s, 6, 1);
     }
-    PeachLinkSetUp(s->Link, s->Mac, 54);
+    PeachLinkSetUp(s->Link, s->Mac, s->Ht ? 72 : 54); // HT20 SGI MCS7 = 72.2 Mbps
     while (!PeachMhiStopped(s->Io.Device)) {
         PeachLinkService(s->Link);
         if (s->EapolBytes) {
@@ -1469,7 +1514,10 @@ StaRunOnce(PEACH_STA *s, const PEACH_SCAN_CAPS *caps, ULONG info, ULONG reg1, UL
     start[19] = start[20] = 1;
     start[29] = TLV(0x50, 24);
     start[30] = start[31] = s->Frequency;
-    start[33] = info;
+    // owner 0.20.0.13: HT20 when enabled and the AP offers HT + WMM with MCS 0-7 (not on a CCK-only channel)
+    s->Ht = s->HtEnable && s->ApHt && s->ApWmm && s->ApMcs0 == 0xff && info == 1;
+    StaDword(&s->Io, L"ConnectHt", s->Ht | (s->ApHt << 1) | (s->ApWmm << 2) | (s->HtEnable << 3));
+    start[33] = s->Ht ? (5 | (1UL << 11)) : info;
     start[34] = reg1;
     start[35] = reg2;
     start[36] = TLV(0x12, 0);
@@ -1579,9 +1627,12 @@ StaResetSession(PEACH_STA *s)
         return FALSE;
     s->Created = s->Started = s->Peer = s->Up = s->PeerAssocAck = s->RxLinkLost = FALSE;
     s->Stopped = s->Deleted = s->PeerDeleted = s->PortOpen = s->KeyAck = s->KeyGroup = FALSE;
-    s->StartStatus = s->TxStatus = s->AuthStatus = s->AssocStatus = s->DeauthReason = 0;
+    // owner 0.20.0.15: MAXULONG = "no response yet" for StaWait (0 made the reconnect skip the auth wait)
+    s->StartStatus = s->TxStatus = s->AuthStatus = s->AssocStatus = s->KeyStatus = MAXULONG;
+    s->DeauthReason = 0;
     s->TxPending = s->EventCount = s->Beacons = s->BeaconMisses = s->Aid = 0;
-    s->EapolBytes = s->Step = s->Keys = s->KeyIndex = s->KeyStatus = 0;
+    s->EapolBytes = s->Step = s->Keys = s->KeyIndex = 0;
+    s->PeerAssocAck = s->KeyAck = FALSE;
     s->LinkFrameBytes = 0;
     RtlSecureZeroMemory(s->Eapol, sizeof(s->Eapol));
     RtlSecureZeroMemory(s->Ptk, sizeof(s->Ptk));
@@ -1596,9 +1647,13 @@ PeachStaRun(PEACH_STA *s, const PEACH_SCAN_CAPS *caps, ULONG info, ULONG reg1, U
 {
     NTSTATUS status = StaRunOnce(s, caps, info, reg1, reg2);
     ULONG attempts = 0, backoff = 2;
-    while (s->Link && !PeachMhiStopped(s->Io.Device) && StaResetSession(s)) {
+    while (s->Link && !PeachMhiStopped(s->Io.Device)) {
         ULONGLONG until = StaClock() + (ULONGLONG)backoff * 10000000ULL;
         StaDword(&s->Io, L"LinkLastLoss", (ULONG)status);
+        StaDword(&s->Io, L"LinkLastAuthAssoc", (s->AuthStatus & 0xffff) | (s->AssocStatus << 16));
+        StaDword(&s->Io, L"LinkLastDeauth", s->DeauthReason | (s->Step << 16) | ((ULONG)s->RxLinkLost << 24));
+        if (!StaResetSession(s))
+            break;
         while (StaClock() < until && !PeachMhiStopped(s->Io.Device)) {
             (void)s->Io.Poll(s->Io.Context);
             s->Io.Wait(s->Io.Context);

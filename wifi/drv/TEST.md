@@ -694,3 +694,24 @@ Host fixtures exercised WLFW calibration and restart, anonymous scan output, reg
   wrong): `Wpa2()` wiped the PMK and PTK at the end of the first handshake. That also broke every GTK rekey
   (`GroupRekey` MICs with KCK = PTK[0..15]). 0.20.0.12 keeps both in memory in mode 10 (zeroed at release; the PTK is
   re-derived per session).
+- Reconnect works on 0.20.0.12 (link16): forced drop -> one failed attempt -> link-up ~15 s later, Windows keeps its
+  lease, 2.4 MB/s. 60-minute soak (`soakbg.ps1`, detached task): ping 0/3460, avg 24.6 ms, no deauth/beacon miss,
+  upload ~2.7 MB/s throughout (Cloudflare rate-limited the downloads after ~15 min; tests now use proof.ovh.net).
+  No GTK rekey happened within the hour (`LinkRekeyOk=0`), so the rekey path is still unexercised on air.
+- Auto-start: `tools/win/phone/autoarm.ps1` + task `nx-wifi-autoarm` (`autoarm_install.ps1`): re-arms mode 10 for the
+  next boot only when this boot's "NX Wi-Fi" went Up within 4 min. Verified: plain reboot -> Up at 27 s uptime.
+
+## Owner 0.20.0.13-0.20.0.15 (2026-12-04): HT20, cable-free, reconnect fix
+- 0.20.0.13: HT20 (`StaHt`): beacon HT cap / A-MPDU params / RX MCS + WMM IE parsed; assoc request adds HT Capabilities
+  (SGI20, SM PS off, 64K A-MPDU, MCS 0-7) and WMM info; peer assoc QoS|HT, ht_caps, max_mpdu, mpdu_density, RC HT(+SGI),
+  MODE_11NG_HT20, HT rates 0-7 (ath12k_peer_assoc_h_ht); vdev start channel info MODE_11NG_HT20 | ALLOW_HT.
+  `ConnectHt` bits: 0 in use, 1 AP HT, 2 AP WMM, 3 enabled. RX on TID 0-7 goes through the null-queue path (works).
+  Result: 10 MB at 4.7-5.1 MB/s (~40 Mbit/s), was 2.6 MB/s.
+- 0.20.0.14: HT on by default (`StaHt=0` disables), adapter reports 72 Mbps.
+- Cable-free (`nousb_start.ps1`): RNDIS disabled 90 s -> only default route "NX Wi-Fi", DNS + HTTP OK, unbound 10 MB at
+  4.7 MB/s, NCSI "NX Wi-Fi = Internet", USB re-enabled (safety task re-enables after 5 min regardless).
+- 0.20.0.15: `StaResetSession` set Auth/Assoc/Start/Tx/KeyStatus to 0, which StaWait reads as "answered", so a
+  reconnect sent assoc before the auth response; now MAXULONG. `LinkLastAuthAssoc`, `LinkLastDeauth` per loss.
+- Modern Standby (`standby_start.ps1`, 0.20.0.15): Kernel-Power 506 (enter standby) at the start; over 6 min the
+  link stayed Up and 71/71 pings (every 5 s, bound to Wi-Fi) answered, no reconnect. nxpeach has no S0-idle
+  policy, so the device stays in D0 through standby (link kept, no chip power saving yet).
