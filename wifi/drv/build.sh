@@ -27,12 +27,14 @@ clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_wlfw.obj "$here/peach_wlfw.
 clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_ce.obj "$here/peach_ce.c"
 clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_dp.obj "$here/peach_dp.c"
 clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_scan.obj "$here/peach_scan.c"
+clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_sta.obj "$here/peach_sta.c"
+clang-19 "${opts[@]}" -Wall -Wextra -Werror -o peach_link.obj "$here/peach_link.c"
 lld-link-19 /driver /subsystem:native,10.0 /dynamicbase /fixed:no /include:NxRelocAnchor \
   /include:_load_config_used /guard:cf \
   /machine:arm64 /entry:FxDriverEntry /nodefaultlib /release /version:10.0 /tsaware:no \
-  /out:"$here/package/nxpeach.sys" nxpeach.obj peach_bhi.obj peach_mhi.obj peach_wlfw.obj peach_ce.obj peach_dp.obj peach_scan.obj \
+  /out:"$here/package/nxpeach.sys" nxpeach.obj peach_bhi.obj peach_mhi.obj peach_wlfw.obj peach_ce.obj peach_dp.obj peach_scan.obj peach_sta.obj peach_link.obj \
   "/libpath:$wdk/Lib/$kit/km/ARM64" "/libpath:$wdk/Lib/wdf/kmdf/ARM64/$kmdf" \
-  wdfdriverentry.lib wdfldr.lib bufferoverflowfastfailk.lib ntoskrnl.lib hal.lib
+  wdfdriverentry.lib wdfldr.lib bufferoverflowfastfailk.lib ntoskrnl.lib hal.lib cng.lib
 cp "$here/nxpeach.inf" "$here/package/nxpeach.inf"
 # Every rebuilt SYS needs a fresh catalog.
 rm -f -- "$here/package/nxpeach.cat"

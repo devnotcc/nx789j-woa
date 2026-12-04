@@ -15,7 +15,7 @@ enum {
     WlfwHostCap = 0x34, WlfwRequestMem = 0x35, WlfwRespondMem = 0x36,
     WlfwMemReady = 0x37, WlfwInitDone = 0x38, WlfwM3 = 0x3c, WlfwAux = 0x5a, WlfwTme = 0x5b,
     WlfwCalDownload = 0x28, WlfwCalUpdate = 0x2a, WlfwCalDone = 0x3e, WlfwQdssMem = 0x3f,
-    WlfwQdssConfig = 0x44, TmeHardwareRestricted = 0x53,
+    WlfwQdssConfig = 0x44, WlfwAntennaSwitch = 0x47, WlfwAntennaGrant = 0x48, TmeHardwareRestricted = 0x53,
     WlfwChunk = 6144, WlfwAssetLimit = 1024 * 1024, WlfwBdfLimit = 256 * 1024,
     WlfwMemSlots = 52, WlfwMemLimit = 64 * 1024 * 1024, WlfwLogLimit = 512,
     WlfwAlignment = 64 * 1024,
@@ -45,6 +45,14 @@ typedef struct {
     ULONG ResponseSize, RequestSize, MemCount, LogCount, Board, TlvBytes;
     ULONG MemMaximum, MemAlign, ForceDelayed, MemAttempt, MemBytes;
     ULONG TmeContinue53, QdssConfig, CalIndications, ReadyWaitMs;
+    ULONG AntennaSwitch, AntennaGrant, BoardOverride, TargetBoard, BoardAsset, HostCapAux;
+    ULONG RestartPrep; // owner 0.18.0.5
+    ULONG RestartMethod, FirstCount, FirstMemBytes, DeferredBytes, M3Bytes, AuxBytes, TmeBytes;
+    BOOLEAN SecondBoot;
+    WLFW_MEM_REQUEST FirstRequests[WlfwMemSlots];
+    UCHAR DeferredPlan[1 + WlfwMemSlots * (9 + 2 * 13)];
+    ULONG HostCapMlo; // owner 0.16.0.6: cnss2 PEACH host-cap MLO TLVs 0x21-0x26
+    ULONG ColdBootCal, CalDoneCount, CalWaitMs; // owner 0.17.0.1: cnss2 CNSS_CALIBRATION pass before mission
     ULONG LastIndication, Indications, LastCalIndication, LastQdssIndication, ReadyWaitStart;
     ULONG LastResult, LastError, TmeOutcome;
     ULONGLONG Capabilities;
@@ -123,6 +131,14 @@ Dword(WLFW_CONTEXT *w, PCWSTR Name, ULONG Value)
     Save(w, Name, REG_DWORD, &Value, sizeof(Value));
 }
 
+// owner 0.18.0.3: a crash after a lazy registry write loses it; flush at restart milestones.
+static VOID
+FlushedDword(WLFW_CONTEXT *w, PCWSTR Name, ULONG Value)
+{
+    Dword(w, Name, Value);
+    (void)ZwFlushKey(WdfRegistryWdmGetHandle(w->Key));
+}
+
 static NTSTATUS
 ReadOption(WLFW_CONTEXT *w, PCWSTR Name, ULONG Default, ULONG *Value)
 {
@@ -155,6 +171,33 @@ MemoryOptions(WLFW_CONTEXT *w)
         status = ReadOption(w, L"QmiCalIndications", 1, &w->CalIndications);
     if (NT_SUCCESS(status))
         status = ReadOption(w, L"QmiReadyWaitMs", ReadyMs, &w->ReadyWaitMs);
+    if (NT_SUCCESS(status))
+        status = ReadOption(w, L"QmiHostCapMlo", 0, &w->HostCapMlo); // owner 0.16.0.6
+    if (NT_SUCCESS(status))
+        status = ReadOption(w, L"QmiAntennaSwitch", 0, &w->AntennaSwitch);
+    if (NT_SUCCESS(status))
+        status = ReadOption(w, L"QmiAntennaGrant", 0, &w->AntennaGrant);
+    if (NT_SUCCESS(status))
+        status = ReadOption(w, L"QmiBoardIdOverride", MAXULONG, &w->BoardOverride);
+    if (NT_SUCCESS(status))
+        status = ReadOption(w, L"QmiBoardAssetOverride", MAXULONG, &w->BoardAsset);
+    if (NT_SUCCESS(status))
+        status = ReadOption(w, L"QmiHostCapAux", 0, &w->HostCapAux);
+    if (NT_SUCCESS(status))
+        status = ReadOption(w, L"QmiColdBootCal", w->Device->Mode >= PeachScan ? 4 : 0, &w->ColdBootCal); // owner 0.17.0.1
+    Dword(w, L"QmiEffectiveAntennaSwitch", w->AntennaSwitch);
+    Dword(w, L"QmiEffectiveAntennaGrant", w->AntennaGrant);
+    Dword(w, L"QmiEffectiveBoardIdOverride", w->BoardOverride);
+    Dword(w, L"QmiEffectiveBoardAssetOverride", w->BoardAsset);
+    Dword(w, L"QmiEffectiveHostCapAux", w->HostCapAux);
+    Dword(w, L"QmiEffectiveHostCapMlo", w->HostCapMlo); // owner 0.16.0.6
+    if (NT_SUCCESS(status) && w->ColdBootCal == 4)
+        status = ReadOption(w, L"QmiRestartMethod", 1, &w->RestartMethod);
+    Dword(w, L"QmiEffectiveRestartMethod", w->RestartMethod);
+    (void)ReadOption(w, L"QmiRestartPrep", 0, &w->RestartPrep); // owner 0.18.0.5: Linux sw_reset steps (bitmask)
+    w->RestartPrep &= 0xff;
+    Dword(w, L"QmiEffectiveRestartPrep", w->RestartPrep);
+    Dword(w, L"QmiEffectiveColdBootCal", w->ColdBootCal); // owner 0.17.0.1
     Dword(w, L"QmiEffectiveMemMax", w->MemMaximum);
     Dword(w, L"QmiEffectiveMemAlign", w->MemAlign);
     Dword(w, L"QmiEffectiveForceDelayed", w->ForceDelayed);
@@ -166,7 +209,12 @@ MemoryOptions(WLFW_CONTEXT *w)
         return status;
     if ((w->MemMaximum != 0xafffffffUL && w->MemMaximum != MAXULONG) ||
         (w->MemAlign != PAGE_SIZE && w->MemAlign != WlfwAlignment) || w->ForceDelayed > 1 ||
-        w->TmeContinue53 > 1 || w->QdssConfig > 1 || w->CalIndications > 1 ||
+        w->TmeContinue53 > 1 || w->QdssConfig > 1 || w->CalIndications > 1 || w->HostCapMlo > 1 ||
+        w->AntennaSwitch > 1 || w->HostCapAux > 1 || w->ColdBootCal > 4 ||
+        (w->ColdBootCal == 4 && (w->Device->Mode < PeachWmi || !w->CalIndications ||
+                                 w->RestartMethod < 1 || w->RestartMethod > 2)) ||
+        (w->BoardOverride != MAXULONG && w->BoardOverride > 0xffff) ||
+        (w->BoardAsset != MAXULONG && w->BoardAsset > 0xffff) ||
         w->ReadyWaitMs < ReadyMinMs || w->ReadyWaitMs > ReadyMs)
         return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
@@ -178,6 +226,8 @@ Phase(WLFW_CONTEXT *w, PCWSTR Name)
     UNICODE_STRING name;
     RtlInitUnicodeString(&name, Name);
     Save(w, L"QmiPhase", REG_SZ, Name, name.Length + sizeof(WCHAR));
+    if (w->SecondBoot)
+        Save(w, L"QmiSecondPhase", REG_SZ, Name, name.Length + sizeof(WCHAR));
     Dword(w, L"QmiMessageCount", w->LogCount);
     if (w->LogCount)
         Save(w, L"QmiMessages", REG_BINARY, w->Log, w->LogCount * sizeof(*w->Log));
@@ -344,7 +394,8 @@ HandleQmi(WLFW_CONTEXT *w, const UCHAR *Data, ULONG Bytes)
     ++w->Indications;
     switch (id) {
     case WlfwRequestMem:
-        if (w->MemRequested || w->MemoryPublished || (w->MemAttempt && !w->MemoryDelayed))
+        if (w->MemRequested || (w->MemoryPublished && !w->SecondBoot) ||
+            (w->MemAttempt && !w->MemoryDelayed))
             return STATUS_DEVICE_PROTOCOL_ERROR;
         payload = FindTlv(payload, size, 1, &size);
         if (!payload || !size || size > 1 + WlfwMemSlots * (9 + 2 * 13))
@@ -366,6 +417,8 @@ HandleQmi(WLFW_CONTEXT *w, const UCHAR *Data, ULONG Bytes)
     case WlfwCalDownload:
     case WlfwCalUpdate:
     case WlfwCalDone:
+        if (id == WlfwCalDone)
+            ++w->CalDoneCount; // owner 0.17.0.1
         w->LastCalIndication = id;
         break;
     case WlfwQdssMem:
@@ -647,6 +700,62 @@ WaitMemoryRequest(WLFW_CONTEXT *w)
 }
 
 static NTSTATUS
+RespondRetainedMemory(WLFW_CONTEXT *w)
+{
+    ULONG i, j;
+    ULONGLONG matched = 0;
+    NTSTATUS status;
+    const UCHAR zeroSegments = 0;
+
+    // Replay the original empty response only for the identical large
+    // request that the first boot deferred. No second-pass allocations.
+    if (w->DeferredBytes && w->RequestSize == w->DeferredBytes &&
+        RtlCompareMemory(w->Chunk, w->DeferredPlan, w->DeferredBytes) == w->DeferredBytes) {
+        w->MemRequested = FALSE;
+        w->MemoryDelayed = TRUE;
+        Phase(w, L"wlfw-second-delay-memory");
+        AddTlv(w, 1, &zeroSegments, sizeof(zeroSegments));
+        w->AllowDelayedError = TRUE;
+        status = Request(w, WlfwRespondMem);
+        w->AllowDelayedError = FALSE;
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WaitMemoryRequest(w);
+        if (!NT_SUCCESS(status) || !w->MemRequested)
+            return NT_SUCCESS(status) ? STATUS_DEVICE_PROTOCOL_ERROR : status;
+    }
+
+    w->MemRequested = w->MemoryDelayed = FALSE;
+    w->MemAttempt = 1;
+    status = ParseMemory(w);
+    w->MemBytes = w->FirstMemBytes;
+    Dword(w, L"QmiSecondMemCount", w->MemCount);
+    if (w->MemCount)
+        Save(w, L"QmiSecondMemPlan", REG_BINARY, w->Requests, w->MemCount * sizeof(*w->Requests));
+    if (!NT_SUCCESS(status))
+        return status;
+    if (w->MemCount != w->FirstCount)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    for (i = 0; i < w->MemCount; ++i) {
+        for (j = 0; j < w->FirstCount; ++j) {
+            if (!(matched & (1ULL << j)) && w->Requests[i].Type == w->FirstRequests[j].Type &&
+                w->Requests[i].Size == w->FirstRequests[j].Size)
+                break;
+        }
+        if (j == w->FirstCount)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        matched |= 1ULL << j;
+        w->Requests[i].Address = w->FirstRequests[j].Address;
+    }
+    Save(w, L"QmiSecondMemPlan", REG_BINARY, w->Requests, w->MemCount * sizeof(*w->Requests));
+    Phase(w, L"wlfw-second-respond-memory");
+    status = SendMemory(w);
+    if (NT_SUCCESS(status))
+        Dword(w, L"QmiCalReused", 1);
+    return status;
+}
+
+static NTSTATUS
 RespondMemory(WLFW_CONTEXT *w)
 {
     const UCHAR zeroSegments = 0;
@@ -672,6 +781,10 @@ RespondMemory(WLFW_CONTEXT *w)
         if (w->MemAttempt == 2 || status != STATUS_INSUFFICIENT_RESOURCES)
             return status;
 
+        if (w->ColdBootCal == 4) {
+            w->DeferredBytes = w->RequestSize;
+            RtlCopyMemory(w->DeferredPlan, w->Chunk, w->DeferredBytes);
+        }
         FreeUnpublishedMemory(w);
         w->MemoryDelayed = TRUE;
         Dword(w, L"QmiMemoryDelayed", TRUE);
@@ -711,7 +824,14 @@ ReadCaps(WLFW_CONTEXT *w)
         w->Board = Get32(p);
     else
         w->Board = 0xff; // owner 0.8.0.2: like ath11k/ath12k, no board_info TLV -> board id 0xFF (bdwlan.eff)
+    w->TargetBoard = w->Board;
+    Dword(w, L"QmiTargetBoardId", w->TargetBoard);
+    if (w->BoardAsset == MAXULONG)
+        w->BoardAsset = w->Board;
+    if (w->BoardOverride != MAXULONG)
+        w->Board = w->BoardOverride;
     Dword(w, L"QmiBoardId", w->Board);
+    Dword(w, L"QmiBoardAssetId", w->BoardAsset);
     p = FindTlv(w->Reply, w->ResponseSize, 0x12, &size);
     if (p && size == 4)
         Dword(w, L"QmiSocId", Get32(p));
@@ -814,7 +934,7 @@ SendSegmentedFile(WLFW_CONTEXT *w, PCWSTR Path, USHORT Message, UCHAR Type)
             ByteTlv(w, 0x13, (UCHAR)(offset + count == size));
         } else {
             ByteTlv(w, 1, 1);
-            DwordTlv(w, 0x10, w->Board);
+            DwordTlv(w, 0x10, Type == BdfRegdb ? w->TargetBoard : w->Board);
             DwordTlv(w, 0x11, size - offset);
             DwordTlv(w, 0x12, segment);
             ByteTlv(w, 0x14, (UCHAR)(offset + count == size));
@@ -822,6 +942,17 @@ SendSegmentedFile(WLFW_CONTEXT *w, PCWSTR Path, USHORT Message, UCHAR Type)
             AddTlv(w, 0x13, w->Chunk, (USHORT)(count + 2));
         }
         status = Request(w, Message);
+        if (Message == WlfwBdf && Type == BdfElf) {
+            ULONG responseBytes;
+            const UCHAR *flags = FindTlv(w->Reply, w->ResponseSize, 0x10, &responseBytes);
+            Dword(w, L"QmiBoardResult", w->LastResult);
+            Dword(w, L"QmiBoardError", w->LastError);
+            if (NT_SUCCESS(status) && flags && responseBytes == sizeof(ULONGLONG)) {
+                Save(w, L"QmiHostBdfData", REG_QWORD, flags, responseBytes);
+                Dword(w, L"QmiHostBdfDataPresent", 1);
+            }
+        }
+
         if (!NT_SUCCESS(status))
             break;
         ++segment;
@@ -840,7 +971,18 @@ SendDmaFile(WLFW_CONTEXT *w, PCWSTR Path, PCWSTR AlternatePath, USHORT Id, PEACH
     HANDLE file;
     ULONG size;
     ULONGLONG address;
-    NTSTATUS status = OpenAsset(Path, WlfwAssetLimit, &file, &size);
+    ULONG *savedBytes = Id == WlfwM3 ? &w->M3Bytes : Id == WlfwTme ? &w->TmeBytes : &w->AuxBytes;
+    NTSTATUS status;
+
+    if (w->SecondBoot) {
+        size = *savedBytes;
+        if (!size)
+            return Optional ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (!*Published || !Dma->Va || size > Dma->Size)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto publish;
+    }
+    status = OpenAsset(Path, WlfwAssetLimit, &file, &size);
 
     if (AlternatePath && (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE)) {
         Path = AlternatePath;
@@ -862,6 +1004,10 @@ SendDmaFile(WLFW_CONTEXT *w, PCWSTR Path, PCWSTR AlternatePath, USHORT Id, PEACH
         RtlInitUnicodeString(&name, Path);
         Save(w, Id == WlfwM3 ? L"QmiM3Path" : Id == WlfwTme ? L"QmiTmePath" : L"QmiAuxPath",
              REG_SZ, Path, name.Length + sizeof(WCHAR));
+        *savedBytes = size;
+    }
+    if (NT_SUCCESS(status)) {
+publish:
         address = Dma->Logical.QuadPart;
         if (Id == WlfwTme)
             DwordTlv(w, 1, 0); // TME-L patch file, not a fuse command.
@@ -873,6 +1019,39 @@ SendDmaFile(WLFW_CONTEXT *w, PCWSTR Path, PCWSTR AlternatePath, USHORT Id, PEACH
     }
     Dword(w, ReportStatus, (ULONG)status);
     return status;
+}
+
+static NTSTATUS
+ConfigureAntenna(WLFW_CONTEXT *w)
+{
+    NTSTATUS status;
+    if (w->AntennaSwitch) {
+        ULONG bytes;
+        const UCHAR *antenna;
+        Phase(w, L"wlfw-antenna-switch");
+        status = Request(w, WlfwAntennaSwitch);
+        Dword(w, L"QmiAntennaSwitchStatus", (ULONG)status);
+        Dword(w, L"QmiAntennaSwitchResult", w->LastResult);
+        Dword(w, L"QmiAntennaSwitchError", w->LastError);
+        if (!NT_SUCCESS(status))
+            return status;
+        antenna = FindTlv(w->Reply, w->ResponseSize, 0x10, &bytes);
+        if (antenna && bytes == sizeof(ULONGLONG)) {
+            Save(w, L"QmiAntennaReported", REG_QWORD, antenna, bytes);
+            Dword(w, L"QmiAntennaReportedPresent", 1);
+        }
+    }
+    if (w->AntennaGrant) {
+        const ULONGLONG grant = w->AntennaGrant;
+        Phase(w, L"wlfw-antenna-grant");
+        AddTlv(w, 0x10, &grant, sizeof(grant));
+        status = Request(w, WlfwAntennaGrant);
+        Dword(w, L"QmiAntennaGrantStatus", (ULONG)status);
+        Dword(w, L"QmiAntennaGrantResult", w->LastResult);
+        Dword(w, L"QmiAntennaGrantError", w->LastError);
+        return status;
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -971,13 +1150,27 @@ BootWlfw(WLFW_CONTEXT *w)
     DwordTlv(w, 0x10, 1);
     ByteTlv(w, 0x14, 1); // BDF download through QMI.
     ByteTlv(w, 0x16, 1); // WLFW M3 information protocol.
-    ByteTlv(w, 0x1a, 0); // No cached calibration.
+    ByteTlv(w, 0x1a, w->SecondBoot ? 1 : 0);
+    Dword(w, L"QmiHostCalDone", w->SecondBoot);
     ByteTlv(w, 0x1c, 0); // Default dynamic memory mode.
     {
-        const ULONGLONG features = 1ULL << 6; // AUX protocol support, external sleep clock.
+        const ULONGLONG features = (1ULL << 6) | (w->HostCapAux ? (1ULL << 2) : 0);
+        // Keep the existing bit 6. CNSS2 defines AUX support as bit 2.
         AddTlv(w, 0x27, &features, sizeof(features));
     }
+    if (w->HostCapMlo) { // owner 0.16.0.6: as cnss2 cnss_wlfw_host_cap_parse_mlo for KIWI/MANGO/PEACH
+        static const UCHAR chips[3 * 6] = { 0, 2, 0, 1, 1, 1 }; // chip 0, 2 local links, hw_link_id 0/1, both valid
+        const USHORT peers = 32;
+        ByteTlv(w, 0x21, 1);    // mlo_capable
+        ByteTlv(w, 0x22, 0);    // mlo_chip_id
+        ByteTlv(w, 0x23, 0);    // mlo_group_id
+        AddTlv(w, 0x24, &peers, sizeof(peers)); // max_mlo_peer
+        ByteTlv(w, 0x25, 1);    // mlo_num_chips
+        AddTlv(w, 0x26, chips, sizeof(chips)); // mlo_chip_info[3]
+    }
     status = Request(w, WlfwHostCap);
+    Dword(w, L"QmiHostCapResult", w->LastResult);
+    Dword(w, L"QmiHostCapError", w->LastError);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -985,8 +1178,12 @@ BootWlfw(WLFW_CONTEXT *w)
     status = WaitMemoryRequest(w);
     if (!NT_SUCCESS(status))
         return status;
+    if (w->SecondBoot && !w->MemRequested)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
     if (w->MemRequested) {
-        status = RespondMemory(w);
+        status = w->SecondBoot ? RespondRetainedMemory(w) : RespondMemory(w);
+        if (w->SecondBoot)
+            Dword(w, L"QmiSecondMemStatus", (ULONG)status);
         if (!NT_SUCCESS(status))
             return status;
     }
@@ -1025,13 +1222,13 @@ BootWlfw(WLFW_CONTEXT *w)
     if (!NT_SUCCESS(status))
         return status;
 
-    path[chars - 2] = hex[(w->Board >> 4) & 15];
-    path[chars - 1] = hex[w->Board & 15];
-    if (w->Board <= 0xff) {
+    path[chars - 2] = hex[(w->BoardAsset >> 4) & 15];
+    path[chars - 1] = hex[w->BoardAsset & 15];
+    if (w->BoardAsset <= 0xff) {
         RtlMoveMemory(path + chars - 6, path + chars - 4, 5 * sizeof(WCHAR));
     } else {
-        path[chars - 6] = hex[(w->Board >> 12) & 15];
-        path[chars - 5] = hex[(w->Board >> 8) & 15];
+        path[chars - 6] = hex[(w->BoardAsset >> 12) & 15];
+        path[chars - 5] = hex[(w->BoardAsset >> 8) & 15];
     }
     {
         UNICODE_STRING name;
@@ -1075,6 +1272,96 @@ BootWlfw(WLFW_CONTEXT *w)
     return STATUS_SUCCESS;
 }
 
+// owner 0.17.0.1: cnss2 cnss_fw_ready_hdlr in CNSS_IN_COLD_BOOT_CAL sends WLAN_MODE CALIBRATION (7) and waits for
+// WLFW_CAL_DONE_IND; then WLAN_MODE OFF and a device power cycle. Here (no power cycle):
+// 1 = CAL, wait, OFF, then mission; 2 = CAL, wait, mission (no OFF); 3 = CAL, wait, stop (no mission).
+static NTSTATUS
+ColdBootCal(WLFW_CONTEXT *w)
+{
+    ULONGLONG start = Clock100ns(), deadline;
+    NTSTATUS status;
+
+    w->CalDoneCount = 0;
+    Phase(w, L"wlfw-cal-mode");
+    DwordTlv(w, 0x01, 7);
+    ByteTlv(w, 0x10, 0);
+    status = Request(w, WlfwWlanMode);
+    Dword(w, L"QmiCalModeStatus", (ULONG)status);
+    Dword(w, L"QmiCalModeResult", w->LastResult);
+    Dword(w, L"QmiCalModeError", w->LastError);
+    if (!NT_SUCCESS(status))
+        return status;
+    Phase(w, L"wlfw-cal-wait");
+    deadline = Until(w, 20000);
+    while (!w->CalDoneCount) {
+        status = Pump(w, deadline);
+        if (!NT_SUCCESS(status))
+            break;
+    }
+    w->CalWaitMs = (ULONG)((Clock100ns() - start) / 10000);
+    Dword(w, L"QmiCalWaitMs", w->CalWaitMs);
+    Dword(w, L"QmiCalDoneCount", w->CalDoneCount);
+    Dword(w, L"QmiCalWaitStatus", (ULONG)status);
+    if (!w->CalDoneCount)
+        return status;
+    if (w->ColdBootCal == 3)
+        return STATUS_CANCELLED;
+    if (w->ColdBootCal == 1 || w->ColdBootCal == 4) {
+        Phase(w, L"wlfw-cal-off");
+        DwordTlv(w, 0x01, 4);
+        ByteTlv(w, 0x10, 0);
+        status = Request(w, WlfwWlanMode);
+        Dword(w, L"QmiCalOffStatus", (ULONG)status);
+        Dword(w, L"QmiCalOffResult", w->LastResult);
+        Dword(w, L"QmiCalOffError", w->LastError);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    Phase(w, L"wlfw-cal-done");
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+RestartCalibrated(WLFW_CONTEXT *w)
+{
+    ULONG waitMs;
+    NTSTATUS status;
+
+    if (!w->MemoryPublished || !w->MemCount || !w->CalDoneCount)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    w->FirstCount = w->MemCount;
+    w->FirstMemBytes = w->MemBytes;
+    RtlCopyMemory(w->FirstRequests, w->Requests, w->MemCount * sizeof(*w->Requests));
+    Save(w, L"QmiCalFirstMemPlan", REG_BINARY, w->FirstRequests, w->FirstCount * sizeof(*w->FirstRequests));
+    Dword(w, L"QmiCalFirstMemCount", w->FirstCount);
+    Dword(w, L"QmiSecondMessageStart", w->LogCount);
+    Phase(w, L"wlfw-cal-restart");
+    FlushedDword(w, L"QmiRestartBhiStatus", (ULONG)STATUS_PENDING);
+    status = PeachBhiRestart(w->Device, w->RestartMethod | (w->RestartPrep << 8), &waitMs); // owner 0.18.0.5
+    Dword(w, L"QmiRestartPblWaitMs", waitMs);
+    FlushedDword(w, L"QmiRestartBhiStatus", (ULONG)status);
+    if (!NT_SUCCESS(status))
+        return status;
+    FlushedDword(w, L"QmiRestartMhiStatus", (ULONG)STATUS_PENDING);
+    status = PeachMhiRestartTransport(w->Device);
+    FlushedDword(w, L"QmiRestartMhiStatus", (ULONG)status);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    w->SecondBoot = TRUE;
+    w->Budget = Clock100ns() + RunMs * 10000ULL;
+    w->Server = w->Instance = w->MemAttempt = 0;
+    w->RequestSize = w->ResponseSize = w->TlvBytes = 0;
+    w->Hello = w->MemRequested = w->MemReady = w->InitDone = w->FwReady = w->Response = FALSE;
+    w->MemoryDelayed = w->AllowDelayedError = FALSE;
+    w->Capabilities = 0;
+    w->Device->CmemBase = w->Device->CmemSize = 0;
+    FlushedDword(w, L"QmiRestartWlfwStatus", (ULONG)STATUS_PENDING);
+    status = BootWlfw(w);
+    FlushedDword(w, L"QmiRestartWlfwStatus", (ULONG)status);
+    return status;
+}
+
 NTSTATUS
 PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
 {
@@ -1100,6 +1387,20 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
     Dword(w, L"QmiServerInstance", 0);
     Dword(w, L"QmiRegistrationFwStatusPresent", FALSE);
     Dword(w, L"QmiBoardId", MAXULONG);
+    Dword(w, L"QmiTargetBoardId", MAXULONG);
+    Dword(w, L"QmiBoardAssetId", MAXULONG);
+    Dword(w, L"QmiHostBdfDataPresent", 0);
+    Dword(w, L"QmiAntennaReportedPresent", 0);
+    Dword(w, L"QmiBoardResult", MAXULONG);
+    Dword(w, L"QmiBoardError", MAXULONG);
+    Dword(w, L"QmiHostCapResult", MAXULONG);
+    Dword(w, L"QmiHostCapError", MAXULONG);
+    Dword(w, L"QmiAntennaSwitchStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    Dword(w, L"QmiAntennaGrantStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    Dword(w, L"QmiAntennaSwitchResult", MAXULONG);
+    Dword(w, L"QmiAntennaSwitchError", MAXULONG);
+    Dword(w, L"QmiAntennaGrantResult", MAXULONG);
+    Dword(w, L"QmiAntennaGrantError", MAXULONG);
     Dword(w, L"QmiCmemBase", 0);
     Dword(w, L"QmiCmemSize", 0);
     Dword(w, L"QmiOlCprBytes", 0);
@@ -1123,12 +1424,36 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
     Dword(w, L"QmiM3Status", (ULONG)STATUS_NOT_SUPPORTED);
     Dword(w, L"QmiAuxStatus", (ULONG)STATUS_NOT_SUPPORTED);
     Dword(w, L"QmiNtStatus", (ULONG)STATUS_PENDING);
+    Dword(w, L"QmiCalReused", 0);
+    Dword(w, L"QmiSecondMissionStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    Dword(w, L"QmiSecondWmiStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    Dword(w, L"QmiHostCalDone", 0);
+    Dword(w, L"QmiSecondMessageStart", MAXULONG);
+    Dword(w, L"QmiRestartPblWaitMs", 0);
+    Dword(w, L"QmiRestartBhiStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    Dword(w, L"QmiRestartMhiStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    Dword(w, L"QmiRestartWlfwStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    Dword(w, L"QmiSecondMemCount", 0);
+    Dword(w, L"QmiSecondMemStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    Dword(w, L"QmiCalFirstMemCount", 0);
     Phase(w, L"wlfw-memory-options");
     status = MemoryOptions(w);
     if (NT_SUCCESS(status))
         status = BootWlfw(w);
     if (NT_SUCCESS(status) && p->Mode >= PeachWmi)
+        status = ConfigureAntenna(w);
+    if (NT_SUCCESS(status) && p->Mode >= PeachWmi && w->ColdBootCal) // owner 0.17.0.1
+        status = ColdBootCal(w);
+    if (NT_SUCCESS(status) && w->ColdBootCal == 4) {
+        status = RestartCalibrated(w);
+        if (NT_SUCCESS(status))
+            status = ConfigureAntenna(w);
+    }
+    if (NT_SUCCESS(status) && p->Mode >= PeachWmi) {
         status = StartWlan(w);
+        if (w->SecondBoot)
+            Dword(w, L"QmiSecondMissionStatus", (ULONG)status);
+    }
     Dword(w, L"QmiNtStatus", (ULONG)status);
     Dword(w, L"QmiElapsedMs", (ULONG)((Clock100ns() - w->Start) / 10000));
     Dword(w, L"QmiMessageCount", w->LogCount);
@@ -1160,8 +1485,11 @@ PeachWlfwRun(PEACH_DEVICE *p, WDFKEY Key)
     if (!w->TmePublished)
         PeachFreeDma(p, &w->Tme);
     // The existing mode 5/6 stop path pins the adapter through the next fresh PCIe boot.
-    ExFreePoolWithTag(w, 'flWN');
-    if (NT_SUCCESS(status) && p->Mode >= PeachWmi)
+    if (NT_SUCCESS(status) && p->Mode >= PeachWmi) {
         status = PeachWmiBoot(p, Key);
+        if (w->SecondBoot)
+            Dword(w, L"QmiSecondWmiStatus", (ULONG)status);
+    }
+    ExFreePoolWithTag(w, 'flWN');
     return status;
 }

@@ -8,23 +8,27 @@ enum {
     Vdev = 0, Pdev = 0, Dbs = 1, ScanId = 0xa000, RequestId = 1,
     StartScan = 0x3001, StopScan = 0x3002, SetChannels = 0x3003,
     SetPdev = 0x4003, SetHwMode = 0x401e, CreateVdev = 0x5001, DeleteVdev = 0x5002,
-    SetVdev = 0x5008, SetCountry = 0x3a004,
+    SetVdev = 0x5008, SetCoexConfig = 0x29003, SetCountry = 0x3a004,
     ScanEvent = 0x3001, HwModeEvent = 0x4010, DeleteEvent = 0x5006, MgmtRx = 0x7001,
+    DiagEvent = 0x1d011, ChanInfoEvent = 0x3003, TagChanInfo = 0x26,
     RegLegacy = 0x3a001, CountryEvent = 0x3a002, RegExt = 0x3a003,
     ArrayU32 = 0x10, ArrayByte = 0x11, ArrayStruct = 0x12, ArrayFixed = 0x13,
     TagScanEvent = 0x24, TagMgmt = 0x2c, TagStart = 0x4d, TagStop = 0x4e,
     TagChannels = 0x4f, TagChannel = 0x50, TagSetPdev = 0x52, TagVdev = 0x56,
     TagDelete = 0x57, TagSetVdev = 0x5f, TagStreams = 0x19b, TagDeleted = 0x1c2,
-    TagHwMode = 0x203, TagHwModeResponse = 0x206, TagRegRule = 0x260, TagReg = 0x261,
+    TagHwMode = 0x203, TagHwModeResponse = 0x206, TagCoexConfig = 0x20a, CoexBtcMode = 24, TagRegRule = 0x260, TagReg = 0x261,
     TagInitCountry = 0x287, TagRegRuleExt = 0x3a9, TagRegExt = 0x3aa,
     RegDisabled = 1, RegNoIr = 2, RegDfs = 8, RegNoOfdm = 0x40, RegIndoor = 0x200,
     RegNo20 = 0x800, ChannelPassive = 1, ChannelDfs = 2, ChannelCckOnly = 4,
     SeenStarted = 1, SeenCompleted = 2, SeenForeign = 8, SeenDequeued = 0x10,
-    SeenStartFailed = 0x40, NotifyEvents = 0x15f, StrictPassive = 0x10000,
-    BssLimit = 32, ChannelLimit = 64, RuleLimit = 20, PhyLimit = 4, EventLimit = 96, TransitionLimit = 80,
+    SeenStartFailed = 0x40, SeenForeignExit = 0x100, NotifyEvents = 0x15f, StrictPassive = 0x10000,
+    ScanPassive = 1, ScanBroadcastProbe = 2, ScanOfdmRates = 8, ScanChanStats = 0x10,
+    ScanFilterProbeReq = 0x20,
+    BssLimit = 128, ChannelLimit = 64, RuleLimit = 20, PhyLimit = 4, EventLimit = 192, TransitionLimit = 340,
     Privacy = 1, Wpa = 2, Rsn = 4, Sae = 8, Owe = 16, Psk = 32, EnterpriseAkm = 64,
-    ScanBudgetMs = 10000, FirmwareScanMs = 7500,
-    ScanSchema = 12
+    ScanBudgetMs = 12000, FirmwareScanMs = 10000, MaxRepeat = 4,
+    DiagSlots = 400, // owner 0.16.0.2 (was 96)
+    ScanSchema = 19
 };
 
 typedef struct {
@@ -56,7 +60,22 @@ typedef struct {
     ULONG Type, Reason, Frequency, VdevId;
 } PEACH_SCAN_TRANSITION;
 
+typedef struct {
+    ULONG Frequency, Samples, Noise, Rx, Tx, Cycles;
+} PEACH_SCAN_SURVEY;
+
+typedef struct {
+    ULONG TimeLo, Type, Id, Level, Vdev, Bytes, Nargs, ModuleId;
+    LONG Args[10]; // owner 0.16.0.1: raw args for every F3 message (host decodes with Data20.msc)
+    PCWSTR Module;
+} PEACH_DIAG_RECORD;
+
 struct _PEACH_SCAN {
+    PEACH_DIAG_RECORD Diag[2][DiagSlots];
+    ULONG DiagWritten[2], DiagInvalid, DiagSkipped; // owner 0.16.0.2
+    ULONG DiagArgRows, DiagArgSizeMismatch;
+    ULONG DiagStart, DiagSeen[2]; // owner 0.16.0.5: skip the first DiagStart records per bank
+    PEACH_STA *Sta;
     PEACH_SCAN_IO Io;
     PEACH_SCAN_CAPS Caps;
     PEACH_REG_PHY Phys[PhyLimit];
@@ -64,15 +83,20 @@ struct _PEACH_SCAN {
     PEACH_BSS Bss[BssLimit];
     PEACH_SCAN_EVENT_RECORD Events[EventLimit];
     PEACH_SCAN_TRANSITION Transitions[TransitionLimit];
+    PEACH_SCAN_SURVEY Survey[ChannelLimit];
     ULONG EventCount, EventDropped, Misc1d021, TransitionCount;
     ULONG RegEvents, RegMalformed, RegChanged, CountryEventValue, ExpectedCountry;
     ULONG ChannelCount, ActiveChannels, PassiveChannels, PhyMask, MgmtSeen, MgmtRejected;
     ULONG DpMgmtSeen, DpMgmtRejected;
+    ULONG FramesByBand[2][2], AcceptedByBand[2][2], ActiveByBand[2], PassiveByBand[2];
+    ULONG ForeignByBand[2], BssByBand[2];
+    ULONG DiagCount, DiagBytes, Repeat, ScanIndex, Completed;
+    ULONG Band, ListeningFrequency, FreqInferred, FreqMissing, SurveyRejected;
     ULONG MgmtBss, BssCount, BssOverflow, ScanEvents, Started, Foreign, TerminalEvent, Reason, LastFreq;
     ULONG HwStatus, HwMode, StopStatus, DeleteStatus, ActiveAlpha;
     BOOLEAN Created, ScanIssued, Collecting, Deleted, Reported;
     ULONG Command[5 + 7 * ChannelLimit];
-    WCHAR Lines[BssLimit * 192 + 2];
+    WCHAR Lines[160000]; // owner 0.16.0.2
 };
 
 C_ASSERT(sizeof(PEACH_BSS) == 52);
@@ -162,6 +186,7 @@ PeachScanCreate(const PEACH_SCAN_IO *Io)
             (void)WdfRegistryRemoveValue(s->Io.Key, &name);
         }
         Save(s, L"ScanList", REG_MULTI_SZ, s->Lines, 2 * sizeof(WCHAR));
+        Save(s, L"ScanDiagText", REG_MULTI_SZ, s->Lines, 2 * sizeof(WCHAR));
         Phase(s, L"scan-wait-wmi-ready", STATUS_PENDING);
     }
     return s;
@@ -267,11 +292,13 @@ SecurityIe(const UCHAR *Ie, ULONG Bytes, BOOLEAN IsRsn)
 }
 
 static BOOLEAN
-SaveBssFrame(PEACH_SCAN *s, const UCHAR *frame, ULONG len, ULONG freq, LONG rssi)
+SaveBssFrame(PEACH_SCAN *s, const UCHAR *frame, ULONG len, ULONG freq, LONG rssi, ULONG Path)
 {
-    ULONG fc, i;
+    ULONG fc, i, band = freq >= 5000;
     PEACH_BSS bss = {0};
     BOOLEAN ssidSeen = FALSE;
+    const UCHAR *ies;
+    ULONG ieBytes, beacon;
 
     if (len < 36)
         return FALSE;
@@ -284,12 +311,16 @@ SaveBssFrame(PEACH_SCAN *s, const UCHAR *frame, ULONG len, ULONG freq, LONG rssi
     }
     if (i == s->ChannelCount)
         return TRUE;
+    ++s->FramesByBand[Path][band];
     bss.Frequency = freq;
     bss.Rssi = rssi;
     RtlCopyMemory(bss.Bssid, frame + 16, 6);
     if (!(bss.Bssid[0] | bss.Bssid[1] | bss.Bssid[2] | bss.Bssid[3] | bss.Bssid[4] | bss.Bssid[5]))
         return FALSE;
     bss.Capability = Le16(frame + 34);
+    beacon = Le16(frame + 32);
+    ieBytes = len - 36;
+    ies = frame + 36;
     if (bss.Capability & 0x10)
         bss.Security = Privacy;
     frame += 36;
@@ -322,7 +353,11 @@ SaveBssFrame(PEACH_SCAN *s, const UCHAR *frame, ULONG len, ULONG freq, LONG rssi
     }
     if (len || !ssidSeen)
         return FALSE;
+    if (s->Sta && !(s->Channels[i].Flags & ChannelPassive))
+        PeachStaCandidate(s->Sta, bss.Ssid, bss.SsidLen, bss.Bssid, freq, rssi,
+                          bss.Capability, ies, ieBytes, beacon);
     ++s->MgmtBss;
+    ++s->AcceptedByBand[Path][band];
     for (i = 0; i < s->BssCount; ++i) {
         PEACH_BSS *entry = &s->Bss[i];
 
@@ -337,10 +372,12 @@ SaveBssFrame(PEACH_SCAN *s, const UCHAR *frame, ULONG len, ULONG freq, LONG rssi
         entry->Security = bss.Security;
         return TRUE;
     }
-    if (s->BssCount < BssLimit)
+    if (s->BssCount < BssLimit) {
         s->Bss[s->BssCount++] = bss;
-    else
+        ++s->BssByBand[band];
+    } else {
         ++s->BssOverflow;
+    }
     return TRUE;
 }
 
@@ -352,15 +389,19 @@ ReadBss(PEACH_SCAN *s, const UCHAR *Data, ULONG Bytes)
     const UCHAR *frame = FindTlv(Data, Bytes, ArrayByte, &frameBytes);
     LONG rssi;
 
-    if (!hdr || hdrBytes < 68 || !frame)
+    if (!hdr || hdrBytes < 48 || !frame)
         return FALSE;
     len = Le32(hdr + 16);
     if (len > frameBytes || (Le32(hdr + 20) & 0x39))
         return FALSE;
-    freq = Le32(hdr + 64);
+    freq = hdrBytes >= 68 ? Le32(hdr + 64) : 0;
     channel = Le32(hdr);
-    if (!freq && channel >= 1 && channel <= 177)
-        freq = channel == 14 ? 2484 : channel < 14 ? 2407 + 5 * channel : 5000 + 5 * channel;
+    if (!freq) {
+        if (channel >= 1 && channel <= 14)
+            freq = channel == 14 ? 2484 : 2407 + 5 * channel;
+        else if (channel >= 36 && channel <= 177)
+            freq = 5000 + 5 * channel;
+    }
     rssi = (LONG)Le32(hdr + 44);
     if (!s->Caps.RssiDbm || rssi >= 0 || rssi < -127) {
         ULONG snr = Le32(hdr + 4);
@@ -369,7 +410,14 @@ ReadBss(PEACH_SCAN *s, const UCHAR *Data, ULONG Bytes)
             return FALSE;
         rssi = (LONG)snr - 95;
     }
-    return SaveBssFrame(s, frame, len, freq, rssi);
+    return SaveBssFrame(s, frame, len, freq, rssi, 0);
+}
+
+VOID
+PeachScanDpData(PEACH_SCAN *s, const UCHAR *data, ULONG bytes, ULONG decap)
+{
+    if (s && s->Sta)
+        PeachStaData(s->Sta, data, bytes, decap);
 }
 
 VOID
@@ -378,8 +426,260 @@ PeachScanDpFrame(PEACH_SCAN *s, const UCHAR *Data, ULONG Bytes, ULONG Frequency,
     if (!s || !s->Collecting)
         return;
     ++s->DpMgmtSeen;
-    if (!SaveBssFrame(s, Data, Bytes, Frequency, Rssi))
+    if (!Frequency) {
+        Frequency = s->ListeningFrequency;
+        if (!Frequency) {
+            ++s->FreqMissing;
+            ++s->DpMgmtRejected;
+            return;
+        }
+        ++s->FreqInferred;
+    }
+    if (!SaveBssFrame(s, Data, Bytes, Frequency, Rssi, 1))
         ++s->DpMgmtRejected;
+}
+
+static VOID
+ReadScanSurvey(PEACH_SCAN *s, const UCHAR *Data, ULONG Bytes)
+{
+    ULONG length, freq, i;
+    const UCHAR *tlv = FindTlv(Data, Bytes, TagChanInfo, &length);
+
+    if (!s->Collecting || !s->ScanIssued)
+        return;
+    if (!tlv || length < 56 || Le32(tlv + 52) != Vdev || Le32(tlv)) {
+        ++s->SurveyRejected;
+        return;
+    }
+    if (Le32(tlv + 8) != 0)
+        return; // As in ath12k, the end report is only a completion marker.
+    freq = Le32(tlv + 4);
+    for (i = 0; i < s->ChannelCount; ++i) {
+        PEACH_SCAN_SURVEY *survey = &s->Survey[i];
+
+        if (s->Channels[i].Frequency != freq)
+            continue;
+        survey->Frequency = freq;
+        ++survey->Samples;
+        survey->Noise = Le32(tlv + 12);
+        survey->Cycles = Le32(tlv + 20);
+        survey->Rx = Le32(tlv + 32);
+        survey->Tx = Le32(tlv + 44);
+        return;
+    }
+    ++s->SurveyRejected;
+}
+
+// Packed diagnostic records from the Qualcomm WLAN firmware logger. Numeric
+// payloads are opt-in by Data.msc ID and exact argument signature.
+static PCWSTR
+DiagModule(ULONG id, ULONG *args)
+{
+    // Data20.msc for 7880 v2. Each listed argument is a scalar with
+    // an audited field meaning; opaque messages keep their metadata only.
+    switch (id) {
+    case 2210: case 19965: *args = 5; return L"rxdco-cal";
+    case 2271: *args = 5; return L"scan-fcs-save-fail";
+    case 21143: *args = 5; return L"coex-bt-5g";
+    case 1659: *args = 8; return L"coex-wsi-state";
+    case 17073: *args = 6; return L"coex-uwb-wsi";
+    case 17456: case 19860: case 19862: *args = 2; return L"pkdet-result";
+    case 17457: *args = 1; return L"pkdet-result";
+    case 2252: *args = 4; return L"rf-reset-cause";
+    case 24620: *args = 3; return L"scan-phy-tpc";
+    case 30242: return L"ctl-populate";
+    case 1697: *args = 7; return L"coex-wmac";
+    case 2040: case 23627: *args = 9; return L"rf-reset";
+    case 2041: case 23628: *args = 9; return L"rf-board";
+    case 2119: case 24959: *args = 8; return L"packet-tpc";
+    case 2270: case 24982: *args = 4; return L"scan-fcs-failure";
+    case 2282: *args = 6; return L"scan-tpc";
+    case 17339: case 17340: *args = 7; return L"cca";
+    case 19853: return L"pkdet-failure";
+    case 21128: *args = 8; return L"coex-error";
+    case 21156: *args = 4; return L"coex-uwb-monitor";
+    case 21354: *args = 3; return L"coex-uwb-update";
+    case 22578: *args = 6; return L"rx-ring-state";
+    case 24574: *args = 9; return L"reg-rules";
+    case 26022: *args = 3; return L"scan-probe-delay";
+    case 26023: *args = 1; return L"scan-probe-gen-fail";
+    case 26026: *args = 3; return L"scan-probe-gen-fail";
+    case 30474: *args = 2; return L"ctl-rule-missing";
+    default: return NULL;
+    }
+}
+
+static BOOLEAN
+WalkDiag(PEACH_SCAN *s, const UCHAR *p, ULONG bytes, BOOLEAN store)
+{
+    ULONG records = 0;
+    while (bytes >= 8) {
+        ULONG first = Le32(p), type = first >> 24, hdr = type >= 5 ? 12 : 8;
+        ULONG meta, size, id, argc = 0, bank, i;
+        BOOLEAN msg = type == 3 || type == 7;
+        PCWSTR module;
+        PEACH_DIAG_RECORD *r;
+        if (type > 7 || hdr > bytes)
+            return FALSE;
+        meta = Le32(p + hdr - 4);
+        size = meta & (msg || type == 4 ? 255 : 65535);
+        if (size > bytes - hdr)
+            return FALSE;
+        if (store && msg && !DiagModule(meta >> 16, &argc) && (meta >> 16 == 1817 || meta >> 16 == 23142 || meta >> 16 == 26046 ||
+                             meta >> 16 == 21020 || meta >> 16 == 2277 || meta >> 16 == 30273 ||
+                             meta >> 16 == 30275 || meta >> 16 == 30277 || meta >> 16 == 24620 ||
+                             (meta >> 16 >= 24500 && meta >> 16 <= 24540) || meta >> 16 == 25994 ||
+                             meta >> 16 == 30745 || meta >> 16 == 30753 || meta >> 16 == 30754 ||
+                             meta >> 16 == 1659 || meta >> 16 == 4 || meta >> 16 == 8 || meta >> 16 == 12 || meta >> 16 == 13 ||
+                             (meta >> 16 >= 17153 && meta >> 16 <= 17157) || (meta >> 16 >= 23183 && meta >> 16 <= 23196) ||
+                             meta >> 16 == 25033)) { // owner 0.16.0.5: coex gpm/lpldbg/spm/vc_aggr // owner 0.16.0.4: regdb/chanlist/wmi_svc
+            ++s->DiagSkipped; // owner 0.16.0.2: noisy TPC/PM/ADT ids
+        } else if (store) {
+            id = meta >> 16;
+            module = msg ? DiagModule(id, &argc) : NULL;
+            bank = module != NULL;
+            if (s->DiagSeen[bank]++ < s->DiagStart) // owner 0.16.0.5
+                goto next_record;
+            if (s->DiagWritten[bank] >= DiagSlots) { // owner 0.16.0.3: keep the FIRST records, count the rest
+                ++s->DiagWritten[bank];
+                goto next_record;
+            }
+            r = &s->Diag[bank][s->DiagWritten[bank]++ % DiagSlots];
+            r->TimeLo = type >= 5 ? Le32(p + 4) : first & 0xffffff;
+            r->Type = type;
+            r->Id = id;
+            r->ModuleId = MAXULONG; // F3 carries a dictionary ID, without a dbglog module field.
+            r->Module = module ? module : L"unknown";
+            r->Level = msg ? (meta >> 8) & 7 : 0;
+            r->Vdev = msg ? (meta >> 11) & 31 : 0;
+            r->Bytes = size;
+            r->Nargs = 0;
+            if (!r->Nargs && msg) { // owner 0.16.0.1
+                ULONG n = module && size == argc * 4 ? argc : 0;
+                for (i = 0; i < n; ++i)
+                    r->Args[i] = (LONG)Le32(p + hdr + 4 * i);
+                r->Nargs = n;
+                if (n)
+                    ++s->DiagArgRows;
+                else if (module && size != argc * 4)
+                    ++s->DiagArgSizeMismatch;
+            }
+        }
+next_record:
+        ++records;
+        p += hdr + size;
+        bytes -= hdr + size;
+    }
+    if (bytes > 3)
+        return FALSE;
+    while (bytes)
+        if (p[--bytes])
+            return FALSE;
+    return records != 0;
+}
+
+static VOID
+ReadDiag(PEACH_SCAN *s, const UCHAR *data, ULONG bytes)
+{
+    ULONG size;
+    const UCHAR *p = FindTlv(data, bytes, ArrayByte, &size);
+    if (!p) {
+        // ath12k traces the full WMI payload. A bare diag stream can
+        // arrive without ARRAY_BYTE. Never salvage a truncated array TLV.
+        if (bytes < 8 || (Le32(data) >> 16) == ArrayByte)
+            goto invalid;
+        p = data;
+        size = bytes;
+    }
+    // A typed record at offset zero is unambiguous in ordinary logs.
+    if (size >= 8 && (Le32(p) >> 24) && WalkDiag(s, p, size, FALSE)) {
+        WalkDiag(s, p, size, TRUE);
+        return;
+    }
+    if (size >= 12 && WalkDiag(s, p + 4, size - 4, FALSE)) {
+        WalkDiag(s, p + 4, size - 4, TRUE);
+        return;
+    }
+    if (WalkDiag(s, p, size, FALSE)) {
+        WalkDiag(s, p, size, TRUE);
+        return;
+    }
+invalid:
+    ++s->DiagInvalid;
+}
+
+static VOID
+ReadDbglog(PEACH_SCAN *s, const UCHAR *data, ULONG bytes)
+{
+    ULONG size, offset;
+    const UCHAR *p = FindTlv(data, bytes, ArrayByte, &size);
+    // DBGLOG buffer starts with the firmware drop count.
+    if (!p || size < 12 || (size & 3))
+        goto invalid;
+    for (offset = 4; offset < size;) {
+        ULONG meta, argc;
+        PEACH_DIAG_RECORD *r;
+        if (size - offset < 8)
+            goto invalid;
+        meta = Le32(p + offset + 4);
+        argc = meta >> 26;
+        if (argc > (size - offset - 8) / 4)
+            goto invalid;
+        r = &s->Diag[0][s->DiagWritten[0]++ % DiagSlots];
+        RtlZeroMemory(r, sizeof(*r));
+        r->Module = L"dbglog";
+        r->ModuleId = (meta >> 10) & 255;
+        r->Type = 8;
+        r->TimeLo = Le32(p + offset);
+        r->Id = meta & 1023;
+        r->Vdev = (meta >> 18) & 255;
+        r->Bytes = argc * 4;
+        offset += 8 + r->Bytes;
+    }
+    return;
+invalid:
+    ++s->DiagInvalid;
+}
+
+static VOID
+ReportDiag(PEACH_SCAN *s)
+{
+    ULONG bank, j, i, pos = 0;
+    for (bank = 0; bank < 2; ++bank) {
+        ULONG count = min(s->DiagWritten[bank], (ULONG)DiagSlots);
+        for (j = 0; j < count; ++j) {
+            PEACH_DIAG_RECORD *r = &s->Diag[bank][j]; // owner 0.16.0.3: first records kept
+            // Each bounded row fits in 180 WCHARs, reserve the final two NULs.
+            if (RTL_NUMBER_OF(s->Lines) - pos < 262) // owner 0.16.0.1
+                break;
+            RtlStringCchPrintfW(s->Lines + pos, 260,
+                L"t=%08x type=%u module=%ls id=%u level=%u vdev=%u bytes=%u",
+                (unsigned)r->TimeLo, (unsigned)r->Type, r->Module,
+                (unsigned)r->Id, (unsigned)r->Level, (unsigned)r->Vdev, (unsigned)r->Bytes);
+            while (s->Lines[pos]) ++pos;
+            if (r->ModuleId != MAXULONG) {
+                RtlStringCchPrintfW(s->Lines + pos, 16, L" mod=%u", (unsigned)r->ModuleId);
+                while (s->Lines[pos]) ++pos;
+            }
+            for (i = 0; i < r->Nargs; ++i) {
+                RtlStringCchPrintfW(s->Lines + pos, 16, L" %lx", (unsigned long)r->Args[i]); // owner 0.16.0.1: hex
+                while (s->Lines[pos]) ++pos;
+            }
+            ++pos;
+        }
+    }
+    s->Lines[pos] = s->Lines[pos + 1] = 0;
+    Save(s, L"ScanDiagText", REG_MULTI_SZ, s->Lines, (pos ? pos + 1 : 2) * sizeof(WCHAR));
+    Dword(s, L"ScanDiagMalformed", s->DiagInvalid);
+    Dword(s, L"ScanDiagSkipped", s->DiagSkipped); // owner 0.16.0.2
+    Dword(s, L"ScanDiagSeen0", s->DiagSeen[0]); Dword(s, L"ScanDiagSeen1", s->DiagSeen[1]); // owner 0.16.0.5
+    Dword(s, L"ScanDiagDecoded", s->DiagWritten[0] + s->DiagWritten[1]);
+    Dword(s, L"ScanDiagKnown", s->DiagWritten[1]);
+    Dword(s, L"ScanDiagArgRows", s->DiagArgRows);
+    Dword(s, L"ScanDiagArgSizeMismatch", s->DiagArgSizeMismatch);
+    Dword(s, L"ScanDiagOverwritten",
+          s->DiagWritten[0] - min(s->DiagWritten[0], (ULONG)DiagSlots) +
+          s->DiagWritten[1] - min(s->DiagWritten[1], (ULONG)DiagSlots));
 }
 
 VOID
@@ -388,6 +688,18 @@ PeachScanEvent(PEACH_SCAN *s, ULONG Id, const UCHAR *Data, ULONG Bytes)
     const UCHAR *tlv;
     ULONG length, type;
 
+    if (Id == 0x1d003) {
+        ReadDbglog(s, Data, Bytes);
+        return;
+    }
+    if (Id == DiagEvent) {
+        ++s->DiagCount;
+        s->DiagBytes += Bytes;
+        ReadDiag(s, Data, Bytes);
+        return;
+    }
+    if (s->Sta)
+        PeachStaEvent(s->Sta, Id, Data, Bytes);
     if (Id != MgmtRx) {
         if (s->EventCount < EventLimit) {
             PEACH_SCAN_EVENT_RECORD *event = &s->Events[s->EventCount++];
@@ -395,12 +707,15 @@ PeachScanEvent(PEACH_SCAN *s, ULONG Id, const UCHAR *Data, ULONG Bytes)
             event->Id = Id;
             event->Bytes = Bytes;
             event->FirstTag = Bytes >= 4 ? Le32(Data) >> 16 : MAXULONG;
-            event->FirstWord = Bytes >= 8 ? Le32(Data + 4) : MAXULONG;
+            event->FirstWord = !s->Sta && Bytes >= 8 ? Le32(Data + 4) : MAXULONG;
         } else {
             ++s->EventDropped;
         }
     }
     switch (Id) {
+    case ChanInfoEvent:
+        ReadScanSurvey(s, Data, Bytes);
+        break;
     case 0x1d021:
         ++s->Misc1d021;
         break;
@@ -429,7 +744,7 @@ PeachScanEvent(PEACH_SCAN *s, ULONG Id, const UCHAR *Data, ULONG Bytes)
     case ScanEvent:
         tlv = FindTlv(Data, Bytes, TagScanEvent, &length);
         if (!s->ScanIssued || !tlv || length < 24 || Le32(tlv + 12) != RequestId ||
-            Le32(tlv + 16) != ScanId || Le32(tlv + 20) != Vdev)
+            Le32(tlv + 16) != ScanId + s->ScanIndex || Le32(tlv + 20) != Vdev)
             break;
         ++s->ScanEvents;
         type = Le32(tlv);
@@ -446,8 +761,14 @@ PeachScanEvent(PEACH_SCAN *s, ULONG Id, const UCHAR *Data, ULONG Bytes)
         if (type & SeenForeign) {
             ++s->Foreign;
             s->LastFreq = Le32(tlv + 8);
+            s->ListeningFrequency = s->LastFreq;
+            if (s->LastFreq >= 2400 && s->LastFreq < 5900)
+                ++s->ForeignByBand[s->LastFreq >= 5000];
         }
+        if ((type & SeenForeignExit) && s->ListeningFrequency == Le32(tlv + 8))
+            s->ListeningFrequency = 0;
         if (type & (SeenCompleted | SeenDequeued | SeenStartFailed)) {
+            s->ListeningFrequency = 0;
             s->TerminalEvent = type;
             s->Reason = Le32(tlv + 4);
         }
@@ -510,10 +831,13 @@ AddChannel(PEACH_SCAN *s, ULONG Frequency)
         ch.Flags |= ChannelDfs | ChannelPassive;
     if (!AlphaValid(s->ActiveAlpha) || Frequency == 2484)
         ch.Flags |= ChannelPassive;
-    if (ch.Flags & ChannelPassive)
+    if (ch.Flags & ChannelPassive) {
         ++s->PassiveChannels;
-    else
+        ++s->PassiveByBand[Frequency >= 5000];
+    } else {
         ++s->ActiveChannels;
+        ++s->ActiveByBand[Frequency >= 5000];
+    }
     s->Channels[s->ChannelCount++] = ch;
 }
 
@@ -539,12 +863,12 @@ BuildChannels(PEACH_SCAN *s)
             return STATUS_DEVICE_NOT_READY;
         s->PhyMask |= 1UL << i;
     }
-    if (s->Caps.Tx2G && s->Caps.Rx2G) {
+    if (s->Band != 5 && s->Caps.Tx2G && s->Caps.Rx2G) {
         for (i = 1; i <= 13; ++i)
             AddChannel(s, 2407 + 5 * i);
         AddChannel(s, 2484);
     }
-    if (s->Caps.Tx5G && s->Caps.Rx5G)
+    if (s->Band != 2 && s->Caps.Tx5G && s->Caps.Rx5G)
         for (i = 0; i < RTL_NUMBER_OF(five); ++i)
             AddChannel(s, 5000 + 5 * five[i]);
     return s->ChannelCount ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
@@ -618,6 +942,42 @@ SetCountryIfRequested(PEACH_SCAN *s)
 }
 
 static NTSTATUS
+ReplayRegDomain(PEACH_SCAN *s)
+{
+    static const PCWSTR names[] = {L"WmiRegDomain2G", L"WmiRegDomain5G", L"WmiCtl2G", L"WmiCtl5G"};
+    UNICODE_STRING name;
+    ULONG enabled, i;
+    ULONG cmd[] = {WORD_TLV(0x51, 28), Pdev, s->Phys[0].Domain, 0, 0, 0, 0, s->Phys[0].Dfs};
+    NTSTATUS status;
+
+    Dword(s, L"WmiRegDomainReplaySent", 0);
+    Dword(s, L"WmiRegDomainReplayStatus", (ULONG)STATUS_NOT_SUPPORTED);
+    if (!s->Io.Key)
+        return STATUS_SUCCESS;
+    RtlInitUnicodeString(&name, L"WmiRegDomainReplay");
+    if (!NT_SUCCESS(WdfRegistryQueryULong(s->Io.Key, &name, &enabled)) || !enabled)
+        return STATUS_SUCCESS;
+    status = STATUS_INVALID_PARAMETER;
+    if (enabled == 1 && s->Phys[0].Alpha == s->ActiveAlpha && cmd[2] && cmd[2] <= 0xffff && cmd[7] <= 3) {
+        for (i = 0; i < RTL_NUMBER_OF(names); ++i) {
+            RtlInitUnicodeString(&name, names[i]);
+            status = WdfRegistryQueryULong(s->Io.Key, &name, &cmd[3 + i]);
+            if (!NT_SUCCESS(status) || cmd[3 + i] > (i < 2 ? 0xffffUL : 0xffUL)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+        }
+        if (NT_SUCCESS(status)) {
+            status = s->Io.Send(s->Io.Context, 0x4001, cmd, sizeof(cmd));
+            if (NT_SUCCESS(status))
+                Dword(s, L"WmiRegDomainReplaySent", 1);
+        }
+    }
+    Dword(s, L"WmiRegDomainReplayStatus", (ULONG)status);
+    return status;
+}
+
+static NTSTATUS
 SendChannelList(PEACH_SCAN *s)
 {
     ULONG i, *body = s->Command;
@@ -636,9 +996,11 @@ SendChannelList(PEACH_SCAN *s)
         channel[1] = channel[2] = ch->Frequency;
         channel[3] = 0;
         channel[4] = mode | ((ch->Flags & ChannelPassive) ? 0x80 : 0) |
-                     ((ch->Flags & ChannelDfs) ? 0x400 : 0);
+                     ((ch->Flags & ChannelDfs) ? 0x400 : 0) |
+                     (1UL << 17); // owner 0.15.0.1: WMI_CHAN_INFO_ALLOW_HE, as ath12k reg.c sets on every channel
         channel[5] = (2 * ch->Power << 8) | (2 * ch->Power << 16);
-        channel[6] = 2 * ch->Gain;
+        // owner 0.15.0.1: reg_info_2 = ANT_MAX (7:0) | MAX_TX_PWR (15:8); MAX_TX_PWR was 0 (ath12k uses maxregpower)
+        channel[6] = (2 * ch->Gain) | ((2 * ch->Power) << 8);
     }
     return s->Io.Send(s->Io.Context, SetChannels, body, 4 * (5 + 7 * s->ChannelCount));
 }
@@ -647,25 +1009,31 @@ static NTSTATUS
 SendStartScan(PEACH_SCAN *s)
 {
     ULONG *body = s->Command, i, pos;
+    static const UCHAR ofdm[] = {1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108};
+    BOOLEAN explicitRates = s->Band == 5 && s->ActiveChannels != 0;
 
     RtlZeroMemory(body, sizeof(s->Command));
     body[0] = WORD_TLV(TagStart, 39 * 4);
-    body[1] = ScanId;
+    body[1] = ScanId + s->ScanIndex;
     body[2] = RequestId;
     body[3] = Vdev;
     body[4] = 1; // WMI_SCAN_PRIORITY_LOW
     body[5] = NotifyEvents;
     body[6] = 50;
-    body[7] = 120;
+    body[7] = 110;
     body[8] = 50;
     body[9] = 500;
     body[13] = FirmwareScanMs;
     body[14] = 5;
-    body[15] = StrictPassive | (s->ActiveChannels ? 2 : 1);
+    body[15] = StrictPassive | ScanFilterProbeReq | ScanChanStats |
+               (s->ActiveChannels ? ScanBroadcastProbe : ScanPassive);
+    if (s->ActiveChannels && !explicitRates)
+        body[15] |= ScanOfdmRates;
     body[17] = s->ChannelCount;
     body[18] = 1;
     body[19] = s->ActiveChannels ? 1 : 0;
-    body[21] = s->ActiveChannels ? 1 : 0;
+    body[20] = explicitRates ? sizeof(ofdm) : 0;
+    body[21] = s->ActiveChannels ? 2 : 0;
     pos = 40;
     body[pos++] = WORD_TLV(ArrayU32, 4 * s->ChannelCount);
     for (i = 0; i < s->ChannelCount; ++i)
@@ -675,7 +1043,11 @@ SendStartScan(PEACH_SCAN *s)
     body[pos++] = WORD_TLV(ArrayFixed, 8);
     body[pos++] = MAXULONG;
     body[pos++] = 0xffff;
-    body[pos++] = WORD_TLV(ArrayByte, 0);
+    body[pos++] = WORD_TLV(ArrayByte, explicitRates ? 12 : 0);
+    if (explicitRates) {
+        RtlCopyMemory(body + pos, ofdm, sizeof(ofdm));
+        pos += 3;
+    }
     return s->Io.Send(s->Io.Context, StartScan, body, 4 * pos);
 }
 
@@ -692,30 +1064,14 @@ SecurityLabel(UCHAR flags)
 static VOID
 Report(PEACH_SCAN *s)
 {
-    static const WCHAR hex[] = L"0123456789abcdef";
     ULONG i, pos = 0;
 
-    for (i = 0; i < s->BssCount; ++i) {
+    // Persistent scan reporting is anonymous even in mode 8.
+    for (i = 0; !s->Sta && i < s->BssCount; ++i) {
         const PEACH_BSS *b = &s->Bss[i];
-        WCHAR escaped[32 * 4 + 1];
-        ULONG j, used = 0;
-
-        for (j = 0; j < b->SsidLen; ++j) {
-            UCHAR ch = b->Ssid[j];
-            if (ch >= 32 && ch <= 126 && ch != '\\')
-                escaped[used++] = ch;
-            else {
-                escaped[used++] = '\\';
-                escaped[used++] = 'x';
-                escaped[used++] = hex[ch >> 4];
-                escaped[used++] = hex[ch & 15];
-            }
-        }
-        escaped[used] = 0;
         if (!NT_SUCCESS(RtlStringCchPrintfW(s->Lines + pos, RTL_NUMBER_OF(s->Lines) - pos,
-                L"%02x:%02x:%02x:%02x:%02x:%02x  %lu  %ld  %ls  %ls",
-                b->Bssid[0], b->Bssid[1], b->Bssid[2], b->Bssid[3], b->Bssid[4], b->Bssid[5],
-                (unsigned long)b->Frequency, (long)b->Rssi, SecurityLabel(b->Security), used ? escaped : L"<hidden>")))
+                L"%lu  %ld  %ls", (unsigned long)b->Frequency, (long)b->Rssi,
+                SecurityLabel(b->Security))))
             break;
         while (s->Lines[pos])
             ++pos;
@@ -723,11 +1079,10 @@ Report(PEACH_SCAN *s)
     }
     s->Lines[pos] = 0;
     Save(s, L"ScanList", REG_MULTI_SZ, s->Lines, (pos ? pos + 1 : 2) * sizeof(WCHAR));
+    ReportDiag(s);
     Save(s, L"ScanRegulatory", REG_BINARY, s->Phys, sizeof(s->Phys));
     if (s->ChannelCount)
         Save(s, L"ScanChannels", REG_BINARY, s->Channels, s->ChannelCount * sizeof(*s->Channels));
-    if (s->BssCount)
-        Save(s, L"ScanBss", REG_BINARY, s->Bss, s->BssCount * sizeof(*s->Bss));
     if (s->EventCount)
         Save(s, L"ScanWmiEvents", REG_BINARY, s->Events, s->EventCount * sizeof(*s->Events));
     if (s->TransitionCount)
@@ -758,6 +1113,23 @@ Report(PEACH_SCAN *s)
     Dword(s, L"ScanMgmtBss", s->MgmtBss);
     Dword(s, L"ScanDpMgmtSeen", s->DpMgmtSeen);
     Dword(s, L"ScanDpMgmtRejected", s->DpMgmtRejected);
+    Dword(s, L"ScanDiagEvents", s->DiagCount);
+    Dword(s, L"ScanDiagBytes", s->DiagBytes);
+    Dword(s, L"ScanRepeatEffective", s->Repeat);
+    Dword(s, L"ScanCompleted", s->Completed);
+    Dword(s, L"ScanBandEffective", s->Band);
+    Dword(s, L"ScanDpFreqInferred", s->FreqInferred);
+    Dword(s, L"ScanDpFreqMissing", s->FreqMissing);
+    Dword(s, L"ScanSurveyRejected", s->SurveyRejected);
+    Save(s, L"ScanChainMasks", REG_BINARY, s->Caps.ChainMasks, sizeof(s->Caps.ChainMasks));
+    if (s->ChannelCount)
+        Save(s, L"ScanSurvey", REG_BINARY, s->Survey, s->ChannelCount * sizeof(*s->Survey));
+    Save(s, L"ScanFramesByBand", REG_BINARY, s->FramesByBand, sizeof(s->FramesByBand));
+    Save(s, L"ScanAcceptedByBand", REG_BINARY, s->AcceptedByBand, sizeof(s->AcceptedByBand));
+    Save(s, L"ScanActiveByBand", REG_BINARY, s->ActiveByBand, sizeof(s->ActiveByBand));
+    Save(s, L"ScanPassiveByBand", REG_BINARY, s->PassiveByBand, sizeof(s->PassiveByBand));
+    Save(s, L"ScanForeignByBand", REG_BINARY, s->ForeignByBand, sizeof(s->ForeignByBand));
+    Save(s, L"ScanBssByBand", REG_BINARY, s->BssByBand, sizeof(s->BssByBand));
     Dword(s, L"ScanBssCount", s->BssCount);
     Dword(s, L"ScanBssOverflow", s->BssOverflow);
     Dword(s, L"ScanStopStatus", s->StopStatus);
@@ -768,19 +1140,51 @@ Report(PEACH_SCAN *s)
 NTSTATUS
 PeachScanRun(PEACH_SCAN *s, const PEACH_SCAN_CAPS *Caps)
 {
-    const ULONG mode[] = { WORD_TLV(TagHwMode, 12), Pdev, Dbs, 0 };
+    ULONG hwMode = Dbs; // owner 0.15.0.2: ScanHwModeId registry override (0 = SINGLE, 1 = DBS)
+    ULONG mode[] = { WORD_TLV(TagHwMode, 12), Pdev, Dbs, 0 };
     const ULONG dynamicBw[] = { WORD_TLV(TagSetPdev, 12), Pdev, 0xa, 1 };
     ULONG create[21] = { WORD_TLV(TagVdev, 44), Vdev, 2, 0, 0, 0, 2, Pdev, 1, 0, 0, 0xff,
                         WORD_TLV(ArrayStruct, 32), WORD_TLV(TagStreams, 12), 0, 0, 0,
                         WORD_TLV(TagStreams, 12), 1, 0, 0 };
     ULONG nss[] = { WORD_TLV(TagSetVdev, 12), Vdev, 0x22, 0 };
-    const ULONG stop[] = { WORD_TLV(TagStop, 20), RequestId, ScanId, 0, Vdev, Pdev };
+    ULONG stop[] = { WORD_TLV(TagStop, 20), RequestId, ScanId, 0, Vdev, Pdev };
     const ULONG remove[] = { WORD_TLV(TagDelete, 4), Vdev };
     PCWSTR phase = L"scan-hw-mode";
-    ULONG gen;
+    ULONG gen, setAntenna = 0, btcMode = MAXULONG;
     NTSTATUS status;
 
     s->Caps = *Caps;
+    if (s->Io.Device->Mode >= PeachConnect) {
+        status = PeachStaCreate(&s->Io, &s->Sta);
+        if (!NT_SUCCESS(status)) {
+            Phase(s, L"scan-connect-credentials", status);
+            return status;
+        }
+    }
+    if (s->Io.Key) {
+        UNICODE_STRING name;
+        ULONG band = 0;
+
+        RtlInitUnicodeString(&name, L"ScanBand");
+        if (NT_SUCCESS(WdfRegistryQueryULong(s->Io.Key, &name, &band)) && (band == 2 || band == 5))
+            s->Band = band;
+        RtlInitUnicodeString(&name, L"ScanHwModeId");
+        band = 1;
+        if (NT_SUCCESS(WdfRegistryQueryULong(s->Io.Key, &name, &band)) && band <= 1)
+            hwMode = band; // owner 0.15.0.2
+        RtlInitUnicodeString(&name, L"ScanDiagStart"); // owner 0.16.0.5
+        (void)WdfRegistryQueryULong(s->Io.Key, &name, &s->DiagStart);
+        RtlInitUnicodeString(&name, L"ScanSetAntenna");
+        (void)WdfRegistryQueryULong(s->Io.Key, &name, &setAntenna);
+        RtlInitUnicodeString(&name, L"WmiCoexBtcMode");
+        if (NT_SUCCESS(WdfRegistryQueryULong(s->Io.Key, &name, &band)))
+            btcMode = band;
+        mode[2] = hwMode;
+    }
+    Dword(s, L"ScanHwModeRequested", hwMode);
+    Dword(s, L"WmiCoexBtcModeEffective", btcMode);
+    Dword(s, L"WmiCoexBtcModeSent", 0);
+    Dword(s, L"WmiCoexBtcModeStatus", (ULONG)STATUS_NOT_SUPPORTED);
     Phase(s, phase, STATUS_PENDING);
     if (!Caps->Dbs) {
         status = STATUS_NOT_SUPPORTED;
@@ -792,7 +1196,7 @@ PeachScanRun(PEACH_SCAN *s, const PEACH_SCAN_CAPS *Caps)
     status = Wait(s, WaitHwMode, 500, 0);
     if (status != STATUS_IO_TIMEOUT && !NT_SUCCESS(status))
         goto done;
-    if (s->HwStatus != MAXULONG && (s->HwStatus != 0 || s->HwMode != Dbs)) {
+    if (s->HwStatus != MAXULONG && (s->HwStatus != 0 || s->HwMode != hwMode)) { // owner 0.15.0.2
         status = STATUS_DEVICE_PROTOCOL_ERROR;
         goto done;
     }
@@ -804,6 +1208,25 @@ PeachScanRun(PEACH_SCAN *s, const PEACH_SCAN_CAPS *Caps)
     status = s->Io.Send(s->Io.Context, SetPdev, dynamicBw, sizeof(dynamicBw));
     if (!NT_SUCCESS(status))
         goto done;
+    Dword(s, L"ScanAntennaSent", 0);
+    if (setAntenna == 1) {
+        const ULONG *masks = Caps->AntennaMasks[hwMode];
+        ULONG param[] = { WORD_TLV(TagSetPdev, 12), Pdev, 1, masks[0] };
+        phase = L"scan-antenna";
+        if (s->HwStatus != 0 || s->HwMode != hwMode || !param[3] || param[3] != masks[2] ||
+            !masks[1] || masks[1] != masks[3]) {
+            status = STATUS_NOT_SUPPORTED;
+            goto done;
+        }
+        status = s->Io.Send(s->Io.Context, SetPdev, param, sizeof(param));
+        if (!NT_SUCCESS(status)) goto done;
+        Dword(s, L"ScanAntennaSent", 1);
+        param[2] = 2;
+        param[3] = masks[1];
+        status = s->Io.Send(s->Io.Context, SetPdev, param, sizeof(param));
+        if (!NT_SUCCESS(status)) goto done;
+        Dword(s, L"ScanAntennaSent", 2);
+    }
     phase = L"scan-regulatory";
     Phase(s, phase, STATUS_PENDING);
     status = SetCountryIfRequested(s);
@@ -816,7 +1239,11 @@ PeachScanRun(PEACH_SCAN *s, const PEACH_SCAN_CAPS *Caps)
     if (!NT_SUCCESS(status))
         goto done;
     gen = s->RegChanged;
-    status = SendChannelList(s);
+    status = ReplayRegDomain(s);
+    if (NT_SUCCESS(status) && gen != s->RegChanged)
+        status = STATUS_DEVICE_NOT_READY;
+    if (NT_SUCCESS(status))
+        status = SendChannelList(s);
     if (!NT_SUCCESS(status))
         goto done;
     phase = L"scan-vdev-create";
@@ -834,27 +1261,64 @@ PeachScanRun(PEACH_SCAN *s, const PEACH_SCAN_CAPS *Caps)
     status = s->Io.Send(s->Io.Context, SetVdev, nss, sizeof(nss));
     if (!NT_SUCCESS(status))
         goto done;
+    if (btcMode <= 2) {
+        const ULONG coex[] = { WORD_TLV(TagCoexConfig, 32), Vdev, CoexBtcMode, btcMode, 0, 0, 0, 0, 0 };
+        phase = L"scan-coex-btc";
+        status = s->Io.Send(s->Io.Context, SetCoexConfig, coex, sizeof(coex));
+        Dword(s, L"WmiCoexBtcModeStatus", (ULONG)status);
+        if (!NT_SUCCESS(status))
+            goto done;
+        Dword(s, L"WmiCoexBtcModeSent", 1);
+    }
     if (s->RegChanged != gen) {
         status = STATUS_DEVICE_NOT_READY;
         goto done;
     }
     phase = L"scan-in-progress";
     Phase(s, phase, STATUS_PENDING);
+    s->Repeat = 1;
+    if (s->Io.Key) {
+        UNICODE_STRING name;
+        ULONG repeat;
+
+        RtlInitUnicodeString(&name, L"ScanRepeat");
+        if (NT_SUCCESS(WdfRegistryQueryULong(s->Io.Key, &name, &repeat)) && repeat)
+            s->Repeat = min(repeat, (ULONG)MaxRepeat);
+    }
     s->Collecting = TRUE;
-    status = SendStartScan(s);
-    if (!NT_SUCCESS(status))
-        goto done;
-    s->ScanIssued = TRUE;
-    status = Wait(s, WaitScan, ScanBudgetMs, gen);
-    if (NT_SUCCESS(status) && (!(s->TerminalEvent & SeenCompleted) || !s->Started || s->Reason))
-        status = STATUS_DEVICE_PROTOCOL_ERROR;
-    if (NT_SUCCESS(status))
+    for (s->ScanIndex = 0; s->ScanIndex < s->Repeat; ++s->ScanIndex) {
+        ULONG started = s->Started;
+
+        if (s->RegChanged != gen) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
+        s->TerminalEvent = s->Reason = s->ListeningFrequency = 0;
+        s->ScanIssued = TRUE;
+        status = SendStartScan(s);
+        if (!NT_SUCCESS(status)) {
+            s->ScanIssued = FALSE;
+            break;
+        }
+        status = Wait(s, WaitScan, ScanBudgetMs, gen);
+        if (NT_SUCCESS(status) && (!(s->TerminalEvent & SeenCompleted) || s->Started == started || s->Reason))
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+        if (!NT_SUCCESS(status))
+            break;
+        ++s->Completed;
         status = Wait(s, WaitFinalDrain, 250, 0);
+        if (!NT_SUCCESS(status))
+            break;
+        s->ScanIssued = FALSE;
+    }
 
 done:
     s->Collecting = FALSE;
     if (s->ScanIssued && !s->TerminalEvent && !PeachMhiStopped(s->Io.Device)) {
-        NTSTATUS stopResult = s->Io.Send(s->Io.Context, StopScan, stop, sizeof(stop));
+        NTSTATUS stopResult;
+
+        stop[2] += s->ScanIndex;
+        stopResult = s->Io.Send(s->Io.Context, StopScan, stop, sizeof(stop));
 
         if (NT_SUCCESS(stopResult))
             stopResult = Wait(s, WaitStop, 1000, 0);
@@ -876,6 +1340,18 @@ done:
     Report(s);
     Phase(s, phase, status);
     s->Reported = TRUE;
+    if (NT_SUCCESS(status) && s->Sta) {
+        ULONG i, freq = PeachStaFrequency(s->Sta);
+        for (i = 0; i < s->ChannelCount && s->Channels[i].Frequency != freq; ++i) {}
+        if (!freq || i == s->ChannelCount)
+            status = STATUS_NOT_FOUND;
+        else {
+            ULONG power = s->Channels[i].Power;
+            ULONG info = (s->Channels[i].Flags & ChannelCckOnly) ? 2 : 1;
+            status = PeachStaRun(s->Sta, Caps, info, (power << 8) | (power << 16),
+                                 (power << 8) | s->Channels[i].Gain);
+        }
+    }
     return status;
 }
 
@@ -888,5 +1364,7 @@ PeachScanRelease(PEACH_SCAN *s, NTSTATUS Status)
         Report(s);
         Phase(s, L"scan-wmi-prerequisites", Status);
     }
+    PeachStaRelease(s->Sta, Status);
+    RtlSecureZeroMemory(s->Bss, sizeof(s->Bss));
     ExFreePoolWithTag(s, 'csPN');
 }

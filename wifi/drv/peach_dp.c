@@ -71,13 +71,18 @@ enum {
     DpDscpTidEntries = 32,
 
     RxRefill = 0, RxMac0, RxMac1, RxError, RxMonitor0, RxMonitor1,
-    RxLmacBase = 160, RxBufferBytes = 2048, RxBuffers = 2048, RxMonitorBuffers = 1023,
-    RxSlabBuffers = 32, RxDataSlabs = RxBuffers / RxSlabBuffers,
+    RxLmacBase = 160, RxBufferBytes = 2048, RxRefillEntries = 4096,
+    RxBuffers = RxRefillEntries - 1, RxMonitorBuffers = 1023,
+    RxSlabBuffers = 32, RxDataSlabs = (RxBuffers + RxSlabBuffers - 1) / RxSlabBuffers,
     RxMonSlabs = (2 * RxMonitorBuffers + RxSlabBuffers - 1) / RxSlabBuffers,
-    RxRefillEntries = 4096, RxRbm = 6, RxReapBudget = 32,
+    RxRbm = 6, RxReapBudget = 64, RxStatusDoneTag = 0x126,
+    RxMaxLinks = 16, RxLinkHeaderType = 6, RxWbmPutIdle = 0x44,
     QccRxPaddingWord = 44, QccRxLength = 76, QccRxDecap = 80, QccRxRssi = 92,
     QccRxFrequency = 104, QccRxError = 124,
-    QccRxDone = 128
+    QccRxDone = 128,
+    RxDiagDma = 0, RxDiagWbm, RxDiagExcept, RxDiagReo0, RxDiagMon0 = 11,
+    RxTagPacket = 0x9e, RxTagMpdu = 0xc2, RxTagMsduEnd = 0xc5, RxTagHeader = 0xc9,
+    RxHeaderPrefix = 16, RxHeaderMax = 112
 };
 
 // HTT ring IDs and target pdev numbering from ath12k_dp_tx_get_ring_id_type.
@@ -162,8 +167,21 @@ struct _PEACH_DP {
     PEACH_DMA RxWrp, RxLmac[PEACH_HTT_RX_RINGS], RxData[RxDataSlabs], RxMon[RxMonSlabs];
     ULONG RxCursor[PEACH_HTT_RX_RINGS], DpConsumer[DpRingCount];
     ULONG RxHead, RxPendingRead, RxPendingUsed;
+    ULONG RxMonHead[2], RxMonReap[2], RxLinkHead;
+    BOOLEAN RxRefillEmpty;
     USHORT RxCookies[RxBuffers], RxPending[RxBuffers];
     PEACH_HTT_RX_STATS RxStats;
+    PEACH_RX_DIAG RxDiag[PEACH_RX_DIAG_RINGS];
+    ULONG RxReasons[36], RxLinkLayout[4];
+    PEACH_DMA StaTx;              // owner 0.20.0.10: StaTxSlots x StaTxSlotBytes, slot i = cookie base + i
+    ULONG StaTxHead, StaTxBusy, StaTxLastSlot, StaTxBank, StaTxInflightMax;
+    BOOLEAN StaTxPending, StaTxMulticast[32];
+    NTSTATUS StaTxStatus, StaTxSlotStatus[32];
+    ULONG StaTxOk, StaTxFail, StaTxReason[2][16];
+    VOID (*DataRx)(PVOID, const UCHAR *, ULONG, ULONG);
+    ULONG TxLast[4][8], TxLastCount, StaTxLastInfo, StaTxLastW3;
+    ULONG WbmLast[4][8], WbmLastCount; // owner 0.19.0.10: raw RX WBM release descriptors // owner 0.19.0.4: raw WBM2SW0 TX completion words
+    ULONG RxLast[4][8], RxLastCount; // owner 0.19.0.3: first REO frames: msdu,mpdu,err,decap,len,pad,fc,path
     BOOLEAN RxPublished;
     BOOLEAN Published;
     ULONG SavedWindow;
@@ -754,6 +772,13 @@ PeachDpRxPrepare(PEACH_DP *dp, PEACH_HTT_RX_RING *Rings)
 
     if (!dp || dp->RxWrp.Va || PeachMhiStopped(dp->Device))
         return STATUS_DEVICE_NOT_READY;
+    dp->RxDiag[RxDiagDma].Id = LmacRings[RxError].HostId;
+    dp->RxDiag[RxDiagWbm].Id = DpRingSpecs[DpRingRxRel].RingId;
+    dp->RxDiag[RxDiagExcept].Id = DpRingSpecs[DpRingReoExcept].RingId;
+    for (i = 0; i < 8; ++i)
+        dp->RxDiag[RxDiagReo0 + i].Id = DpRingSpecs[DpRingReoDst0 + i].RingId;
+    for (i = 0; i < 2; ++i)
+        dp->RxDiag[RxDiagMon0 + i].Id = LmacRings[RxMonitor0 + i].HostId;
     status = PeachAllocateDma(dp->Device, &dp->RxWrp, PAGE_SIZE);
     for (i = 0; NT_SUCCESS(status) && i < PEACH_HTT_RX_RINGS; ++i) {
         PEACH_HTT_RX_RING ring = LmacRings[i];
@@ -796,6 +821,7 @@ PeachDpRxPrepare(PEACH_DP *dp, PEACH_HTT_RX_RING *Rings)
     writePtr[0] = RxBuffers * 2;
     writePtr[LmacRings[RxMonitor0].HostId - RxLmacBase] = RxMonitorBuffers * 2;
     writePtr[LmacRings[RxMonitor1].HostId - RxLmacBase] = RxMonitorBuffers * 2;
+    dp->RxMonHead[0] = dp->RxMonHead[1] = RxMonitorBuffers;
     dp->RxStats.RefillPosted = RxBuffers;
     dp->RxStats.MonitorPosted = 2 * RxMonitorBuffers;
     return STATUS_SUCCESS;
@@ -810,8 +836,209 @@ PeachDpRxPublish(PEACH_DP *dp)
 }
 
 static VOID
+CountRxTag(PEACH_RX_DIAG *Diag, ULONG Header)
+{
+    ULONG tag = (Header >> 1) & 0x1ff, i;
+
+    if (!tag)
+        return;
+    for (i = 0; i < PEACH_RX_DIAG_TAGS; ++i) {
+        if (!Diag->Tags[i].Count || Diag->Tags[i].Tag == tag) {
+            Diag->Tags[i].Tag = tag;
+            ++Diag->Tags[i].Count;
+            return;
+        }
+    }
+    ++Diag->TagsDropped;
+}
+
+static ULONG
+RxFrequency(ULONG Phy)
+{
+    ULONG center = Phy >> 16, channel = Phy & 0xff, freq = 0;
+
+    if (center >= 5925 && center <= 7125)
+        return center;
+    if (channel >= 1 && channel <= 14)
+        freq = channel == 14 ? 2484 : 2407 + 5 * channel;
+    else if (channel >= 36 && channel <= 177)
+        freq = 5000 + 5 * channel;
+    if (!freq && ((center >= 2412 && center <= 2472 && (center - 2407) % 5 == 0) ||
+        center == 2484 || (center >= 5180 && center <= 5885 && center % 5 == 0)))
+        freq = center;
+    return freq;
+}
+
+static ULONG
+RxFrameControl(const UCHAR *Frame)
+{
+    return Frame[0] | ((ULONG)Frame[1] << 8);
+}
+
+static VOID
+DecodeRxBuffer(PEACH_DP *dp, const ULONG *Rx, PEACH_RX_DIAG *Diag, BOOLEAN Deliver,
+               PEACH_DP_MGMT Mgmt, PVOID Context)
+{
+    const UCHAR *data = (const UCHAR *)Rx;
+    ULONG msdu = Rx[0], mpdu = Rx[PeachRxMpduOffset / 4], header = Rx[PeachRxHeaderOffset / 4];
+    ULONG frameControl = MAXULONG, headerAvail = 0, bodyAvail, payload, length, fcs, snr, type, tag;
+    const UCHAR *body, *snapshot = data + PeachRxHeaderOffset + RxHeaderPrefix;
+
+    CountRxTag(Diag, msdu);
+    CountRxTag(Diag, mpdu);
+    CountRxTag(Diag, header);
+    if (((msdu >> 1) & 0x1ff) != RxTagMsduEnd ||
+        (((msdu >> 10) & 0xffff) < QccRxDone &&
+         !(((msdu >> 10) & 0xffff) == 0 && ((mpdu >> 1) & 0x1ff) == RxTagMpdu &&
+           ((header >> 1) & 0x1ff) == RxTagHeader))) {
+        ++Diag->NoDescriptor;
+        return;
+    }
+    if (!(Rx[QccRxDone / 4] & 0x80000000UL)) {
+        ++Diag->Incomplete;
+        return;
+    }
+    if (dp->RxLastCount < 4) { // owner 0.19.0.3: raw descriptor words (no payload)
+        ULONG *l = dp->RxLast[dp->RxLastCount++];
+        l[0] = msdu; l[1] = mpdu; l[2] = Rx[QccRxError / 4]; l[3] = Rx[QccRxDecap / 4];
+        l[4] = Rx[QccRxLength / 4]; l[5] = Rx[QccRxPaddingWord / 4]; l[6] = Rx[(PeachRxMpduOffset + 48) / 4];
+        l[7] = Rx[(PeachRxMpduOffset + 60) / 4];
+    }
+    if (((Rx[QccRxDecap / 4] >> 8) & 3) >= 2) {
+        // owner 0.19.0.3: Ethernet II / 802.3 decap is only ever applied to data MSDUs (STA vdev sets RX decap 2);
+        // the old path read the destination MAC as frame control and counted them as management.
+        payload = PeachRxPayloadOffset + ((Rx[QccRxPaddingWord / 4] >> 26) & 3);
+        body = data + payload;
+        bodyAvail = RxBufferBytes - payload;
+        length = Rx[QccRxLength / 4] & 0x3fff;
+        tag = Rx[PeachRxPayloadOffset / 4];
+        if (payload == PeachRxPayloadOffset && ((tag >> 1) & 0x1ff) == RxTagPacket &&
+            ((tag >> 10) & 0xffff) >= length && length && ((tag >> 10) & 0xffff) <= bodyAvail - 4) {
+            body += 4;
+            bodyAvail -= 4;
+        }
+        ++Diag->Data;
+        if (Deliver && dp->DataRx && length >= 14 && length <= bodyAvail) {
+            ++Diag->Delivered;
+            dp->DataRx(Context, body, length, (Rx[QccRxDecap / 4] >> 8) & 3);
+        }
+        return;
+    }
+    if (((mpdu >> 1) & 0x1ff) == RxTagMpdu && ((mpdu >> 10) & 0xffff) >= 58 &&
+        (Rx[(PeachRxMpduOffset + 48) / 4] & 1))
+        frameControl = RxFrameControl(data + PeachRxMpduOffset + 60);
+    if (((header >> 1) & 0x1ff) == RxTagHeader && ((header >> 10) & 0xffff) >= 14) {
+        headerAvail = min((header >> 10 & 0xffff) - 12, (ULONG)RxHeaderMax);
+        if (frameControl == MAXULONG)
+            frameControl = RxFrameControl(snapshot);
+    }
+
+    payload = PeachRxPayloadOffset + ((Rx[QccRxPaddingWord / 4] >> 26) & 3);
+    body = data + payload;
+    bodyAvail = RxBufferBytes - payload;
+    length = Rx[QccRxLength / 4] & 0x3fff;
+    tag = Rx[PeachRxPayloadOffset / 4];
+    if (payload == PeachRxPayloadOffset && ((tag >> 1) & 0x1ff) == RxTagPacket &&
+        ((tag >> 10) & 0xffff) >= length && length && ((tag >> 10) & 0xffff) <= bodyAvail - 4) {
+        CountRxTag(Diag, tag);
+        body += 4;
+        bodyAvail -= 4;
+    }
+    fcs = ((Rx[QccRxDecap / 4] >> 8) & 3) == 0 ? 4 : 0;
+    if (frameControl == MAXULONG && (Rx[QccRxError / 4] & 0x300))
+        type = (Rx[QccRxError / 4] & 0x100) ? 0 : 1;
+    else {
+        if (frameControl == MAXULONG && ((Rx[QccRxDecap / 4] >> 8) & 3) <= 1 &&
+            length >= 2 + fcs && length <= bodyAvail)
+            frameControl = RxFrameControl(body);
+        if (frameControl == MAXULONG || (frameControl & 3) || (frameControl & 0xc) == 0xc) {
+            ++Diag->NoHeader;
+            return;
+        }
+        type = (frameControl >> 2) & 3;
+    }
+    if (type == 1) {
+        ++Diag->Control;
+        return;
+    }
+    if (type == 2) {
+        ++Diag->Data;
+        if (Deliver && dp->DataRx && length > fcs && length <= bodyAvail &&
+            !(Rx[QccRxError / 4] & 0xec039000UL))
+            dp->DataRx(Context, body, length - fcs, (Rx[QccRxDecap / 4] >> 8) & 3);
+        return;
+    }
+    ++Diag->Management;
+    if (!Deliver) {
+        ++Diag->SourceBlocked;
+        return;
+    }
+    // FCS, MPDU/MSDU length, overflow and fragmented-buffer failures.
+    if (Rx[QccRxError / 4] & 0x8c030000UL) {
+        ++Diag->Integrity;
+        return;
+    }
+    if (frameControl == MAXULONG && length >= 2 + fcs && length <= bodyAvail)
+        frameControl = RxFrameControl(body);
+    if ((frameControl & 0xff) != 0x80 && (frameControl & 0xff) != 0x50) {
+        ++Diag->OtherMgmt;
+        return;
+    }
+    if (length < 36 + fcs || length > bodyAvail || RxFrameControl(body) != frameControl) {
+        if (length < 36 + fcs || length - fcs > headerAvail || RxFrameControl(snapshot) != frameControl) {
+            ++Diag->NoBody;
+            return;
+        }
+        body = snapshot;
+    }
+    snr = Rx[QccRxRssi / 4] & 0xff;
+    ++Diag->Delivered;
+    ++dp->RxStats.DpMgmt;
+    Mgmt(Context, body, length - fcs, RxFrequency(Rx[QccRxFrequency / 4]),
+         snr < 95 ? (LONG)snr - 95 : -128);
+}
+
+// RXDMA supplies the actual frame offset in rx_msdu_ext_desc and the length
+// in rx_msdu_desc. Accept this independent layout only for a complete raw
+// management MPDU with a valid on-air FCS. No search through buffer contents.
+static BOOLEAN
+DecodeRxLink(PEACH_DP *dp, const ULONG *rx, ULONG info, ULONG ext,
+             PEACH_RX_DIAG *diag, PEACH_DP_MGMT mgmt, PVOID context)
+{
+    ULONG offset = (ext >> 15) & 0xfff, size = (info >> 3) & 0x3fff;
+    const UCHAR *frame;
+    ULONG crc = MAXULONG, expected, i, bit;
+    if ((info & 7) != 3 || (info & ((3UL << 29) | (1UL << 17))))
+        return FALSE;
+    ++dp->RxLinkLayout[0];
+    if (size < 40 || offset > RxBufferBytes || size > RxBufferBytes - offset)
+        return FALSE;
+    frame = (const UCHAR *)rx + offset;
+    if ((frame[0] != 0x80 && frame[0] != 0x50) || (frame[1] & 0x47))
+        return FALSE;
+    ++dp->RxLinkLayout[1];
+    for (i = 0; i < size - 4; ++i) {
+        crc ^= frame[i];
+        for (bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320UL : 0);
+    }
+    RtlCopyMemory(&expected, frame + size - 4, sizeof(expected));
+    if (~crc != expected) {
+        ++dp->RxLinkLayout[2];
+        return FALSE;
+    }
+    ++dp->RxLinkLayout[3];
+    ++diag->Management;
+    ++diag->Delivered;
+    ++dp->RxStats.DpMgmt;
+    mgmt(context, frame, size - 4, 0, -128);
+    return TRUE;
+}
+
+static VOID
 ReapRxBuffer(PEACH_DP *dp, ULONG Cookie, ULONG Address, BOOLEAN CheckToken, ULONG Token, ULONG Hi,
-             BOOLEAN Deliver, PEACH_DP_MGMT Mgmt, PVOID Context)
+             PEACH_RX_DIAG *Diag, BOOLEAN Deliver, ULONG LinkInfo, ULONG LinkExt,
+             PEACH_DP_MGMT Mgmt, PVOID Context)
 {
     ULONG index, taken;
     const ULONG *rx;
@@ -828,36 +1055,165 @@ ReapRxBuffer(PEACH_DP *dp, ULONG Cookie, ULONG Address, BOOLEAN CheckToken, ULON
     }
     dp->RxCookies[index] = 0;
     ++dp->RxStats.Returned;
+    ++Diag->Returned;
     taken = (dp->RxPendingRead + dp->RxPendingUsed) % RxBuffers;
     dp->RxPending[taken] = (USHORT)Cookie;
     ++dp->RxPendingUsed;
     rx = (const ULONG *)((const UCHAR *)dp->RxData[index / RxSlabBuffers].Va +
                          (index % RxSlabBuffers) * RxBufferBytes);
-    if (Deliver && (rx[QccRxDone / 4] & 0x80000000UL) &&
-        !(rx[QccRxError / 4] & 0x80000000UL)) {
-        ULONG length = rx[QccRxLength / 4] & 0x3fff;
-        ULONG phy = rx[QccRxFrequency / 4], channel = phy & 0xff, freq = 0;
-        ULONG decap = (rx[QccRxDecap / 4] >> 8) & 3;
-        ULONG payload = PeachRxPayloadOffset + ((rx[QccRxPaddingWord / 4] >> 26) & 3);
-        ULONG snr = rx[QccRxRssi / 4] & 0xff;
-        const UCHAR *frame = (const UCHAR *)rx + payload;
-
-        if ((phy >> 16) >= 5925 && (phy >> 16) <= 7125)
-            freq = phy >> 16; // The scan's channel list excludes 6 GHz.
-        else if (channel >= 1 && channel <= 14)
-            freq = channel == 14 ? 2484 : 2407 + 5 * channel;
-        else if (channel >= 36 && channel <= 173)
-            freq = 5000 + 5 * channel;
-        if (decap == 0 && length >= 4)
-            length -= 4; // Raw MSDU length includes the trailing FCS.
-        if (decap <= 1 && length >= 36 && length <= RxBufferBytes - payload - (decap == 0 ? 4 : 0) &&
-            snr < 95 && freq &&
-            (frame[0] == 0x80 || frame[0] == 0x50)) {
-            ++dp->RxStats.DpMgmt;
-            Mgmt(Context, frame, length, freq, (LONG)snr - 95);
-        }
-    }
+    if (!(Diag == &dp->RxDiag[RxDiagDma] && Deliver &&
+          DecodeRxLink(dp, rx, LinkInfo, LinkExt, Diag, Mgmt, Context)))
+        DecodeRxBuffer(dp, rx, Diag, Deliver, Mgmt, Context);
     RtlZeroMemory((PVOID)rx, RxBufferBytes);
+}
+
+static NTSTATUS
+PollMonitor(PEACH_DP *dp, ULONG Index, ULONG Tail)
+{
+    const PEACH_HTT_RX_RING *ring = &LmacRings[RxMonitor0 + Index];
+    ULONG *slots = dp->RxLmac[RxMonitor0 + Index].Va;
+    volatile ULONG *writePtr = dp->RxWrp.Va;
+    ULONG head = dp->RxMonHead[Index], cursor = dp->RxMonReap[Index], count = 0;
+    PEACH_RX_DIAG *diag = &dp->RxDiag[RxDiagMon0 + Index];
+
+    while (cursor != Tail && count < RxReapBudget) {
+        ULONG address = slots[2 * cursor], cookie = slots[2 * cursor + 1] >> 12;
+        ULONG first = 2 * RxBuffers + 1 + Index * RxMonitorBuffers;
+        ULONG index;
+        volatile ULONG *buffer;
+
+        if (cookie < first || cookie >= first + RxMonitorBuffers) {
+            ++dp->RxStats.InvalidPointers;
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        index = cookie - (2 * RxBuffers + 1);
+        if (address != RxAddress(dp->RxMon, index)) {
+            ++dp->RxStats.InvalidPointers;
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        buffer = (volatile ULONG *)((PUCHAR)dp->RxMon[index / RxSlabBuffers].Va +
+                                   (index % RxSlabBuffers) * RxBufferBytes);
+        if (((buffer[0] >> 1) & 0x1ff) != RxStatusDoneTag) {
+            ++dp->RxStats.MonitorWaits;
+            break; // Hardware can advance its tail before writing DONE.
+        }
+        KeMemoryBarrier();
+        ++diag->Returned;
+        // The QCC2072 monitor status stream has aligned 32-bit TLV headers.
+        // Status buffers provide metadata only in this configuration.
+        for (ULONG offset = 0; offset + 4 <= RxBufferBytes;) {
+            ULONG header = buffer[offset / 4], bytes = (header >> 10) & 0xffff;
+
+            if (!header)
+                break;
+            CountRxTag(diag, header);
+            if (bytes > RxBufferBytes - 4 - offset)
+                break;
+            offset += 4 + ((bytes + 3) & ~3UL);
+        }
+        RtlZeroMemory((PVOID)buffer, RxBufferBytes);
+        slots[2 * head] = address;
+        slots[2 * head + 1] = (cookie << 12) | (RxRbm << 8);
+        head = (head + 1) % ring->Entries;
+        cursor = (cursor + 1) % ring->Entries;
+        ++count;
+    }
+    if (count) {
+        dp->RxMonHead[Index] = head;
+        dp->RxMonReap[Index] = cursor;
+        dp->RxStats.MonitorReposted += count;
+        KeMemoryBarrier();
+        writePtr[ring->HostId - RxLmacBase] = 2 * head;
+    }
+    return STATUS_SUCCESS;
+}
+
+static const ULONG *
+RxLink(PEACH_DP *dp, ULONG Address, ULONG Info)
+{
+    ULONG cookie = Info >> 12, bank = cookie & 7, ordinal = cookie >> DpLinkDescShift;
+    ULONG base = dp->LinkBanks[bank].Logical.LowPart;
+    ULONG pad = (0UL - base) & (DpLinkDescAlign - 1);
+    ULONG index;
+    const ULONG *link;
+
+    if ((Info & 0xfff) != (DpRbmDev0IdleDesc << 8) || !dp->LinkBanks[bank].Va ||
+        ordinal <= DpLinkDescStart || ordinal > DpLinkDescStart + DpLinkDescPerBank)
+        return NULL;
+    if (bank == DpLinkDescBanks - 1 && ordinal == DpLinkDescStart + DpLinkDescPerBank)
+        return NULL;
+    index = DpLinkDescStart + DpLinkDescPerBank - ordinal - (bank == DpLinkDescBanks - 1);
+    if (Address != base + pad + index * DpLinkDescSize)
+        return NULL;
+    link = (const ULONG *)((const UCHAR *)dp->LinkBanks[bank].Va + pad + index * DpLinkDescSize);
+    return ((link[0] >> 4) & 0xf) == RxLinkHeaderType ? link : NULL;
+}
+
+static NTSTATUS
+ReapLinks(PEACH_DP *dp, const ULONG *Entry, PEACH_RX_DIAG *Diag, BOOLEAN Deliver,
+          PEACH_DP_MGMT Mgmt, PVOID Context)
+{
+    const PEACH_DP_RING_SPEC *ring = &DpRingSpecs[DpRingSw2WbmRel];
+    const ULONG *links[RxMaxLinks];
+    const ULONG *pair = Entry;
+    ULONG address[RxMaxLinks], info[RxMaxLinks], count = 0, i, j;
+    ULONG head = dp->RxLinkHead, *out = dp->Rings[DpRingSw2WbmRel].Va;
+    volatile ULONG *rdp = dp->Rdp.Va;
+    ULONG words = rdp[ring->RingId], tail, available;
+
+    KeMemoryBarrier();
+    if (words >= ring->Entries * ring->EntryWords || words % ring->EntryWords) {
+        ++dp->RxStats.InvalidPointers;
+        dp->RxStats.LastPointer = words;
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    tail = words / ring->EntryWords;
+    available = (tail + ring->Entries - head - 1) % ring->Entries;
+    while (pair[0] || pair[1]) {
+        if (count == RxMaxLinks)
+            goto invalid;
+        for (i = 0; i < count; ++i)
+            if (address[i] == pair[0])
+                goto invalid;
+        address[count] = pair[0];
+        info[count] = pair[1];
+        links[count] = RxLink(dp, pair[0], pair[1]);
+        if (!links[count])
+            goto invalid;
+        pair = links[count++] + 1;
+    }
+    if (!count)
+        goto invalid;
+    if (count > available) {
+        ++dp->RxStats.LinkReleaseFull;
+        return STATUS_DEVICE_BUSY;
+    }
+    for (i = 0; i < count; ++i) {
+        ULONG *release = out + head * ring->EntryWords;
+
+        for (j = 0; j < 6; ++j) {
+            const ULONG *buf = links[i] + 8 + 4 * j;
+
+            if (!buf[0] && !buf[1])
+                break;
+            if (!(buf[1] & 0xff))
+                ReapRxBuffer(dp, buf[1] >> 12, buf[0], FALSE, 0, 0,
+                             Diag, Deliver && !(buf[2] & (4 | (1UL << 17))), buf[2], buf[3], Mgmt, Context);
+        }
+        RtlZeroMemory(release, ring->EntryWords * sizeof(ULONG));
+        release[0] = address[i];
+        release[1] = info[i];
+        release[2] = RxWbmPutIdle;
+        head = (head + 1) % ring->Entries;
+    }
+    KeMemoryBarrier();
+    dp->RxLinkHead = head;
+    dp->RxStats.LinkReturned += count;
+    return WriteAbs(dp, ring->R2Base, head * ring->EntryWords, NULL);
+
+invalid:
+    ++dp->RxStats.LinkRejected;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -868,30 +1224,49 @@ PollHostRing(PEACH_DP *dp, ULONG RingIndex, PEACH_DP_MGMT Mgmt, PVOID Context)
     const ULONG *descriptors = dp->Rings[RingIndex].Va;
     ULONG words = readPtr[ring->RingId], head, n = 0;
     ULONG cursor = dp->DpConsumer[RingIndex];
+    PEACH_RX_DIAG *diag = &dp->RxDiag[RingIndex == DpRingRxRel ? RxDiagWbm :
+        RingIndex == DpRingReoExcept ? RxDiagExcept : RxDiagReo0 + RingIndex - DpRingReoDst0];
 
     KeMemoryBarrier();
     if (words >= ring->Entries * ring->EntryWords || words % ring->EntryWords) {
         dp->RxStats.LastPointer = words;
+        ++dp->RxStats.InvalidPointers;
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
     head = words / ring->EntryWords;
+    if ((head + ring->Entries - cursor) % ring->Entries == ring->Entries - 1)
+        ++dp->RxStats.NearFull;
     while (cursor != head && n < RxReapBudget) {
         const ULONG *desc = descriptors + cursor * ring->EntryWords;
         if (RingIndex == DpRingRxRel) {
             ULONG info = desc[2], source = info & 7;
 
             ++dp->RxStats.WbmCompleted;
+            if (dp->WbmLastCount < 4)
+                RtlCopyMemory(dp->WbmLast[dp->WbmLastCount++], desc, 8 * sizeof(ULONG));
             if ((source == 1 || source == 2) && !(info & 0x800001c0UL)) {
+                // owner 0.19.0.11: WBM release has info0 before the mpdu/peer words, so the
+                // msdu info (continuation bit 2) is desc[5]; desc[4] is peer metadata.
                 if (info & 0x10000)
-                    ReapRxBuffer(dp, (desc[7] >> 8) & 0xfffff, desc[6], TRUE, desc[0], desc[1], FALSE, Mgmt, Context);
+                    ReapRxBuffer(dp, (desc[7] >> 8) & 0xfffff, desc[6], TRUE, desc[0], desc[1],
+                                 diag, !(desc[5] & 4), 0, 0, Mgmt, Context);
                 else if (!(desc[1] & 0xff))
-                    ReapRxBuffer(dp, desc[1] >> 12, desc[0], FALSE, 0, 0, FALSE, Mgmt, Context);
+                    ReapRxBuffer(dp, desc[1] >> 12, desc[0], FALSE, 0, 0,
+                                 diag, !(desc[5] & 4), 0, 0, Mgmt, Context);
             }
         } else {
-            ++dp->RxStats.ReoCompleted;
-            if (!(desc[7] & 1) && !(desc[1] & 0xff))
+            if (desc[7] & 1) {
+                NTSTATUS status = ReapLinks(dp, desc, diag, RingIndex != DpRingReoExcept, Mgmt, Context);
+
+                if (status == STATUS_DEVICE_BUSY)
+                    break;
+                if (!NT_SUCCESS(status))
+                    return status;
+            } else if (!(desc[1] & 0xff)) {
                 ReapRxBuffer(dp, desc[1] >> 12, desc[0], FALSE, 0, 0,
-                             RingIndex != DpRingReoExcept && !(desc[4] & 4), Mgmt, Context);
+                             diag, !(desc[4] & 4), 0, 0, Mgmt, Context);
+            }
+            ++dp->RxStats.ReoCompleted;
         }
         cursor = (cursor + 1) % ring->Entries;
         ++n;
@@ -903,11 +1278,206 @@ PollHostRing(PEACH_DP *dp, ULONG RingIndex, PEACH_DP_MGMT Mgmt, PVOID Context)
     return WriteAbs(dp, ring->R2Base + DpRingTpOffset, cursor * ring->EntryWords, NULL);
 }
 
+// WCN7850-class TCL0 returns to WBM2SW0. A single outstanding
+// Ethernet MSDU uses an SPT page outside the Rx cookie range.
+enum { StaBank = 0, StaCookieBase = 279 * 512, StaTclBank = 0x00a4408c, StaTxSlots = 32, StaTxSlotBytes = 2048 };
+C_ASSERT(StaTxSlots <= 32 && StaTxSlotBytes >= 1536);
+C_ASSERT(StaCookieBase + 512 <= DpSptPages * 512 && StaCookieBase > 2 * RxBuffers);
+
+VOID
+PeachDpSetDataRx(PEACH_DP *dp, VOID (*Receive)(PVOID, const UCHAR *, ULONG, ULONG))
+{
+    if (dp)
+        dp->DataRx = Receive;
+}
+
+NTSTATUS
+PeachDpTxState(const PEACH_DP *dp)
+{
+    return (dp->StaTxBusy >> dp->StaTxLastSlot) & 1 ? STATUS_PENDING : dp->StaTxSlotStatus[dp->StaTxLastSlot];
+}
+
+VOID
+PeachDpTxCounters(const PEACH_DP *dp, ULONG Out[36])
+{
+    Out[0] = dp->StaTxOk;
+    Out[1] = dp->StaTxFail;
+    Out[2] = dp->StaTxInflightMax;
+    Out[3] = dp->StaTxBusy;
+    RtlCopyMemory(Out + 4, dp->StaTxReason, sizeof(dp->StaTxReason));
+}
+
+NTSTATUS
+PeachDpTxEthernet(PEACH_DP *dp, ULONG vdev, const UCHAR *data, ULONG bytes)
+{
+    const PEACH_DP_RING_SPEC *ring = &DpRingSpecs[DpRingTclData0];
+    const volatile ULONG *ptr = dp->Rdp.Va;
+    ULONG next = (dp->StaTxHead + 1) % ring->Entries, tail, *desc, bank, slot, cookie, address, i;
+    // owner 0.19.0.5: bits 8..11 of vdev = HAL encrypt type (0 -> OPEN=7). Field 0 is WEP-40, which dropped M2.
+    ULONG encrypt = (vdev >> 8) & 15 ? (vdev >> 8) & 15 : 7;
+    NTSTATUS status = STATUS_SUCCESS;
+    vdev &= 0xff;
+    if (!dp->RxPublished || PeachMhiStopped(dp->Device) || bytes < 14 || bytes > StaTxSlotBytes)
+        return STATUS_DEVICE_NOT_READY;
+    // owner 0.20.0.10: up to StaTxSlots frames in flight, one fixed cookie per slot (the old free-running
+    // cookie ran out after 511 frames and every later TX returned BUSY).
+    for (slot = 0; slot < StaTxSlots && (dp->StaTxBusy >> slot) & 1; ++slot) {}
+    if (slot == StaTxSlots)
+        return STATUS_DEVICE_BUSY;
+    KeMemoryBarrier();
+    tail = ptr[ring->RingId];
+    if (tail >= ring->Entries * ring->EntryWords || tail % ring->EntryWords)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    if (next == tail / ring->EntryWords)
+        return STATUS_DEVICE_BUSY;
+    if (!dp->StaTx.Va) {
+        status = PeachAllocateDma(dp->Device, &dp->StaTx, StaTxSlots * StaTxSlotBytes);
+        if (!NT_SUCCESS(status))
+            return status;
+        for (i = 0; i < StaTxSlots; ++i)
+            SetRxToken(dp, StaCookieBase + i, dp->StaTx.Logical.LowPart + i * StaTxSlotBytes);
+        dp->StaTxBank = 0;
+    }
+    status = EnterWindowed(dp);
+    if (!NT_SUCCESS(status))
+        return status;
+    // Ethernet encap, address search for the STA's BSS, vdev ID check.
+    bank = (2UL << 1) | (encrypt << 3) | (1UL << 9) | (1UL << 11) | (1UL << 14);
+    if (bank != dp->StaTxBank) {
+        status = WriteAbs(dp, StaTclBank + 4 * StaBank, bank, NULL);
+        if (NT_SUCCESS(status)) {
+            ULONG check;
+            status = ReadAbs(dp, StaTclBank + 4 * StaBank, &check, NULL);
+            if (NT_SUCCESS(status) && check != bank)
+                status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if (!NT_SUCCESS(status)) {
+            dp->StaTxBank = 0;
+            LeaveWindowed(dp);
+            return status;
+        }
+        dp->StaTxBank = bank;
+    }
+    cookie = StaCookieBase + slot;
+    address = dp->StaTx.Logical.LowPart + slot * StaTxSlotBytes;
+    RtlCopyMemory((PUCHAR)dp->StaTx.Va + slot * StaTxSlotBytes, data, bytes);
+    desc = (ULONG *)dp->Rings[DpRingTclData0].Va + dp->StaTxHead * ring->EntryWords;
+    RtlZeroMemory(desc, ring->EntryWords * sizeof(*desc));
+    desc[0] = address;
+    desc[1] = (cookie << 12) | (5UL << 8);
+    desc[2] = StaBank << 2;
+    desc[3] = (1 | (vdev << 3)) << 16;
+    desc[4] = bytes;
+    desc[5] = (vdev << 24) | 1; // override TID to BE
+    dp->StaTxMulticast[slot] = (data[0] & 1) != 0;
+    dp->StaTxSlotStatus[slot] = STATUS_PENDING;
+    dp->StaTxBusy |= 1UL << slot;
+    dp->StaTxLastSlot = slot;
+    dp->StaTxPending = TRUE;
+    {
+        ULONG n = 0, m = dp->StaTxBusy;
+        for (; m; m &= m - 1) ++n;
+        if (n > dp->StaTxInflightMax) dp->StaTxInflightMax = n;
+    }
+    dp->StaTxHead = next;
+    KeMemoryBarrier();
+    status = WriteAbs(dp, ring->R2Base, next * ring->EntryWords, NULL);
+    LeaveWindowed(dp);
+    return status;
+}
+
+static NTSTATUS
+PollStaTx(PEACH_DP *dp)
+{
+    const PEACH_DP_RING_SPEC *ring = &DpRingSpecs[DpRingTxComp0];
+    const volatile ULONG *ptr = dp->Rdp.Va;
+    const ULONG *slots = dp->Rings[DpRingTxComp0].Va;
+    ULONG count = 0, tail = dp->DpConsumer[DpRingTxComp0], head = ptr[ring->RingId];
+
+    KeMemoryBarrier();
+    if (head >= ring->Entries * ring->EntryWords || head % ring->EntryWords)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    head /= ring->EntryWords;
+    while (tail != head && count++ < RxReapBudget) {
+        const ULONG *release = slots + tail * ring->EntryWords;
+        ULONG info = release[2], cookie = ((info >> 18) & 0xfff) | ((release[7] >> 20 & 0xff) << 12);
+        ULONG offset = release[0] - dp->StaTx.Logical.LowPart, slot = offset / StaTxSlotBytes;
+        // owner 0.20.0.1: keep the first 4 completions that are not FW/TQM status OK
+        if (dp->TxLastCount < 4 && !(((info & 7) == 3 || (info & 7) == 0) && !((info >> 13) & 15)))
+            RtlCopyMemory(dp->TxLast[dp->TxLastCount++], release, 8 * sizeof(ULONG));
+        if (!(info & 0x80000000UL) && offset < StaTxSlots * StaTxSlotBytes && !(offset % StaTxSlotBytes) &&
+            ((dp->StaTxBusy >> slot) & 1) &&
+            ((info & 0x40000000UL) ? (!release[1] && cookie == StaCookieBase + slot) :
+                                     ((release[1] >> 12) == StaCookieBase + slot))) {
+            ULONG reason = (info >> 13) & 15, source = info & 7;
+            // owner 0.19.0.5: source 3 = FW release, bits 13..16 = HTT status (0 OK), as ath12k htt_tx_complete.
+            NTSTATUS st = (source == 0 && (reason == 0 ||
+                (reason == 2 && dp->StaTxMulticast[slot] && ((release[3] >> 24) & 0x7f)))) ||
+                (source == 3 && reason == 0) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+            dp->StaTxSlotStatus[slot] = st;
+            dp->StaTxBusy &= ~(1UL << slot);
+            if (NT_SUCCESS(st)) {
+                ++dp->StaTxOk;
+            } else {
+                ++dp->StaTxFail;
+                if (source == 0 || source == 3)
+                    ++dp->StaTxReason[source == 3][reason];
+            }
+            dp->StaTxPending = dp->StaTxBusy != 0;
+            dp->StaTxStatus = st;
+            dp->StaTxLastInfo = info;
+            dp->StaTxLastW3 = release[3];
+        }
+        tail = (tail + 1) % ring->Entries;
+    }
+    if (tail == dp->DpConsumer[DpRingTxComp0])
+        return STATUS_SUCCESS;
+    dp->DpConsumer[DpRingTxComp0] = tail;
+    return WriteAbs(dp, ring->R2Base + sizeof(ULONG), tail * ring->EntryWords, NULL);
+}
+
+static NTSTATUS
+PollRxErrors(PEACH_DP *dp, ULONG Head, PEACH_DP_MGMT Mgmt, PVOID Context)
+{
+    const PEACH_HTT_RX_RING *ring = &LmacRings[RxError];
+    const ULONG *descriptors = dp->RxLmac[RxError].Va;
+    volatile ULONG *writePtr = dp->RxWrp.Va;
+    ULONG cursor = dp->RxCursor[RxError], count = 0;
+
+    if ((Head + ring->Entries - cursor) % ring->Entries == ring->Entries - 1)
+        ++dp->RxStats.NearFull;
+    while (cursor != Head && count < RxReapBudget) {
+        const ULONG *entry = descriptors + cursor * ring->EntryWords;
+        ULONG push = entry[6] & 3, error = (entry[6] >> 2) & 31;
+        // Routing pushes can carry complete frames. Lookup/time-out errors
+        // can also carry them. Flush and on-air integrity failures cannot.
+        BOOLEAN deliver = push == 1 || (push == 0 && error >= 10 && error <= 12);
+        NTSTATUS status = ReapLinks(dp, entry, &dp->RxDiag[RxDiagDma], deliver, Mgmt, Context);
+
+        if (status == STATUS_DEVICE_BUSY)
+            break;
+        if (!NT_SUCCESS(status))
+            return status;
+        ++dp->RxReasons[push];
+        if (push == 0)
+            ++dp->RxReasons[4 + error];
+        cursor = (cursor + 1) % ring->Entries;
+        ++count;
+    }
+    if (count) {
+        dp->RxStats.RxdmaErrors += count;
+        dp->RxCursor[RxError] = cursor;
+        KeMemoryBarrier();
+        writePtr[ring->HostId - RxLmacBase] = cursor * ring->EntryWords;
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 PeachDpRxPoll(PEACH_DP *dp, PEACH_DP_MGMT Mgmt, PVOID Context)
 {
     volatile ULONG *readPtr, *writePtr;
-    ULONG i, delta, tail = 0, startHead;
+    ULONG i, delta, tail = 0, errorHead = 0, startHead;
     NTSTATUS status;
 
     if (!dp || !dp->RxPublished)
@@ -923,21 +1493,24 @@ PeachDpRxPoll(PEACH_DP *dp, PEACH_DP_MGMT Mgmt, PVOID Context)
         KeMemoryBarrier();
         if (words >= ring->Entries * ring->EntryWords || words % ring->EntryWords) {
             dp->RxStats.LastPointer = words;
+            ++dp->RxStats.InvalidPointers;
             return STATUS_DEVICE_PROTOCOL_ERROR;
         }
         slot = words / ring->EntryWords;
+        if (i == RxError) {
+            errorHead = slot;
+            continue;
+        }
         delta = (slot + ring->Entries - dp->RxCursor[i]) % ring->Entries;
         dp->RxCursor[i] = slot;
         if (i == RxRefill) {
             tail = slot;
             dp->RxStats.RefillTaken += delta;
-        } else if (i == RxError && delta) {
-            // These completions can reference WBM link descriptors. Drain the
-            // ring without treating a link as a host packet or reusing its DMA.
-            dp->RxStats.RxdmaErrors += delta;
-            writePtr[ring->HostId - RxLmacBase] = words;
         } else if (i >= RxMonitor0) {
             dp->RxStats.MonitorTaken += delta;
+            status = PollMonitor(dp, i - RxMonitor0, slot);
+            if (!NT_SUCCESS(status))
+                return status;
         } else if (i == RxMac0 || i == RxMac1) {
             dp->RxStats.MacTaken[i - RxMac0] += delta;
         }
@@ -945,11 +1518,16 @@ PeachDpRxPoll(PEACH_DP *dp, PEACH_DP_MGMT Mgmt, PVOID Context)
     status = EnterWindowed(dp);
     if (!NT_SUCCESS(status))
         return status;
-    status = PollHostRing(dp, DpRingRxRel, Mgmt, Context);
+    if (dp->StaTx.Va)
+        status = PollStaTx(dp);
+    if (NT_SUCCESS(status))
+        status = PollHostRing(dp, DpRingRxRel, Mgmt, Context);
     if (NT_SUCCESS(status))
         status = PollHostRing(dp, DpRingReoExcept, Mgmt, Context);
     for (i = DpRingReoDst0; NT_SUCCESS(status) && i <= DpRingReoDst7; ++i)
         status = PollHostRing(dp, i, Mgmt, Context);
+    if (NT_SUCCESS(status))
+        status = PollRxErrors(dp, errorHead, Mgmt, Context);
     LeaveWindowed(dp);
     if (!NT_SUCCESS(status))
         return status;
@@ -968,7 +1546,46 @@ PeachDpRxPoll(PEACH_DP *dp, PEACH_DP_MGMT Mgmt, PVOID Context)
         KeMemoryBarrier();
         writePtr[0] = dp->RxHead * 2;
     }
+    if (tail == dp->RxHead && !dp->RxRefillEmpty)
+        ++dp->RxStats.RefillEmpty;
+    dp->RxRefillEmpty = tail == dp->RxHead;
     return STATUS_SUCCESS;
+}
+
+// owner 0.19.0.2: host ring consumer cursors (index = PEACH_DP_RING_INDEX: ..10 RxRel, 11 ReoExcept, 14..21 ReoDst0-7)
+const ULONG *
+PeachDpWbmLast(const PEACH_DP *dp, ULONG *Bytes)
+{
+    *Bytes = dp->WbmLastCount * sizeof(dp->WbmLast[0]);
+    return &dp->WbmLast[0][0];
+}
+
+VOID
+PeachDpLastTxWords(const PEACH_DP *dp, ULONG *Info, ULONG *Word3)
+{
+    *Info = dp->StaTxLastInfo;
+    *Word3 = dp->StaTxLastW3;
+}
+
+const ULONG *
+PeachDpTxLast(const PEACH_DP *dp, ULONG *Bytes)
+{
+    *Bytes = dp->TxLastCount * sizeof(dp->TxLast[0]);
+    return &dp->TxLast[0][0];
+}
+
+const ULONG *
+PeachDpRxLast(const PEACH_DP *dp, ULONG *Bytes)
+{
+    *Bytes = dp->RxLastCount * sizeof(dp->RxLast[0]);
+    return &dp->RxLast[0][0];
+}
+
+const ULONG *
+PeachDpRingCursors(const PEACH_DP *dp, ULONG *Count)
+{
+    *Count = DpRingCount;
+    return dp->DpConsumer;
 }
 
 VOID
@@ -980,6 +1597,18 @@ PeachDpRxStats(const PEACH_DP *dp, PEACH_HTT_RX_STATS *Stats)
         RtlZeroMemory(Stats, sizeof(*Stats));
 }
 
+const PEACH_RX_DIAG *
+PeachDpRxDiag(const PEACH_DP *dp)
+{
+    return dp->RxDiag;
+}
+
+const ULONG *
+PeachDpRxReasons(const PEACH_DP *dp)
+{
+    return dp->RxReasons;
+}
+
 VOID
 PeachDpCleanup(PEACH_DP *dp)
 {
@@ -987,6 +1616,8 @@ PeachDpCleanup(PEACH_DP *dp)
 
     if (!dp)
         return;
+    if (!dp->StaTxBusy)
+        PeachFreeDma(dp->Device, &dp->StaTx);
     if (!dp->RxPublished) {
         PeachFreeDma(dp->Device, &dp->RxWrp);
         for (i = 0; i < PEACH_HTT_RX_RINGS; ++i)
@@ -1009,4 +1640,10 @@ PeachDpCleanup(PEACH_DP *dp)
             PeachFreeDma(dp->Device, &dp->Rings[i]);
     }
     ExFreePoolWithTag(dp, 'pdPN');
+}
+
+const ULONG *
+PeachDpRxLinkLayout(const PEACH_DP *dp)
+{
+    return dp->RxLinkLayout;
 }

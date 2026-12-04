@@ -7,7 +7,7 @@ contact the phone's address), publish nothing, do not delete the `*.r3`..`*.r8` 
 ## Verified on the phone, 2026-12-01 17:17 (0.11.0.0, mode 7, first run)
 Round 11 was written by Gemini (Antigravity), which ran out of usage before the docs; the owner's agent built and
 tested it unchanged. Result: SERVICE_READY + EXT + EXT2, DP common/pdev rings published (CMEM 0x113000, last reg
-0xa38858), WMI_INIT sent, **WMI READY, `WmiInitStatus=0`**, MAC `00:03:7f:12:31:7c` (1 extra MAC), `WmiNumPhys=2`,
+0xa38858), WMI_INIT sent, **WMI READY, `WmiInitStatus=0`**, MAC `00:03:7f:xx:xx:xx` (1 extra MAC), `WmiNumPhys=2`,
 `WmiNumHwModes=2`, RF chains 2, regdb 0x2f, no host memory requested, 10 WMI events (last id 0x1d021),
 `WmiPhase=wmi-ready`, firmware healthy (MHISTATUS 0x201, no RDDM). See `done11`, `TEST.md` round 11.
 

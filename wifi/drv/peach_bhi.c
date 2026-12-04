@@ -10,6 +10,9 @@
 #define MHI_RESET        0x02UL
 #define MHI_SYSERR       0x04UL
 #define MHI_STATE        0xff00UL
+#define MHI_SOC_RESET_REQ 0xb0
+#define PCIE_SOC_GLOBAL_RESET 0x3008
+#define PCIE_WINDOW_SELECT 0x3278
 #define BHI_BASE         0x100
 #define BHI_MINOR        0x00
 #define BHI_MAJOR        0x04
@@ -227,7 +230,7 @@ FreeBuffer(PEACH_BHI_CONTEXT *b)
 }
 
 static NTSTATUS
-SubmitAndWait(WDFDEVICE Device)
+SubmitAndWait(WDFDEVICE Device, BOOLEAN Restart)
 {
     PEACH_DEVICE *p = PeachGet(Device);
     PEACH_BHI_CONTEXT *b = &p->Bhi;
@@ -272,13 +275,15 @@ SubmitAndWait(WDFDEVICE Device)
     b->Sequence = RtlRandomEx(&seed) & BHI_SEQUENCE;
     if (!b->Sequence)
         b->Sequence = 1;
+    if (b->Sequence == (b->Armed.Doorbell & BHI_SEQUENCE))
+        b->Sequence = b->Sequence == BHI_SEQUENCE ? 1 : b->Sequence + 1;
     KeClearEvent(&b->Event);
     b->IsrBefore = (ULONG)InterlockedCompareExchange(&p->IsrCount, 0, 0);
     b->AckBefore = (ULONG)InterlockedCompareExchange(&p->IsrAckCount, 0, 0);
     PeachBhiLog(Device, L"step-bhi-doorbell", STATUS_SUCCESS);
     if (Flag(&b->StopRequested))
         return STATUS_CANCELLED;
-    if (InterlockedCompareExchange(&BhiIssued, TRUE, FALSE))
+    if (!Restart && InterlockedCompareExchange(&BhiIssued, TRUE, FALSE))
         return PeachBhiLog(Device, L"bhi-already-issued", STATUS_DEVICE_BUSY);
 
     result = PeachMhiArmRddm(p);
@@ -339,6 +344,50 @@ SubmitAndWait(WDFDEVICE Device)
                        result == STATUS_IO_TIMEOUT ? L"bhi-timeout" : L"bhi-incomplete", result);
 }
 
+// owner 0.18.0.7: Android cnss pinctrl muxes GPIO18 -> wcn_sw_ctrl and GPIO19 -> wcn_sw (SM8750 func 1); under
+// Windows both are plain GPIO inputs. Registry TlmmWcnMux: bit0 GPIO18, bit1 GPIO19. Logs CFG before/after.
+static VOID
+ApplyTlmmWcnMux(WDFDEVICE Device)
+{
+    WDFKEY key;
+    UNICODE_STRING name;
+    ULONG mask = 0, i;
+    static const ULONG pins[2] = { 18, 19 };
+    static const PCWSTR before[2] = { L"TlmmGpio18Before", L"TlmmGpio19Before" };
+    static const PCWSTR after[2] = { L"TlmmGpio18After", L"TlmmGpio19After" };
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_SET_VALUE | KEY_QUERY_VALUE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, L"TlmmWcnMux");
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &mask)))
+        mask = 0;
+    RtlInitUnicodeString(&name, L"TlmmWcnMuxEffective");
+    (void)WdfRegistryAssignULong(key, &name, mask & 3);
+    for (i = 0; i < 2; ++i) {
+        PHYSICAL_ADDRESS pa;
+        volatile ULONG *cfg;
+        ULONG v;
+        if (!(mask & (1u << i)))
+            continue;
+        pa.QuadPart = 0x0F100000LL + pins[i] * 0x1000LL;
+        cfg = MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        if (!cfg)
+            continue;
+        v = READ_REGISTER_ULONG((PULONG)cfg);
+        RtlInitUnicodeString(&name, before[i]);
+        (void)WdfRegistryAssignULong(key, &name, v);
+        if (v != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)cfg, (v & ~0x3cUL) | (1UL << 2));
+            v = READ_REGISTER_ULONG((PULONG)cfg);
+        }
+        RtlInitUnicodeString(&name, after[i]);
+        (void)WdfRegistryAssignULong(key, &name, v);
+        MmUnmapIoSpace((PVOID)cfg, PAGE_SIZE);
+    }
+    WdfRegistryClose(key);
+}
+
 VOID
 PeachBhiWorker(WDFWORKITEM WorkItem)
 {
@@ -363,6 +412,7 @@ PeachBhiWorker(WDFWORKITEM WorkItem)
                     status);
         return;
     }
+    ApplyTlmmWcnMux(device); // owner 0.18.0.7
     RtlFillMemory(&b->Before, sizeof(b->Before), 0xff);
     b->Armed = b->After = b->Stopped = b->Before;
     b->Sequence = b->IsrBefore = b->IsrAfter = b->AckBefore = b->AckAfter = 0;
@@ -404,11 +454,242 @@ PeachBhiWorker(WDFWORKITEM WorkItem)
         PeachMhiCleanup(p);
         return;
     }
-    status = SubmitAndWait(device);
+    status = SubmitAndWait(device, FALSE);
     if (p->Mode >= PeachMhi && b->Terminal && NT_SUCCESS(status))
         PeachMhiRun(device);
     PeachMhiCollectRddm(p);
     PeachMhiCleanup(p);
+}
+
+static BOOLEAN
+RestartLink(PEACH_DEVICE *p, BOOLEAN NeedBusMaster)
+{
+    ULONG id, command, pm;
+    return PeachReadConfig(p, 0, &id, sizeof(id)) && id == p->PciId && id != MAXULONG &&
+           PeachReadConfig(p, 4, &command, sizeof(command)) && command != MAXULONG &&
+           (command & PCI_ENABLE_MEMORY_SPACE) && (!NeedBusMaster || (command & PCI_ENABLE_BUS_MASTER)) &&
+           PeachReadConfig(p, 0x44, &pm, sizeof(pm)) && pm != MAXULONG && !(pm & 3);
+}
+
+// owner 0.18.0.1: restart diagnostics (what the endpoint reports while we wait for PBL)
+static VOID
+RestartDiag(WDFDEVICE Device, PCWSTR Name, ULONG Value)
+{
+    WDFKEY key;
+    UNICODE_STRING name;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_SET_VALUE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    RtlInitUnicodeString(&name, Name);
+    (void)WdfRegistryAssignULong(key, &name, Value);
+    WdfRegistryClose(key);
+}
+
+// owner 0.18.0.5: windowed access (ath12k: window select 0x3278 on Peach, 512 KB windows at 0x80000).
+static ULONG
+WinRd(PEACH_DEVICE *p, ULONG Window, ULONG Addr)
+{
+    Wr(p, PCIE_WINDOW_SELECT, (Window & ~0x3fUL) | 0x40000000UL | ((Addr >> 19) & 0x3f));
+    (void)Rd(p, PCIE_WINDOW_SELECT);
+    return Rd(p, 0x80000 + (Addr & 0x7ffff));
+}
+
+static VOID
+WinWr(PEACH_DEVICE *p, ULONG Window, ULONG Addr, ULONG Value)
+{
+    Wr(p, PCIE_WINDOW_SELECT, (Window & ~0x3fUL) | 0x40000000UL | ((Addr >> 19) & 0x3f));
+    (void)Rd(p, PCIE_WINDOW_SELECT);
+    Wr(p, 0x80000 + (Addr & 0x7ffff), Value);
+}
+
+// owner 0.18.0.5: ath12k_pci_sw_reset preparation (WCN7850 offsets). Bits: 1 clear dbg (WARM_SW_ENTRY, reset
+// cause), 2 clear all PCIe ints, 4 clear BHIe vector doorbells/status, 8 QFPROM VDD4BLOW off.
+static VOID
+SwResetPrep(PEACH_DEVICE *p, WDFDEVICE device, ULONG Window, ULONG Prep, PCWSTR Stage);
+
+static VOID
+SwResetPrep(PEACH_DEVICE *p, WDFDEVICE device, ULONG Window, ULONG Prep, PCWSTR Stage)
+{
+    LARGE_INTEGER d10;
+    WCHAR name[40];
+    UNICODE_STRING u;
+    ULONG v;
+    d10.QuadPart = -100000;
+#define PREP_LOG(n, val) do { RtlInitEmptyUnicodeString(&u, name, sizeof(name) - sizeof(WCHAR));         (void)RtlAppendUnicodeToString(&u, Stage); (void)RtlAppendUnicodeToString(&u, n);         name[u.Length / sizeof(WCHAR)] = 0; RestartDiag(device, name, (val)); } while (0)
+    if (Prep & 2) {
+        WinWr(p, Window, 0x1e08228, 0xffffffffUL); // PCIE_PCIE_INT_ALL_CLEAR
+    }
+    if (Prep & 8) {
+        v = WinRd(p, Window, 0x01f8031c); // WLAON_QFPROM_PWR_CTRL_REG
+        PREP_LOG(L"Qfprom", v);
+        if (v != MAXULONG)
+            WinWr(p, Window, 0x01f8031c, v & ~4UL);
+    }
+    if (Prep & 4) {
+        Wr(p, 0x260, 0); Wr(p, 0x268, 0); Wr(p, 0x294, 0); Wr(p, 0x29c, 0); // BHIe TX/RX doorbell + status
+    }
+    if (Prep & 1) {
+        PREP_LOG(L"Q6Cookie", WinRd(p, Window, 0x01f80500));
+        PREP_LOG(L"WarmEntry", WinRd(p, Window, 0x1f80504));
+        KeDelayExecutionThread(KernelMode, FALSE, &d10);
+        WinWr(p, Window, 0x1f80504, 0);
+        KeDelayExecutionThread(KernelMode, FALSE, &d10);
+        PREP_LOG(L"WarmEntryAfter", WinRd(p, Window, 0x1f80504));
+        PREP_LOG(L"ResetCause", WinRd(p, Window, 0x01f8060c));
+    }
+#undef PREP_LOG
+    Wr(p, PCIE_WINDOW_SELECT, Window);
+    (void)Rd(p, PCIE_WINDOW_SELECT);
+}
+
+NTSTATUS
+PeachBhiRestart(PEACH_DEVICE *p, ULONG Method, ULONG *WaitMs)
+{
+    ULONG prep = (Method >> 8) & 0xff; // owner 0.18.0.5
+    ULONG stageCount[5] = {0}, lastId = 0, lastCmd = 0, mhiResets = 0; // owner 0.18.0.1/.2
+    PEACH_BHI_CONTEXT *b = &p->Bhi;
+    WDFDEVICE device = WdfWorkItemGetParentObject(b->Work);
+    ULONG window, reset, bars[2], currentBars[2], msi[4];
+    LARGE_INTEGER delay;
+    ULONGLONG start, deadline;
+    PEACH_BHI_REGS r;
+    NTSTATUS status = STATUS_IO_TIMEOUT;
+
+    *WaitMs = 0;
+    Method &= 0xff; // owner 0.18.0.5
+    if (Method < 1 || Method > 2 || b->RestartAttempted || !b->Submitted ||
+        !b->Terminal || !b->Common || !p->Mhi || PeachMhiStopped(p))
+        return STATUS_DEVICE_NOT_READY;
+    b->RestartAttempted = TRUE;
+    b->Retained = TRUE;
+    if (!RestartLink(p, TRUE) || !PeachReadConfig(p, 0x10, bars, sizeof(bars))) {
+        b->RestartMmioUnsafe = TRUE;
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+    if (!Capture(p, &r)) {
+        b->RestartMmioUnsafe = TRUE;
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+    RestartDiag(device, L"RstPreEe", r.ExecEnv); // owner 0.18.0.1
+    RestartDiag(device, L"RstPreMhiStatus", r.MhiStatus);
+    RestartDiag(device, L"RstPreMhiCtrl", r.MhiCtrl);
+    if (r.ExecEnv != 2 || (r.MhiStatus & MHI_SYSERR))
+        return PeachBhiLog(device, L"bhi2-before-reset-not-amss", STATUS_DEVICE_NOT_READY);
+    window = Rd(p, PCIE_WINDOW_SELECT);
+    if (window == MAXULONG) {
+        b->RestartMmioUnsafe = TRUE;
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    PeachBhiLog(device, Method == 1 ? L"bhi2-soc-global-reset" : L"bhi2-mhi-soc-reset", STATUS_PENDING);
+    if (PeachMhiStopped(p))
+        return STATUS_CANCELLED;
+    // From here, only the guarded polling below can access the endpoint
+    // until configuration, BAR layout, MSI and fresh PBL are confirmed.
+    b->RestartMmioUnsafe = TRUE;
+    if (prep) // owner 0.18.0.5
+        SwResetPrep(p, device, window, prep, L"RstPrep");
+    start = Now100ns();
+    if (Method == 1) {
+        reset = Rd(p, PCIE_SOC_GLOBAL_RESET);
+        if (reset == MAXULONG || (reset & 1))
+            return STATUS_DEVICE_NOT_READY;
+        Wr(p, PCIE_SOC_GLOBAL_RESET, reset | 1);
+        delay.QuadPart = -100000;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (Flag(&b->HardwareGone) || !RestartLink(p, FALSE) ||
+            !PeachReadConfig(p, 0x10, currentBars, sizeof(currentBars)) ||
+            RtlCompareMemory(bars, currentBars, sizeof(bars)) != sizeof(bars)) {
+            *WaitMs = (ULONG)((Now100ns() - start) / 10000);
+            return PeachBhiLog(device, L"bhi2-link-lost-in-reset", STATUS_DEVICE_NOT_CONNECTED);
+        }
+        // Deassert the reset we own even if a normal stop arrived during the pulse.
+        Wr(p, PCIE_SOC_GLOBAL_RESET, reset);
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    } else {
+        Wr(p, MHI_SOC_RESET_REQ, 1);
+    }
+
+    deadline = start + 50000000ULL;
+    delay.QuadPart = -100000;
+    do {
+        if (Flag(&b->StopRequested) || Flag(&b->HardwareGone)) {
+            status = STATUS_CANCELLED;
+            break;
+        }
+        (void)PeachReadConfig(p, 0, &lastId, sizeof(lastId)); // owner 0.18.0.1 diagnostics
+        (void)PeachReadConfig(p, 4, &lastCmd, sizeof(lastCmd));
+        if (!RestartLink(p, TRUE)) {
+            ++stageCount[0];
+        } else if (!PeachReadConfig(p, 0x10, currentBars, sizeof(currentBars)) ||
+                   RtlCompareMemory(bars, currentBars, sizeof(bars)) != sizeof(bars)) {
+            ++stageCount[1];
+        } else if (!Capture(p, &r)) {
+            ++stageCount[2];
+        } else if (r.ExecEnv == 0 && r.Status == 0 &&
+                   !(r.MhiCtrl & (MHI_RESET | MHI_STATE)) && !(r.MhiStatus & (MHI_SYSERR | MHI_STATE))) {
+            status = STATUS_SUCCESS;
+            break;
+        } else if (r.ExecEnv == 0 && mhiResets < 3 && (r.MhiStatus & (MHI_SYSERR | MHI_STATE))) {
+            // owner 0.18.0.2: Linux mhi_async_power_up: PBL in SYS_ERR -> MHICTRL RESET, wait for it to clear.
+            ULONG i, ctrl = MAXULONG;
+            ++mhiResets;
+            Wr(p, MHI_CTRL, MHI_RESET);
+            for (i = 0; i < 100; ++i) {
+                KeDelayExecutionThread(KernelMode, FALSE, &delay);
+                ctrl = Rd(p, MHI_CTRL);
+                if (ctrl != MAXULONG && !(ctrl & MHI_RESET))
+                    break;
+            }
+            Wr(p, BHI_BASE + BHI_STATUS, 0);
+            RestartDiag(device, L"RstMhiResetCtrl", ctrl);
+            RestartDiag(device, L"RstMhiResetPolls", i);
+            ++stageCount[4];
+        } else {
+            ++stageCount[3];
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    } while (Now100ns() < deadline);
+    *WaitMs = (ULONG)((Now100ns() - start) / 10000);
+    RestartDiag(device, L"RstWaitLinkFail", stageCount[0]); // owner 0.18.0.1
+    RestartDiag(device, L"RstWaitBarFail", stageCount[1]);
+    RestartDiag(device, L"RstWaitCaptureFail", stageCount[2]);
+    RestartDiag(device, L"RstWaitStateFail", stageCount[3]);
+    RestartDiag(device, L"RstMhiResets", mhiResets);
+    RestartDiag(device, L"RstLastPciId", lastId);
+    RestartDiag(device, L"RstLastPciCmd", lastCmd);
+    RestartDiag(device, L"RstLastMhiLen", r.MhiLength);
+    RestartDiag(device, L"RstLastEe", r.ExecEnv);
+    RestartDiag(device, L"RstLastBhiStatus", r.Status);
+    RestartDiag(device, L"RstLastMhiCtrl", r.MhiCtrl);
+    RestartDiag(device, L"RstLastMhiStatus", r.MhiStatus);
+    RestartDiag(device, L"RstLastBhiErr", r.Error);
+    if (!NT_SUCCESS(status))
+        return PeachBhiLog(device, L"bhi2-pbl-wait-failed", status);
+    if (Method == 1) {
+        reset = Rd(p, PCIE_SOC_GLOBAL_RESET);
+        if (reset == MAXULONG || (reset & 1))
+            return PeachBhiLog(device, L"bhi2-reset-deassert-unverified", STATUS_DEVICE_NOT_READY);
+    }
+    if (!PeachReadConfig(p, 0x50, msi, sizeof(msi)) ||
+        msi[0] != p->MsiCapability || msi[1] != p->MsiAddress ||
+        msi[2] != p->MsiData || msi[3] != p->MsiMask)
+        return PeachBhiLog(device, L"bhi2-msi-changed", STATUS_DEVICE_CONFIGURATION_ERROR);
+    if (Flag(&b->StopRequested) || Flag(&b->HardwareGone))
+        return STATUS_CANCELLED;
+    Wr(p, PCIE_WINDOW_SELECT, window);
+    if (Rd(p, PCIE_WINDOW_SELECT) != window)
+        return PeachBhiLog(device, L"bhi2-window-readback", STATUS_DEVICE_CONFIGURATION_ERROR);
+    if (prep) // owner 0.18.0.5: again on fresh PBL, as ath12k_pci_power_up does (ints, vector, dbg)
+        SwResetPrep(p, device, window, prep & 7, L"RstPbl");
+    b->RestartMmioUnsafe = FALSE;
+    PeachMhiReinitialize(p);
+    b->Terminal = FALSE;
+    PeachBhiLog(device, L"bhi2-pbl-confirmed", STATUS_SUCCESS);
+    status = SubmitAndWait(device, TRUE);
+    if (status == STATUS_DEVICE_NOT_CONNECTED)
+        b->RestartMmioUnsafe = TRUE;
+    return status;
 }
 
 static BOOLEAN

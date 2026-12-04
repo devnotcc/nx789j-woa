@@ -109,6 +109,10 @@ Report(WDFDEVICE Device, PCWSTR Phase, NTSTATUS Status, BOOLEAN Firmware)
     LOG_DWORD(Firmware ? L"BhiResult" : L"ProbeStatus", Status);
     RtlInitUnicodeString(&phase, Phase);
     LOG_VALUE(Firmware ? L"BhiPhase" : L"Phase", REG_SZ, phase.Length + sizeof(WCHAR), phase.Buffer);
+    if (Firmware && b->RestartAttempted && !Count(&b->StopRequested)) {
+        LOG_VALUE(L"BhiSecondPhase", REG_SZ, phase.Length + sizeof(WCHAR), phase.Buffer);
+        LOG_DWORD(L"BhiSecondResult", Status);
+    }
     KeQuerySystemTimePrecise(&time);
     if (NT_SUCCESS(error))
         LOG_VALUE(Firmware ? L"BhiReportTime" : L"ReportTime", REG_QWORD, sizeof(time), &time);
@@ -147,7 +151,7 @@ ReadMode(WDFDRIVER Driver)
         status = WdfRegistryQueryULong(key, &name, &mode);
         WdfRegistryClose(key);
     }
-    return NT_SUCCESS(status) && mode >= PeachMsi && mode <= PeachScan ? mode : PeachMemoryOnly;
+    return NT_SUCCESS(status) && mode >= PeachMsi && mode <= PeachLink ? mode : PeachMemoryOnly;
 }
 
 BOOLEAN

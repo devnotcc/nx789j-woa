@@ -87,7 +87,10 @@ struct _PEACH_MHI_CONTEXT {
     WDFKEY Key;
     BOOLEAN Exposed, BhiePublished, Wake, CommandPending;
     BOOLEAN RddmPublished, RddmArmed, UseStockEvents, SkipIpcr, ReadMisc;
-    BOOLEAN TxPending, TxDoorbellPending, RxDoorbellPending;
+    BOOLEAN TxPending, TxDoorbellPending, RxDoorbellPending, SecondBoot;
+    BOOLEAN RingsLive; // owner 0.18.0.3: Events[] built for the current boot (Exposed stays set for cleanup)
+    ULONG ImageSum, VectorSum; // owner 0.18.0.4: staged BHIe image / vector table checksums (kept by Reinitialize)
+    HANDLE Firmware; // owner 0.18.0.6: kept open to restage the BHIe image for the second boot
     ULONG InboxHead, InboxUsed, RxConsumer, RxProducer, TxProducer, TxPendingIndex, TxCompletion;
     ULONG Sequence, CommandIndex, CommandCode, SeenRx, Packets, SampleCount;
     ULONG RddmSequence, RddmStatus, RddmEe, RddmWritten;
@@ -138,7 +141,7 @@ BOOLEAN
 PeachMhiStopped(PEACH_DEVICE *p)
 {
     return InterlockedCompareExchange(&p->Bhi.StopRequested, 0, 0) ||
-           InterlockedCompareExchange(&p->Bhi.HardwareGone, 0, 0);
+           InterlockedCompareExchange(&p->Bhi.HardwareGone, 0, 0) || p->Bhi.RestartMmioUnsafe;
 }
 
 static VOID
@@ -204,6 +207,10 @@ Report(PEACH_MHI_CONTEXT *m, PCWSTR Phase, NTSTATUS Status)
     if (m->SampleCount)
         SaveValue(m, L"MhiSamples", REG_BINARY, m->Samples, m->SampleCount * sizeof(MHI_SAMPLE));
     SaveValue(m, L"MhiPhase", REG_SZ, phase.Buffer, phase.Length + sizeof(WCHAR));
+    if (m->SecondBoot) {
+        SaveValue(m, L"MhiSecondPhase", REG_SZ, phase.Buffer, phase.Length + sizeof(WCHAR));
+        SaveDword(m, L"MhiSecondStatus", (ULONG)Status);
+    }
 }
 
 NTSTATUS
@@ -243,6 +250,8 @@ PeachFreeDma(PEACH_DEVICE *p, PEACH_DMA *dma)
         adapter->DmaOperations->FreeCommonBuffer(adapter, dma->Size, dma->Logical, dma->Va, FALSE);
     RtlZeroMemory(dma, sizeof(*dma));
 }
+
+static VOID ImageSums(PEACH_MHI_CONTEXT *m, ULONG *Image, ULONG *Vector); // owner 0.18.0.4
 
 NTSTATUS
 PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
@@ -330,6 +339,12 @@ PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware)
             }
         }
         ReportRddm(m, NT_SUCCESS(status) ? L"rddm-ready-to-arm" : L"rddm-allocation-failed", status);
+    }
+    if (NT_SUCCESS(status)) {
+        ImageSums(m, &m->ImageSum, &m->VectorSum); // owner 0.18.0.4
+        if (p->Mode >= PeachWmi) // owner 0.18.0.6: the first boot writes into the image segments
+            SaveDword(m, L"MhiFirmwareDupStatus", (ULONG)ZwDuplicateObject(NtCurrentProcess(), Firmware,
+                      NtCurrentProcess(), &m->Firmware, 0, OBJ_KERNEL_HANDLE, DUPLICATE_SAME_ACCESS));
     }
     Report(m, NT_SUCCESS(status) ? L"mhi-image-staged" : L"mhi-stage-image-failed", status);
     return status;
@@ -465,6 +480,7 @@ StartController(PEACH_DEVICE *p)
 
     // From the first context register onward the endpoint may fetch these pages.
     m->Exposed = TRUE;
+    m->RingsLive = TRUE; // owner 0.18.0.3
     KeMemoryBarrier();
     WriteAddress(p, MhiChannelContexts, base);
     WriteAddress(p, MhiEventContexts, base + EventContextOffset);
@@ -684,17 +700,17 @@ WaitForStage(PEACH_DEVICE *p, ULONG Stage, ULONG TimeoutMs)
         if (!NT_SUCCESS(status))
             return status;
         first = FALSE;
-        if (m->Exposed) {
+        if (m->RingsLive) { // owner 0.18.0.3: was Exposed; Events[] are zeroed by PeachMhiReinitialize
             status = DrainEvents(p);
             if (!NT_SUCCESS(status))
                 return status;
         }
-        if (!m->Wake && m->Exposed && ((m->StatusRegister & StateMask) == StateM0 ||
+        if (!m->Wake && m->RingsLive && ((m->StatusRegister & StateMask) == StateM0 ||
                                      (m->StatusRegister & StateMask) == StateM2)) {
             WriteAddress(p, WakeDb, 1);
             m->Wake = TRUE;
         }
-        if (m->Exposed && (m->StatusRegister & StateMask) == StateM1)
+        if (m->RingsLive && (m->StatusRegister & StateMask) == StateM1)
             WriteMmio(p, MhiControl, (m->ControlRegister & ~StateMask) | StateM0);
 
         switch (Stage) {
@@ -739,6 +755,26 @@ WaitForStage(PEACH_DEVICE *p, ULONG Stage, ULONG TimeoutMs)
     }
 }
 
+// owner 0.18.0.4: rotate-xor checksum of the BHIe image segments and vector table.
+static VOID
+ImageSums(PEACH_MHI_CONTEXT *m, ULONG *Image, ULONG *Vector)
+{
+    ULONG i, j, sum = 0;
+    for (i = 0; i < SegmentCount; ++i) {
+        const ULONG *w = m->Segments[i].Va;
+        if (!w)
+            continue;
+        for (j = 0; j < m->Segments[i].Size / sizeof(ULONG); ++j)
+            sum = ((sum << 5) | (sum >> 27)) ^ w[j];
+    }
+    *Image = sum;
+    sum = 0;
+    if (m->Vectors.Va)
+        for (j = 0; j < m->Vectors.Size / sizeof(ULONG); ++j)
+            sum = ((sum << 5) | (sum >> 27)) ^ ((const ULONG *)m->Vectors.Va)[j];
+    *Vector = sum;
+}
+
 static NTSTATUS
 SubmitBhie(PEACH_DEVICE *p)
 {
@@ -751,9 +787,37 @@ SubmitBhie(PEACH_DEVICE *p)
     current = ReadMmio(p, BhieTxStatus);
     if (doorbell == MAXULONG || current == MAXULONG)
         return STATUS_DEVICE_NOT_CONNECTED;
+    if (m->SecondBoot) { // owner 0.18.0.6: 0.18.0.4 proved the segments differ from the file -> SBL ERRCODE 0x303d
+        LARGE_INTEGER offset;
+        IO_STATUS_BLOCK iosb;
+        ULONG i;
+        NTSTATUS rs = m->Firmware ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+        offset.QuadPart = PEACH_SBL_BYTES;
+        for (i = 0; NT_SUCCESS(rs) && i < SegmentCount; ++i) {
+            if (!m->Segments[i].Va)
+                break;
+            rs = ZwReadFile(m->Firmware, NULL, NULL, NULL, &iosb, m->Segments[i].Va, m->Segments[i].Size, &offset, NULL);
+            if (NT_SUCCESS(rs) && iosb.Information != m->Segments[i].Size)
+                rs = STATUS_END_OF_FILE;
+            offset.QuadPart += m->Segments[i].Size;
+        }
+        SaveDword(m, L"MhiRestageStatus", (ULONG)rs);
+        KeMemoryBarrier();
+    }
     m->Sequence = ((doorbell & SequenceMask) + 1) & SequenceMask;
     while (!m->Sequence || m->Sequence == (current & SequenceMask))
         m->Sequence = (m->Sequence + 1) & SequenceMask;
+    { // owner 0.18.0.4
+        ULONG image, vector;
+        ImageSums(m, &image, &vector);
+        SaveDword(m, m->SecondBoot ? L"MhiBhie2Doorbell" : L"MhiBhie1Doorbell", doorbell);
+        SaveDword(m, m->SecondBoot ? L"MhiBhie2Status" : L"MhiBhie1Status", current);
+        SaveDword(m, m->SecondBoot ? L"MhiBhie2Sequence" : L"MhiBhie1Sequence", m->Sequence);
+        SaveDword(m, m->SecondBoot ? L"MhiBhie2ImageSum" : L"MhiBhie1ImageSum", image);
+        SaveDword(m, m->SecondBoot ? L"MhiBhie2VectorSum" : L"MhiBhie1VectorSum", vector);
+        SaveDword(m, L"MhiStagedImageSum", m->ImageSum);
+        SaveDword(m, L"MhiStagedVectorSum", m->VectorSum);
+    }
     m->BhiePublished = TRUE;
     KeMemoryBarrier();
     WriteAddress(p, BhieTxAddress, m->Vectors.Logical.LowPart);
@@ -950,6 +1014,12 @@ PeachMhiCollectRddm(PEACH_DEVICE *p)
                 KeMemoryBarrier();
                 length = DumpLength(m);
                 SaveDword(m, L"MhiRddmCaptureBytes", length);
+                if (p->Mode >= PeachScan) {
+                    // This dump can hold nearby networks' management frames.
+                    phase = L"rddm-kept-in-memory";
+                    status = STATUS_SUCCESS;
+                    break;
+                }
                 ReportRddm(m, L"rddm-write-file", STATUS_SUCCESS);
                 status = WriteDump(p, length);
                 phase = NT_SUCCESS(status) ? L"rddm-saved" : L"rddm-file-failed";
@@ -1204,9 +1274,29 @@ PeachIpcrReceive(PEACH_DEVICE *p, UCHAR *Data, ULONG *Size, ULONGLONG Deadline)
 }
 
 VOID
-PeachMhiRun(WDFDEVICE Device)
+PeachMhiReinitialize(PEACH_DEVICE *p)
 {
-    PEACH_DEVICE *p = PeachGet(Device);
+    PEACH_MHI_CONTEXT *m = p->Mhi;
+    ULONG i;
+    // PBL was verified by the reset owner. Preserve allocations and their
+    // publication flags. Clear only transport state and the old dump area.
+    RtlZeroMemory(m->Events, sizeof(m->Events));
+    RtlZeroMemory(&m->InboxHead, sizeof(*m) - FIELD_OFFSET(PEACH_MHI_CONTEXT, InboxHead));
+    m->Wake = m->CommandPending = m->RddmArmed = FALSE;
+    m->TxPending = m->TxDoorbellPending = m->RxDoorbellPending = FALSE;
+    m->SecondBoot = TRUE;
+    m->RingsLive = FALSE; // owner 0.18.0.3: second boot crashed in DrainEvents (Events[i].Context NULL)
+    RtlZeroMemory(m->Control.Va, m->Control.Size);
+    RtlZeroMemory(m->Rx.Va, m->Rx.Size);
+    RtlZeroMemory(m->Tx.Va, m->Tx.Size);
+    for (i = 0; i < RddmSegments; ++i)
+        RtlZeroMemory(m->Dump[i].Va, m->Dump[i].Size);
+    KeMemoryBarrier();
+}
+
+static NTSTATUS
+BootTransport(PEACH_DEVICE *p, PCWSTR *LastPhase)
+{
     PEACH_MHI_CONTEXT *m = p->Mhi;
     PCWSTR phase;
     NTSTATUS status;
@@ -1288,13 +1378,40 @@ PeachMhiRun(WDFDEVICE Device)
         goto done;
     }
     PostReceive(p);
+    status = STATUS_SUCCESS;
+
+done:
+    *LastPhase = phase;
+    return status;
+}
+
+NTSTATUS
+PeachMhiRestartTransport(PEACH_DEVICE *p)
+{
+    PCWSTR phase;
+    NTSTATUS status = BootTransport(p, &phase);
+    Report(p->Mhi, phase, status);
+    return status;
+}
+
+VOID
+PeachMhiRun(WDFDEVICE Device)
+{
+    PEACH_DEVICE *p = PeachGet(Device);
+    PEACH_MHI_CONTEXT *m = p->Mhi;
+    PCWSTR phase;
+    NTSTATUS status = BootTransport(p, &phase);
+
+    if (!NT_SUCCESS(status) || m->SkipIpcr)
+        goto done;
     if (p->Mode >= PeachWlfw) {
         phase = p->Mode >= PeachWmi ? L"mhi-wmi" : L"mhi-wlfw";
         SaveDword(m, L"MhiIpcrTxConsumedOnStop", FALSE);
         Report(m, phase, STATUS_SUCCESS);
         status = PeachWlfwRun(p, m->Key);
         if (NT_SUCCESS(status))
-            phase = p->Mode == PeachScan ? L"mhi-scan-complete" :
+            phase = p->Mode >= PeachConnect ? L"mhi-connect-complete" :
+                    p->Mode == PeachScan ? L"mhi-scan-complete" :
                     p->Mode == PeachWmi ? L"mhi-wmi-ready" : L"mhi-wlfw-ready";
         SaveDword(m, L"MhiIpcrTxCompletion", m->TxCompletion);
         SaveDword(m, L"MhiIpcrTxOutstanding", m->TxPending);
@@ -1308,6 +1425,8 @@ PeachMhiRun(WDFDEVICE Device)
     }
 
 done:
+    if (m->SecondBoot && status == STATUS_DEVICE_NOT_CONNECTED)
+        p->Bhi.RestartMmioUnsafe = TRUE;
     if (m->Wake && !PeachMhiStopped(p) && ReadMmio(p, MhiBhieOffset) == BhieBase &&
         (ReadMmio(p, MhiStatus) & (StateMask | MhiSystemError)) == StateM0)
         WriteAddress(p, WakeDb, 0);
@@ -1354,6 +1473,8 @@ PeachMhiCleanup(PEACH_DEVICE *p)
     }
     if (m->Inbox)
         ExFreePoolWithTag(m->Inbox, 'niPN');
+    if (m->Firmware) // owner 0.18.0.6
+        ZwClose(m->Firmware);
     if (m->RddmPublished) {
         p->Bhi.Retained = TRUE;
     } else {

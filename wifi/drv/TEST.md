@@ -36,7 +36,7 @@ if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters') {
 pnputil /add-driver .\package\nxpeach.inf /install
 ```
 
-The expected public certificate SHA-1 thumbprint is `D26B8FAA9A354F93EE1273964E4D21ECB6747072`. Note the published `oemNN.inf` and verify that the installed driver is version `0.13.0.0`. The INF retains one native PCI MSI and the historical `LineGsiv=1` setting. The driver leaves the resource requirements intact. It binds only the PCI function.
+The expected public certificate SHA-1 thumbprint is `D26B8FAA9A354F93EE1273964E4D21ECB6747072`. Note the installed `oemNN.inf` and verify that the driver is version `0.15.0.0`. The INF retains one native PCI MSI and the historical `LineGsiv=1` setting. The driver leaves the resource requirements intact. It binds only the PCI function.
 
 ## Arm the current platform
 
@@ -397,7 +397,7 @@ reg add $key /v BhiArm /t REG_DWORD /d 1 /f
 
 ## Round 11 result (0.11.0.0, phone, 2026-12-01 17:17)
 `m10_arm.ps1 -Mode 7`: SERVICE_READY, SERVICE_READY_EXT, SERVICE_READY_EXT2, DP common + pdev (REO/WBM/TCL) setup,
-WMI_INIT (no host memory requests), **WMI READY, init status 0, MAC 00:03:7f:12:31:7c**, `WmiPhase=wmi-ready`,
+WMI_INIT (no host memory requests), **WMI READY, init status 0, MAC 00:03:7f:xx:xx:xx**, `WmiPhase=wmi-ready`,
 2 PHYs, 2 HW modes, 10 events, firmware healthy (MHISTATUS 0x201, no RDDM). Interpretation: control plane complete.
 
 ## Round 12 first STA scan
@@ -446,3 +446,251 @@ channels **completed** (`ScanPhase=scan-complete`, terminal event 2, reason 0), 
 (BSSID, SSID, channel, RSSI -29..-84 dBm, WPA/WPA2/WPA3 flags parsed correctly), vdev deleted, firmware healthy
 (MHISTATUS 0x201, no RDDM). All BSS were on 2.4 GHz (2427-2457 MHz); none on 5 GHz although 5 GHz channels were
 scanned (last 5885 MHz). Only 6 frames total: check RX buffer replenish / ring reuse before blaming 5 GHz.
+
+## Round 14 mode 8 5 GHz and RX reuse test
+
+Use the local 0.14.0.0 package and the same mode-8 settings and firmware assets. Leave `ScanCountry` unset for the first run, leave `HttMgmtMirror` absent or at 1, and leave `ScanRepeat` absent or at 1. For a known dual-band comparison, verify the 5 GHz AP is on a channel the firmware permits. The scan uses 50 ms active and 110 ms passive dwell with two wildcard probes on each eligible active channel. DFS, no-IR, indoor-only and world-domain channels retain the existing passive policy.
+
+| Observe | Good run or interpretation |
+|---|---|
+| `ScanPhase=scan-complete`, `ScanNtStatus=0`, `ScanCompleted=1` | STARTED and COMPLETED matched the request, and the vdev was deleted. Compare the planned active/passive channel counts with `ScanForeignByBand`. At least one permitted active 5 GHz channel and one 5 GHz visit are needed to test active discovery. |
+| `ScanBssByBand` has 2.4 and 5 GHz entries | Check `ScanAcceptedByBand` for the WMI and DMA contribution. Inspect `ScanList` locally in the registry to confirm the expected AP. Keep identities out of files and shared captures. |
+| `HttRxStats` | Expect 4,095 initial data buffers and 2,046 monitor buffers. A rising returned/reposted pair confirms ownership came back. A rising taken count by itself means the firmware advanced the supply tail. A rising monitor-reposted count requires a valid DMA DONE tag. |
+| No 5 GHz entries after 5 GHz visits | Compare WMI and DMA by band with the refill-empty transitions, destination almost-full polls, link rejections, unmatched completions and monitor waits. A fresh comparison with `HttMgmtMirror=0` isolates the management filter change. |
+| Stability pass | Set DWORD `ScanRepeat=2` to 4. Expect that many completions with consecutive scan IDs and one vdev teardown. The BSS table is deduplicated across the sequence, and counters are cumulative over the sequence. |
+
+`Collect-Peach.ps1` exports counts and channel metadata. The per-AP registry values `ScanList` and `ScanBss` stay out of capture files. Mode 8 still registers RDDM buffers and reports dump metadata. Firmware dump bytes remain in memory in this mode. The `0x1d011` diagnostic stream contributes counts and byte totals to the scan report without preserving payloads.
+
+## Round 15 RXDMA management and 5 GHz isolation
+
+Use the 0.15.0.0 package with mode 8 and the same working assets. Each comparison uses a fresh owner-controlled run. Clear any prior explicit `HttMgmtMirror=1` for the default pass.
+
+| Pass | DWORD settings | Compare in `scan.txt` |
+|---|---|---|
+| WMI baseline | `HttMgmtMirror=0`, `ScanBand=0`, `ScanRepeat=1` | On the round-14 US plan, expect 11/10 active 2.4/5 GHz channels and 0/18 passive. Check per-band visits, WMI counts and BSS counts. The default uses the WMI path because it is the one hardware has delivered through so far. |
+| DMA path | `HttMgmtMirror=1`, `ScanBand=0`, `ScanRepeat=2` | Compare ring 186 returned, management and delivered totals with its TLV and RXDMA push/error counters. `source blocked` flags a completion status that prevents delivery. Missing descriptor, incomplete, integrity, missing header and missing body have separate counts. REO, WBM and both monitor status rings have their own rows. |
+| 5 GHz only | `ScanBand=5`, `ScanRepeat=1`, first with `HttMgmtMirror=0` | Expect no 2.4 GHz visits. Eligible active channels get two broadcast wildcard probes and an explicit OFDM-only Supported Rates IE. DFS and other passive restrictions still apply. Compare 5 GHz WMI and BSS counts with the new channel survey rows. Repeat with mirroring enabled if the DMA path yields usable frames. |
+
+Firmware survey RX/TX counts are raw channel samples. A nonzero TX sample indicates channel activity and cannot identify the transmitted frame type. Missing survey rows leave transmit activity unknown. DMA RSSI is an estimate based on a −95 dBm noise floor and `-128` denotes unavailable signal. A missing DMA frequency can use the current matched foreign-channel interval. The report counts inferred and unavailable frequencies separately. Check AP identities locally in the registry and keep SSIDs, BSSIDs, and frames out of files.
+
+## Owner 0.15.0.1 (local review, not yet on the phone)
+Channel list vs ath12k `ath12k_wmi_send_scan_chan_list_cmd` / `reg.c`: `reg_info_2` carried only ANT_MAX, so
+**MAX_TX_PWR (bits 15:8) was 0 on every channel** (ath12k writes maxregpower there): probes may never have been
+transmitted, which fits "a few 2.4 GHz beacons only". Also added WMI_CHAN_INFO_ALLOW_HE (bit 17), set by ath12k on every
+channel. Start-scan TLV offsets, scan flags (0x1/0x2/0x8/0x10/0x20/0x10000), dwell/rest/probe-delay values and channel
+mode/passive/DFS bits checked against ath12k: match. Backup `peach_scan.c.r15`.
+First phone run: 0.15.0.1, mode 8, defaults (HttMgmtMirror 0); then `ScanBand=5`; then `HttMgmtMirror=1`.
+
+## Round 16 — diagnostic and antenna comparisons
+
+The package INF is version 0.16.0.0. The baseline is ImsiMode=8, HttMgmtMirror=0, ScanSetAntenna=0. Use the same country, board file, repeat count, position and hardware mode throughout each comparison. Owner-side observations can be reported using only counts and firmware message IDs.
+
+1. Start with the baseline. Capture ScanPhase, status, ScanDiagEvents/Bytes, ScanDiagDecoded, ScanDiagKnown, ScanDiagMalformed, ScanDiagOverwritten and ScanDiagText (REG_MULTI_SZ). Check for channel-list, regulatory, probe-generation, calibration and scan-TPC entries. In scan-tpc (ID 2277) the arguments are scan MHz, two scan powers, home MHz and two home powers. ID 26202 carries scan-handler ID and 5/2 GHz frequencies on probe generation failure. A dictionary match records a firmware observation. Correlate it with the band-specific run before attributing the failure.
+2. Repeat with ScanBand=5. Record foreign channel visits, WMI and DP frames by band and number of survey samples. If decoded stays zero while diagnostic bytes increase, report malformed count and firmware build. An empty diagnostic ring gives no evidence about RF state.
+3. Hold ScanBand=5 and enable ScanSetAntenna=1. ScanAntennaSent=2 means both pdev commands were submitted. ScanPhase=scan-antenna with a failure indicates a missing mode acknowledgement, incompatible advertised masks or submission failure. Compare 5 GHz counts before and after. Reset the switch to 0 for the mirror comparison.
+4. With HttMgmtMirror=1 compare ring 186 returned/delivered, per-ring NoDescriptor, Incomplete, Integrity, NoHeader, NoBody, SourceBlocked and frame type counts. HttRxLinkLayout is four little-endian DWORDs counting eligible raw singles, plausible management headers, FCS mismatches and delivered raw frames. RXDMA push 1 is a route count. If the new raw-delivery count is zero, the first nonzero rejection counter and the TLV tag histogram narrow the next investigation. Compare bands with mirror off and on separately.
+
+Host checks used the synthetic scan and RX fixtures in build. They exercise mixed v1/v2 DIAG, bounded arguments, malformed lengths, legacy dbglog module extraction, opt-in antenna programming, QCC2072 descriptor offsets, raw link offsets, valid/invalid FCS, fragmented/out-of-bounds returns and buffer reuse. No round-16 device observation is available.
+
+## Owner 0.16.0.3-0.16.0.6 (2026-12-02 19:35-20:05), mode 8, DBS, mirror 0
+- Firmware log decoded with `wifi/fw/peach/Data20.msc` (scratch decoder; captures private in `live/wifi_mode8/diag16e/17*`).
+- `ScanCountry=0x5355` ("US"): firmware `REGDB set init country cc_type=0 cc_value=5355`, RegDmn 234. Still 0 x 5 GHz
+  (8-13 WMI frames, 5-8 BSS, all 2.4 GHz). `CTL_ENGINE: Rule NOT FOUND ... regDmn = 0` unchanged.
+- 0.16.0.5 `ScanDiagStart=N` windows (8290 records per scan): 5 GHz dwells (5200/5560/5805) tune, calibrate and set
+  TX power normally; CCA `txFrameUsec` rises per probe, `rxFrameUsec` does not move: 5 GHz RX is deaf, TX works.
+- `MgmtSeen == FramesByBand` total: no host-side drop; the firmware never sends a 5 GHz MGMT_RX.
+- 0.16.0.6 adds `QmiHostCapMlo` (default 0): cnss2 PEACH host-cap MLO TLVs 0x21-0x26 (1 chip, 2 local links). Built,
+  NOT yet tested (phone went offline before deploy).
+
+## Owner 0.16.0.6 (2026-12-03 01:21-01:24), mode 8, DBS, mirror 0, country US
+| Run | MGMT_RX | BSS | 5 GHz |
+|---|---|---|---|
+| `QmiHostCapMlo=0` | 8 | 6 | 0 |
+| `QmiHostCapMlo=1` (host cap TLVs 0x21-0x26: mlo_capable, chip 0, group 0, 32 peers, 1 chip, 2 local links id 0/1) | 8 | 6 | 0 |
+Firmware accepts the MLO host cap (`QmiEffectiveHostCapMlo=1`, WMI ready, scan-complete), but the log is unchanged:
+`WLAN_COEX_CXC_TLV: ... WMAC1_DIS:1`, `CTL_ENGINE: Rule NOT FOUND ... regDmn = 0`, UWB coex Error(0x80). MLO host cap is not the gate.
+
+## Round 17 — one variable per run
+
+Start every comparison from 0.17.0.0, ImsiMode=8, HttMgmtMirror=0, identical location, band/channel set, scan repeat, country policy and BDF. Delete the previous optional value before the next row. All new experiments default to disabled. Keep QmiHostCapMlo=0 for this matrix.
+
+| Run | Only setting changed (DWORD) | Compare with baseline |
+|---|---|---|
+| Baseline | None | QmiTargetBoardId, QmiBoardId, QmiBoardAssetId, QmiHostBdfDataPresent and flags. Capture band frame counts, CTL/Board_ID, CCA deltas during 5 GHz dwells, coex WMAC state, survey and health. |
+| Board file ID | QmiBoardIdOverride=6 | Requests ELF file_id=6 with the same bdwlan.eff bytes and original REGDB file_id. Check QmiBoardResult/Error, flags, firmware Board_ID and CTL messages. |
+| Antenna query/switch | QmiAntennaSwitch=1 | Check QmiAntennaSwitchStatus/Result/Error and optional QmiAntennaReported. A reply is an antenna selection, not an authorized grant. |
+| Antenna grant | QmiAntennaGrant=verified nonzero platform grant bitmap | Only run with a bitmap established for the current platform/coexistence ownership. Check QmiAntennaGrantStatus/Result/Error, WMAC state and CCA. Zero is disabled. Neither test sends a modem COEX service request. |
+| AUX feature advertisement | QmiHostCapAux=1 | Adds bit 2 to existing HOST_CAP 0x27. Check effective option, QmiHostCapResult/Error and QmiAuxStatus. |
+| BT coexistence policy | WmiCoexBtcMode=verified stock mode (0 TDD, 1 FDD, 2 hybrid) | Check WmiCoexBtcModeSent and Status; these report submission, not firmware acceptance. Compare coex log and 5 GHz reception. Remove the value to restore default. |
+| Optional BDF asset | QmiBoardAssetOverride=6, only if bdwlan.e06 is independently confirmed for this handset | Check QmiBoardPath and QmiBoardAssetId; QmiBoardId must remain at the target value. Use the already-staged firmware directory. Skip this row if provenance is unknown. |
+
+Use the same ScanDiagStart window for paired comparisons. ScanDiagText keeps the owner's first-400-per-bank/window and noise rules. Data20.msc IDs 1697, 17339/17340, 21128/21156/21354, 23627/23628 and 30474 expose the relevant scalar data. Unknown messages remain metadata-only to keep network identifiers out of diagnostics. Registry response codes and phase identify a rejected antenna request before WLAN ON. Restore all changed settings after the comparisons.
+
+The WLFW mock verified default traffic, independent board/REGDB IDs, host BDF flags, AUX feature encoding, and successful and rejected antenna transactions. The scan mock exercised BTC wire format and diagnostic filtering. The HTT RX mock also passed. No phone-side observation of 0.17.0.0 is available.
+
+## Owner 0.17.0.0 / 0.17.0.1 results (2026-12-03 01:57-02:14), mode 8, DBS, mirror 0, country US
+| Run | Frames | 5 GHz | Notes |
+|---|---|---|---|
+| base | 9 | 0 | firmware board id 0xff |
+| QmiBoardIdOverride=6 | 14 | 0 | accepted |
+| QmiAntennaSwitch=1 | - | - | fw result 1 error 0x5e (not supported), WLFW stops |
+| QmiHostCapAux=1 | 8 | 0 | |
+| WmiCoexBtcMode=0/1/2 | 10/13/11 | 0 | |
+| QmiBoardAssetOverride=6 (bdwlan.e06) | 13 | 0 | |
+| QmiColdBootCal=2 | - | - | CAL accepted, CAL_DONE 0x3e after 8377 ms (Android 8392 ms); mission WLAN_MODE rejected |
+| QmiColdBootCal=1 | - | - | CAL ok (8374 ms), OFF ok, WLAN_INI unanswered (0xC000010D) |
+Next: in-driver chip restart after calibration (BRIEF18).
+
+## Round 18 — cold calibration and in-driver restart
+
+Use the signed 0.18.0.0 package. Each row starts from a normal owner-controlled fresh boot with ImsiMode=8, QmiCalIndications=1 and the same firmware, country, BDF and scan settings. Leave the round-17 antenna/coexistence experiments disabled while comparing reset methods.
+
+| Run | QmiColdBootCal | QmiRestartMethod | Check |
+|---|---:|---:|---|
+| Baseline | 0 | absent | Single boot, HOST_CAP cal_done=0, QmiCalReused=0, scan behavior comparable to 0.17. |
+| Endpoint global reset | 4 | 1 | CAL, CAL_DONE, OFF success, then fresh PBL after the pulse, BHI/BHIe and 2nd IPCR. |
+| MHI SoC reset | 4 | 2 | Same milestones using MHI SOC_RESET_REQ. Compare PBL time, reset/BHI result and second MHI phase. |
+
+For a successful restart, require QmiCalModeStatus/QmiCalWaitStatus/QmiCalOffStatus=0, QmiCalDoneCount>0, the requested QmiEffectiveRestartMethod, QmiRestartPblWaitMs, and successful QmiRestartBhiStatus, QmiRestartMhiStatus and QmiRestartWlfwStatus. BhiSecondPhase, MhiSecondPhase and QmiSecondPhase identify progress. QmiSecondMessageStart marks the start of second-pass traffic in the QMI log. Check QmiHostCalDone=1 and QmiCalReused=1. Compare first and second plans using QmiCalFirstMemCount/QmiCalFirstMemPlan and QmiSecondMemCount/QmiSecondMemPlan. Each complete plan consists of 12-byte little-endian rows with type, size and address; each type/size/address tuple should be present on both. Use QmiSecondMemStatus to distinguish a rejected plan or response.
+
+Then require QmiSecondMissionStatus=0, QmiSecondWmiStatus=0 and scan-complete. Compare per-band WMI frame counts, 5 GHz CCA receive-time deltas, WMAC state, and PKDET/calibration diagnostic counters. Export counts and identity-free diagnostics only. QmiCalReused confirms the accepted QMI memory response, independent of the later WMI and RF result.
+
+A precondition failure, reset timeout, changed PCI configuration, or memory mismatch should end the run without entering mission mode. Retain the latest phase/status and the plan counts. There is no second reset attempt. On a verified transport and a natural firmware crash, the existing RDDM handling remains available.
+
+Host checks passed for the WLFW sequence with a simulated restart, direct retained memory, deferred replay, retained contents, mismatched second request, and reset timeout. The scan and HTT RX mocks also passed. Endpoint reset MMIO behavior and RF results require handset validation.
+
+## Owner 0.18.0.0-0.18.0.2 (2026-12-03 02:27-02:45): cold-boot cal + in-driver restart
+- `QmiColdBootCal=4` CAL ok (CAL_DONE ~8.38 s), OFF ok, then restart:
+  - `QmiRestartMethod=2` (MHI SOC_RESET_REQ): endpoint goes to **EE 3 (RDDM), MHISTATUS 0xff05 (SYS_ERR)**: firmware treats it as a crash.
+  - `QmiRestartMethod=1` (PCIE_SOC_GLOBAL_RESET pulse): link/BARs survive, endpoint reaches **EE 0 (PBL)** but
+    MHISTATUS 0xff04 (state SYS_ERR + SYSERR bit), MHICTRL still 0x200 (host M0 left over), BHI STATUS garbage,
+    BHI ERR 0xcafecace -> the strict PBL check never passes (315 polls, 5 s).
+- 0.18.0.1 adds `Rst*` diagnostics (`peach_bhi.c`, backup `.r18`). 0.18.0.2 adds, as Linux `mhi_async_power_up`
+  does, MHICTRL=RESET + wait when PBL shows SYS_ERR. **The first 0.18.0.2 run hung the phone** (no ssh/ping after
+  the run; needs a manual power-cycle). Suspect the MHICTRL write right after the global reset (or reset timing).
+
+## Owner 0.18.0.3-0.18.0.5 (2026-12-03): the "hang" was a bugcheck; second boot reaches SBL
+- The 0.18.0.2 run did not hang: minidump `120326-4468-01.dmp` = bugcheck 0x1E (C0000005 reading 0x1c) at
+  `nxpeach+0xa330` = `DrainEvents+0x9c`, stack `PeachMhiRestartTransport -> BootTransport -> WaitForStage -> Sample ->
+  DrainEvents`. The phone then hung on the reboot after the crash. (The phone has no RTC: event times are wrong until NTP.)
+  `PeachMhiReinitialize` zeroed `Events[]` (ring Context pointers) while `Exposed` stayed TRUE, so the first sweep
+  dereferenced `NULL->Read.Low` (+0x1c). The MHICTRL reset itself WORKED: `RstMhiResets=1`, then clean PBL
+  (EE 0, BHI status 0, MHI 0) and the second SBL BHI load succeeded (`BhiSecondPhase=bhi-success`).
+- 0.18.0.3: `RingsLive` flag (set when StartController builds Events[], cleared by Reinitialize) gates drain/wake;
+  restart milestones flushed with ZwFlushKey. Result (`QmiColdBootCal=4 QmiRestartMethod=1`): no crash; second boot
+  READY -> M0 -> SBL (EE 1) OK, then BHIe (AMSS) never completes (10 s, `QmiRestartMhiStatus=0xC00000B5`). End snapshot:
+  EE 1 (SBL), **BHI ERRCODE 0x303d** (first boot: 0), BHIe TX status 0x0fffffff.
+- 0.18.0.4: BHIe image/vector checksums at staging and at each submit (`MhiStagedImageSum`, `MhiBhie1/2ImageSum`,
+  `...VectorSum`, `...Doorbell/Status/Sequence`).
+- 0.18.0.5: `QmiRestartPrep` bitmask = the ath12k_pci_sw_reset steps we skipped (WCN7850 offsets via window 0x3278):
+  1 = Q6 cookie / `WLAON_WARM_SW_ENTRY`:=0 / read-clear `SOC_RESET_CAUSE`, 2 = `PCIE_INT_ALL_CLEAR`, 4 = BHIe vector
+  doorbell/status := 0, 8 = QFPROM VDD4BLOW off. Applied before the global reset, and (bits 1-4) again on fresh PBL.
+  Values logged as `RstPrep*` / `RstPbl*`.
+- 0.18.0.4 result: `MhiStagedImageSum` = `MhiBhie1ImageSum` (first submit) but `MhiBhie2ImageSum` differs; vector sum
+  unchanged. **The first boot writes into the host BHIe image segments**, so the second BHIe hands SBL a modified AMSS
+  image -> ERRCODE 0x303d. (BHIe doorbell/status read 0 before both submits; sequence 1 both times.)
+- 0.18.0.6: the firmware file handle is duplicated at staging (`MhiFirmwareDupStatus`) and the segments are re-read
+  from the file before the second-boot BHIe submit (`MhiRestageStatus`), always on in mode >= 7.
+- **0.18.0.6 result (g6): full Android cold-boot calibration flow works on Windows.** CAL (CAL_DONE 8.4 s) -> OFF ->
+  global reset (MHICTRL reset, PBL in 59 ms) -> BHI -> BHIe with restaged image -> SBL -> AMSS -> WLFW second boot with
+  HOST_CAP cal_done=1 and the retained fw memory (`QmiCalReused=1`, `QmiHostCalDone=1`, 3 segments both times) -> WLAN_ON
+  -> WMI -> scan-complete. **5 GHz still 0** (10 frames, all 2.4 GHz). The second-boot firmware log still says
+  `pkdet_enable :: cal data failed sanity`, so cold-boot calibration is not the 5 GHz fix (keep it as Android parity).
+- 0.18.0.7: `TlmmWcnMux` (bit0 GPIO18 -> func 1 `wcn_sw_ctrl`, bit1 GPIO19 -> func 1 `wcn_sw`, as the Android cnss
+  pinctrl does; under Windows both read CFG 0x1 = GPIO input). Applied at the start of the BHI worker, CFG logged
+  `TlmmGpio18/19Before/After`.
+
+## Round 19 — mode 9 station validation
+
+Use the signed 0.19.0.0 ARM64 package and the existing owner-controlled fresh boot and arm flow. Before the run, verify the existing REG_BINARY StaSsid and StaPmk values at HKLM\SOFTWARE\nxpeach by type and length only. Set ImsiMode=9 and keep HttMgmtMirror=0. Leave QmiColdBootCal and QmiRestartMethod absent for the calibrated defaults. Use an owned 2.4 GHz WPA2-PSK/CCMP AP or an eligible WPA2/WPA3 transition BSS. ConnectHoldSeconds is a driver Parameters DWORD, defaults to 30 and is bounded to 120. A zero value requests teardown after the DHCP transmit check.
+
+| Registry value | Interpretation |
+|---|---|
+| ConnectPhase, ConnectStatus | Furthest station step and NTSTATUS. The phases identify credential read, scan selection, vdev and peer, auth/assoc, WMI peer assoc/up, M1–M4, key completion, authorize, DHCP, hold and cleanup. Scan and WLFW have their own phase/status if they failed first. |
+| ConnectChannel, ConnectRssi | Selected center frequency in MHz and signed dBm stored in a DWORD. |
+| ConnectVdevStartStatus, ConnectMgmtTxStatus | Firmware response statuses for the vdev start and last observed management TX. |
+| ConnectAuthStatus, ConnectAssocStatus, ConnectAid | 802.11 response codes and AID. 0xffffffff means a response was missing for the status fields. |
+| Connect4WayStep | Last completed exchange step. 1 accepted M1, 2 transmitted M2, 3 authenticated M3 and GTK, 4 completed M4 transmission. |
+| ConnectKeysInstalled, ConnectKeyStatus | Count of successful firmware completions, expected 2, and most recent firmware key status. |
+| ConnectEapolRx, ConnectEapolTx | Valid framed EAPOL-Key packets delivered to the station and completed EAPOL transmissions. |
+| ConnectDhcpOffer, ConnectDhcpAck | Matching replies for the DISCOVER transaction. OFFER is the expected successful network-side observation. There is no DHCP REQUEST in this round. |
+| ConnectBeacons, ConnectDataRx, ConnectBeaconMiss, ConnectDeauthReason | Received counts and the last disconnect reason. The reason is from a matching over-air management frame or peer-kick event; use ConnectFwEvents to identify firmware event context. |
+| ConnectFwEvents, ConnectFwEventCount | Bounded list of relevant WMI event IDs and its valid length. No event payload. |
+| ConnectCleanupStopped, ConnectCleanupPeerDeleted, ConnectCleanupDeleted | Firmware acknowledgements for the teardown milestones. ConnectTxDmaPinned and ConnectReoDmaPinned describe DMA retention. |
+
+Validate mode 8 first if the calibrated defaults have not been tested with this build. Run one mode-9 attempt with correct credentials and one on the same lab AP with an intentionally different synthetic PMK. The latter must stop before key install/authorize and DHCP. For a stalled M1 use the existing REO per-ring counters to determine whether the driver received any data MSDUs. For M2/M4 timeout use ConnectEapolTx and the last phase. For a firmware crash retain the prior phase and the usual crash status, without exporting network identities or keys.
+
+For the optional regulatory experiment use mode 8 in a separate run. Set WmiRegDomainReplay=1 only with the verified stock WmiRegDomain2G, WmiRegDomain5G, WmiCtl2G and WmiCtl5G DWORDs for the active domain/BDF. No tuple is supplied by the driver. Compare WmiRegDomainReplaySent/Status, Data20 CTL complaints and 5 GHz CCA/RX. Submission is not firmware acknowledgement. Leave the switch absent for normal runs.
+
+Host fixtures exercised WLFW calibration and restart, anonymous scan output, regulatory command packing, QCC2072 RX, TCL0/WBM completion, WPA2 candidate selection, PRF-384 with an independent reference, RFC 3394 integrity, authenticated GTK selection and EAPOL bounds. The kernel CNG import, firmware command acceptance, over-air WPA2 exchange and DHCP have yet to be verified on the handset.
+
+## Owner 0.19.0.1-0.19.0.5 (2026-12-04), mode 9 on the phone
+- 0.19.0.1: VDEV_START_RESP from this firmware has requestor_id 0; status taken from offset 12 when word 8 is 0.
+- 0.19.0.2: HTT RX filter word 5 lacked FP/MD/MO UCAST data (bits 19/22/25) -> no unicast data (EAPOL) on REO.
+- 0.19.0.3: STA vdev decap = Ethernet II (decap field 2); such MSDUs are delivered as Ethernet to the STA code.
+  Result: auth OK, assoc OK (AID), peer assoc, vdev up, **M1 received and accepted** (Connect4WayStep 1).
+- 0.19.0.4: raw WBM2SW0 TX completions saved as `DpTxLast` (8 words each). M2 completion: release source 3 (FW),
+  HTT status (bits 13..16) 0 = OK, CC_DONE set. The parser accepted only TQM (source 0) -> false 0xC0000185.
+- 0.19.0.5: FW-release completions with HTT status 0 count as success; TCL bank encrypt type now OPEN (7) for EAPOL
+  (field 0 was WEP-40) and CCMP-128 (6) for data after key install (encrypt type in bits 8..11 of the vdev argument).
+- 0.19.0.6/7: DHCP DISCOVER retries (every 3 s) with options 61/55; RX histogram `ConnectRxHist` (arp, ipv4, ipv6,
+  to-our-MAC, udp-src-67, group-addressed). 0.19.0.7: even tries clear the BROADCAST flag -> **first DHCP OFFER**.
+  Group-addressed RX = 0 (broadcast/multicast never reach the STA code).
+- 0.19.0.8: tried key_flags 1/2 -> pairwise install never acked (timeout). Correct is ath12k PAIRWISE 0 / GROUP 1.
+- 0.19.0.9: DHCP REQUEST (opts 50/54, unicast reply) -> **DHCP ACK, private address**. Full chain works on 2.4 GHz.
+  Group frames land in the RX WBM release (error) ring: 8 seen, 0 delivered.
+- 0.19.0.10: raw RX WBM release descriptors saved as `DpWbmLast` (to read the REO/RXDMA error code of group frames).
+- 0.19.0.10: WBM RX descriptors of group frames: info0 0x0001100a = REO release, REO error 0 (QUEUE_DESC_ADDR_ZERO /
+  "null queue"; ath12k delivers these). The deliver test read `desc[4]` bit 2, but in the WBM release layout desc[4]
+  is peer metadata; MSDU info (continuation bit 2) is desc[5].
+- 0.19.0.11: use desc[5] -> **group-addressed RX works** (ARP broadcasts, multicast; WBM 8/8 delivered). DHCP lease
+  completes. Layer 2 on 2.4 GHz WPA2-PSK is functionally complete in the mode-9 harness.
+
+## Owner 0.20.0.0 (2026-12-04): mode 10 "link" + nxwlan NDIS miniport
+- 120 s hold on 0.19.0.11: 1176 beacons, 115 data RX, no beacon miss/deauth, DHCP lease, clean cleanup.
+- Mode 10 (`ImsiMode=10`, armed like mode 9 via `m10_arm.ps1 -Mode 10`): same bring-up/scan/connect/WPA2, then
+  `LinkHold` instead of DHCP: serves Ethernet frames to `wifi/nxwlan` (NDIS 6.30 virtual Ethernet miniport,
+  `root\nxwlan`, adapter "NX Wi-Fi", metric pinned 500 so USB RNDIS + Tailscale keep the default route) through
+  `\Callback\NxPeachLink` (`wifi/nxlink.h`). TX: 128-slot queue, drained by the poll thread with CCMP (bank encrypt
+  6). RX: all group-addressed frames once the port is open. GTK rekey (group msg 1/2 -> 2/2 + install). 1 ms timer
+  resolution while linked. Own MAC published as `HKLM\SOFTWARE\nxpeach\StaMac` for the miniport (read at Initialize).
+- Registry: `ConnectPhase` link-up / link-stopped / link-lost, `LinkStats` (txq, txdrop, txsent, txfail, rxdeliv,
+  rxnomini, hello, announce, bound, eapolrx, rekey), `LinkRekeyOk/Fail`, every 10 s.
+- Tools: `tools/win/linkrun.sh` (reboot, arm 10, watch), `wlanstat.ps1` (adapter state, no full addresses).
+
+## Owner 0.20.0.1-0.20.0.8 (2026-12-04): mode 10 MAC agreement
+- Symptom: nxwlan "NX Wi-Fi" comes Up at 54 Mbps, Windows DHCP/ARP leave the queue, the firmware drops them (HTT
+  status 2 = TTL) and the AP deauths with reason 1 after ~80 beacons. The driver's own DISCOVER (vdev MAC) works
+  before and after. Diagnostics: `LinkTxLog` (first 48 TX: type/proto/port/len/status/info0/w3), `LinkTxFilter`
+  bits (1 drop non-bcast group, 2 drop IPv6, 4 own DISCOVER first, 0x100 own DISCOVER at +10/+20 s, 0x10000 zero
+  DHCP UDP checksum), `LinkSaMismatch` / `LinkSaMismatchByte` (TX frames whose SA != vdev MAC).
+- Cause: every Windows frame's SA differed from the vdev MAC in byte 0 (xor 0x02). nxwlan read its MAC from
+  `HKLM\SOFTWARE\nxpeach\StaMac` at Initialize, which at boot runs before the SOFTWARE hive is available, so it fell
+  back to the locally administered placeholder. A manual adapter disable/enable made them agree (0.20.0.7 also
+  made nxpeach load StaMac for the vdev).
+- 0.20.0.8 + nxwlan 0.1.0.1: nxwlan reads `Services\nxpeach\Parameters\LinkAdapterMac` (SYSTEM hive) first, then
+  Parameters\StaMac, then SOFTWARE\StaMac, then the placeholder, and always publishes the result as
+  `LinkAdapterMac` (+ `LinkAdapterMacSource` 0..3). nxpeach mode 10 creates its vdev with `LinkAdapterMac`
+  (`LinkMacFromRegistry=2`), so both sides always agree, whichever MAC that is.
+- Deploy nxwlan: `tools/win/nxwdeploy.sh` (devcon update root\nxwlan).
+- Result (link12, 0.20.0.8): `LinkSaMismatch=0`, Windows DHCP lease over "NX Wi-Fi", gateway ping 0 % loss 2 ms,
+  internet ping 20 ms, HTTP 200. **First Windows internet over the native Wi-Fi.** Throughput ~18 KB/s.
+
+## Owner 0.20.0.9-0.20.0.11 (2026-12-04): throughput + reconnect
+- 0.20.0.9: `LinkTxHist` (see `txhist.ps1`). Showed TX dying after exactly 510 frames: the TX cookie was free-running
+  inside one 512-cookie SPT page and `PeachDpTxEthernet` returned BUSY forever once it reached base+511.
+- 0.20.0.10: 32 TX slots (2 KB each, one DMA allocation), fixed cookie per slot (StaCookieBase + slot), completions
+  matched by address + cookie, per-slot status/multicast flag; TCL bank register written only when it changes; new
+  `DataTxAsync` IO (no wait) used by `LinkHold` (a refused frame is retried first after the next poll); sync
+  `DataTx` waits for a free slot. `PeachDpTxCounters` -> `LinkTxHist[44..47]`.
+- Result: 5 MB in 1.9 s (~21 Mbit/s). 10-minute soak (`soak.ps1`): ping 0/560 lost, avg 20.5 ms; down ~2.5 MB/s,
+  up ~2.8 MB/s every minute; 111k TX frames, 0 failures. Power: standby/monitor-off disabled for tests (Modern
+  Standby D0Exit stops the driver -> link-stopped; standby support is still open).
+- 0.20.0.11: mode 10 reconnect. `PeachStaRun` loops `StaRunOnce` while the device runs: after a lost link with a
+  clean teardown, session state is cleared (`StaResetSession`) and the same BSS is joined again (backoff 2..30 s;
+  MgmtDma/ReoQueue reused). `LinkReconnects`, `LinkLastLoss`. Test hook `LinkTestDrop=1` (deauth + drop), see
+  `tools/win/linkdrop.sh`.
+- First reconnect test (link15, 0.20.0.11): teardown clean, auth/assoc OK, but the AP kept resending M1 (M2 MIC
+  wrong): `Wpa2()` wiped the PMK and PTK at the end of the first handshake. That also broke every GTK rekey
+  (`GroupRekey` MICs with KCK = PTK[0..15]). 0.20.0.12 keeps both in memory in mode 10 (zeroed at release; the PTK is
+  re-derived per session).

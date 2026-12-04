@@ -162,6 +162,11 @@ typedef struct {
     PEACH_WMI_MAC_PHY MacPhyCaps[WmiMacPhyMax];
     PEACH_WMI_REG_CAP RegCaps[WmiRegCapMax];
     PEACH_WMI_FRAME Frames[WmiFrameLimit];
+    ULONG TxLog[48][5], TxLogCount; // owner 0.20.0.2/3
+    // owner 0.20.0.9 LinkTxHist: [0] timeout [1] busy [2] not ready [3] other status [4+r] TQM reason r
+    // [20+r] FW status r [36] other source [37] ok [38] last fail info0 [39] its w3 [40] sum latency (100 us)
+    // [41] max latency [42] frames [43] ucast fails
+    ULONG TxHist[48];
 } PEACH_CE;
 
 ULONG
@@ -208,14 +213,14 @@ ServiceBit(const PEACH_CE *c, ULONG ServiceId)
 }
 
 static VOID
-Save(PEACH_CE *c, PCWSTR Name, ULONG Type, PVOID Data, ULONG Bytes)
+Save(PEACH_CE *c, PCWSTR Name, ULONG Type, const VOID *Data, ULONG Bytes)
 {
     UNICODE_STRING name;
 
     if (!c->Key)
         return;
     RtlInitUnicodeString(&name, Name);
-    (void)WdfRegistryAssignValue(c->Key, &name, Type, Bytes, Data);
+    (void)WdfRegistryAssignValue(c->Key, &name, Type, Bytes, (PVOID)Data);
 }
 
 static VOID
@@ -674,7 +679,7 @@ WmiPacket(PEACH_CE *c, const UCHAR *Data, ULONG Bytes)
     case WmiRegChannels:
     case WmiRegChannelsExt:
     case WmiCountry:
-        if (c->FramesSaved < WmiFrameLimit) {
+        if (c->Device->Mode < PeachConnect && c->FramesSaved < WmiFrameLimit) {
             PEACH_WMI_FRAME *frame = &c->Frames[c->FramesSaved++];
 
             frame->Id = id;
@@ -858,6 +863,13 @@ DpMgmtFrame(PVOID Context, const UCHAR *Data, ULONG Bytes, ULONG Frequency, LONG
     PEACH_CE *c = Context;
 
     PeachScanDpFrame(c->Scan, Data, Bytes, Frequency, Rssi);
+}
+
+static VOID
+DpDataFrame(PVOID context, const UCHAR *data, ULONG bytes, ULONG decap)
+{
+    PEACH_CE *c = context;
+    PeachScanDpData(c->Scan, data, bytes, decap);
 }
 
 static NTSTATUS
@@ -1147,13 +1159,117 @@ ReportCe(PEACH_CE *c, PCWSTR Phase, NTSTATUS Status)
 static NTSTATUS
 ScanSend(PVOID Context, ULONG Cmd, const VOID *Payload, ULONG Bytes)
 {
-    return SendWmi(Context, Cmd, Payload, Bytes);
+    PEACH_CE *c = Context;
+    NTSTATUS status = SendWmi(c, Cmd, Payload, Bytes);
+    if (Cmd == 0x5009 && NT_SUCCESS(status)) {
+        status = WaitTxIdle(c, Ce3Source, c->Ring[Ce3Source].HostIndex);
+        if (NT_SUCCESS(status))
+            RtlSecureZeroMemory(c->WmiTx.Va, c->WmiTx.Size);
+    }
+    return status;
 }
 
 static NTSTATUS
 ScanPoll(PVOID Context)
 {
     return PollCe(Context);
+}
+
+static NTSTATUS
+ScanDataTxInner(PVOID context, ULONG vdev, const UCHAR *data, ULONG bytes)
+{
+    PEACH_CE *c = context;
+    ULONGLONG deadline = CeClock() + 25000000ULL;
+    NTSTATUS status;
+    // owner 0.20.0.10: link-mode frames may hold every slot; wait for one instead of failing
+    while ((status = PeachDpTxEthernet(c->Dp, vdev, data, bytes)) == STATUS_DEVICE_BUSY && CeClock() < deadline) {
+        status = PollCe(c);
+        if (!NT_SUCCESS(status))
+            return status;
+        WaitTick(c);
+    }
+    while (NT_SUCCESS(status) && PeachDpTxState(c->Dp) == STATUS_PENDING) {
+        status = PollCe(c);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (CeClock() >= deadline)
+            return STATUS_IO_TIMEOUT;
+        WaitTick(c);
+    }
+    return NT_SUCCESS(status) ? PeachDpTxState(c->Dp) : status;
+}
+
+// owner 0.20.0.2: log the first 16 data TX (class/ethertype/proto/port/length/status/completion), no addresses.
+static NTSTATUS
+ScanDataTx(PVOID context, ULONG vdev, const UCHAR *data, ULONG bytes)
+{
+    PEACH_CE *c = context;
+    ULONGLONG start = CeClock();
+    NTSTATUS status = ScanDataTxInner(context, vdev, data, bytes);
+    { // owner 0.20.0.9: failure histogram + completion latency
+        ULONG info = 0, w3 = 0, lat = (ULONG)((CeClock() - start) / 1000), *h = c->TxHist;
+        PeachDpLastTxWords(c->Dp, &info, &w3);
+        h[40] += lat;
+        if (lat > h[41]) h[41] = lat;
+        ++h[42];
+        if (NT_SUCCESS(status)) ++h[37];
+        else if (status == STATUS_IO_TIMEOUT) ++h[0];
+        else if (status == STATUS_DEVICE_BUSY) ++h[1];
+        else if (status == STATUS_DEVICE_NOT_READY) ++h[2];
+        else if (status != STATUS_IO_DEVICE_ERROR) ++h[3];
+        else if ((info & 7) == 0) ++h[4 + ((info >> 13) & 15)];
+        else if ((info & 7) == 3) ++h[20 + ((info >> 13) & 15)];
+        else ++h[36];
+        if (!NT_SUCCESS(status)) {
+            h[38] = info; h[39] = w3;
+            if (bytes && !(data[0] & 1)) ++h[43];
+        }
+        if (!(h[42] & 63))
+            Save(c, L"LinkTxHist", REG_BINARY, h, sizeof(c->TxHist));
+    }
+    if (c->TxLogCount < 48 && bytes >= 14) {
+        ULONG *e = c->TxLog[c->TxLogCount++], type = (data[12] << 8) | data[13], proto = 0, port = 0;
+        ULONG cls = !(data[0] & 1) ? 0 : (data[0] == 0xff ? 1 : 2);
+        if (type == 0x0800 && bytes >= 14 + 24) {
+            proto = data[23];
+            if (proto == 17 || proto == 6)
+                port = (data[14 + (data[14] & 15) * 4 + 2] << 8) | data[14 + (data[14] & 15) * 4 + 3];
+        } else if (type == 0x86dd && bytes >= 14 + 40) {
+            proto = data[20];
+        }
+        e[0] = (type << 16) | (cls << 8) | proto;
+        e[1] = (port << 16) | bytes;
+        e[2] = (ULONG)status;
+        PeachDpLastTxWords(c->Dp, &e[3], &e[4]);
+        e[4] |= (vdev >> 8) & 15; // low nibble: encrypt type used (word3 low bits are unused flags)
+        Save(c, L"LinkTxLog", REG_BINARY, c->TxLog, c->TxLogCount * sizeof(c->TxLog[0]));
+    }
+    return status;
+}
+
+// owner 0.20.0.10: link mode TX, no wait. LinkTxHist [44..47] = dp ok, fail, max inflight, busy mask; the
+// failure reason histogram from completions goes to [4..35].
+static NTSTATUS
+ScanDataTxAsync(PVOID context, ULONG vdev, const UCHAR *data, ULONG bytes)
+{
+    PEACH_CE *c = context;
+    NTSTATUS status = PeachDpTxEthernet(c->Dp, vdev, data, bytes);
+    ULONG *h = c->TxHist;
+    if (status == STATUS_DEVICE_BUSY)
+        ++h[1];
+    else if (status == STATUS_DEVICE_NOT_READY)
+        ++h[2];
+    else if (!NT_SUCCESS(status))
+        ++h[3];
+    else if (!(++h[42] & 255)) {
+        ULONG k[36];
+        PeachDpTxCounters(c->Dp, k);
+        h[37] = k[0];
+        RtlCopyMemory(h + 4, k + 4, 32 * sizeof(ULONG));
+        RtlCopyMemory(h + 44, k, 4 * sizeof(ULONG));
+        Save(c, L"LinkTxHist", REG_BINARY, h, sizeof(c->TxHist));
+    }
+    return status;
 }
 
 static VOID
@@ -1271,9 +1387,11 @@ ConfigureHttFilters(PEACH_CE *c)
         filter[1] = 2048;
         filter[4] = 1UL << 24; // BAR.
         filter[5] = (1UL << 18) | (1UL << 21) | (1UL << 24);
+        filter[5] |= (1UL << 19) | (1UL << 22) | (1UL << 25); // owner 0.19.0.2: FP/MD/MO UCAST data (EAPOL M1 is unicast)
         filter[6] = 0x0d; // MPDU start, packet, MSDU end.
         if (c->HttMirror == 1) {
-            filter[2] = (1UL << 15) | (1UL << 24); // Fast-path probe response and beacon.
+            // Filter-pass and monitor-other probe responses and beacons.
+            filter[2] = (5UL << 15) | (5UL << 24);
             filter[6] |= 1UL << 5; // RX header.
         }
         filter[7] = PeachRxPayloadOffset | (PeachRxHeaderOffset << 16);
@@ -1313,7 +1431,7 @@ static NTSTATUS
 ScanAfterReady(PEACH_CE *c)
 {
     PEACH_SCAN_CAPS caps = {0};
-    ULONG i;
+    ULONG i, maskSeen[2] = {0};
 
     if (!c->MacValid)
         return STATUS_DEVICE_PROTOCOL_ERROR;
@@ -1327,17 +1445,41 @@ ScanAfterReady(PEACH_CE *c)
     for (i = 0; i < c->MacPhyCount; ++i) {
         const PEACH_WMI_MAC_PHY *phy = &c->MacPhyCaps[i];
 
+        if (phy->HwModeId == 0 || phy->HwModeId == 1 || phy->HwModeId == 4 || phy->HwModeId == 5) {
+            ULONG mode = phy->HwModeId != 0, band;
+            for (band = 0; band < 2; ++band) {
+                ULONG *m = &caps.AntennaMasks[mode][band * 2];
+                ULONG tx = band ? phy->Tx5G : phy->Tx2G;
+                ULONG rx = band ? phy->Rx5G : phy->Rx2G;
+                if (!(phy->SupportedBands & (1UL << band)))
+                    continue;
+                if (maskSeen[mode] & (1UL << band)) {
+                    m[0] &= tx;
+                    m[1] &= rx;
+                } else {
+                    m[0] = tx;
+                    m[1] = rx;
+                    maskSeen[mode] |= 1UL << band;
+                }
+            }
+        }
         if (phy->HwModeId != 1 && phy->HwModeId != 4 && phy->HwModeId != 5)
             continue; // owner 0.12.0.1
         if (phy->SupportedBands & 1) {
             caps.Tx2G = max(caps.Tx2G, StreamCount(phy->Tx2G));
             caps.Rx2G = max(caps.Rx2G, StreamCount(phy->Rx2G));
+            caps.ChainMasks[0] |= phy->Tx2G;
+            caps.ChainMasks[1] |= phy->Rx2G;
         }
         if (phy->SupportedBands & 2) {
             caps.Tx5G = max(caps.Tx5G, StreamCount(phy->Tx5G));
             caps.Rx5G = max(caps.Rx5G, StreamCount(phy->Rx5G));
+            caps.ChainMasks[2] |= phy->Tx5G;
+            caps.ChainMasks[3] |= phy->Rx5G;
         }
     }
+    if (c->Device->Mode >= PeachConnect)
+        PeachDpSetDataRx(c->Dp, DpDataFrame);
     return PeachScanRun(c->Scan, &caps);
 }
 
@@ -1357,8 +1499,13 @@ PeachWmiBoot(PEACH_DEVICE *p, WDFKEY Key)
     c->InitStatus = MAXULONG;
     SaveUlong(c, L"WmiSchema", 11);
     ReportCe(c, phase, STATUS_PENDING);
-    if (p->Mode == PeachScan) {
-        PEACH_SCAN_IO io = { p, Key, c, ScanSend, ScanPoll, ScanWait, ScanPrepareRx };
+    if (p->Mode >= PeachConnect && Key) {
+        UNICODE_STRING name;
+        RtlInitUnicodeString(&name, L"WmiFrames");
+        (void)WdfRegistryRemoveValue(Key, &name);
+    }
+    if (p->Mode >= PeachScan) {
+        PEACH_SCAN_IO io = { p, Key, c, ScanSend, ScanPoll, ScanWait, ScanPrepareRx, ScanDataTx, ScanDataTxAsync };
 
         SaveUlong(c, L"HttSetupStatus", (ULONG)STATUS_DEVICE_NOT_READY);
         c->Scan = PeachScanCreate(&io);
@@ -1447,7 +1594,7 @@ PeachWmiBoot(PEACH_DEVICE *p, WDFKEY Key)
 
 done:
     PeachScanRelease(c->Scan, NT_SUCCESS(status) ? scanStatus : status);
-    if (p->Mode == PeachScan) {
+    if (p->Mode >= PeachScan) {
         PEACH_HTT_RX_STATS rx;
 
         PeachDpRxStats(c->Dp, &rx);
@@ -1465,6 +1612,16 @@ done:
         SaveUlong(c, L"HttPpduIndications", c->HttPpduCount);
         SaveUlong(c, L"HttMgmtMirrorEffective", c->HttMirror == 1);
         Save(c, L"HttRxStats", REG_BINARY, &rx, sizeof(rx));
+        if (c->Dp) {
+            Save(c, L"HttRxDiag", REG_BINARY, PeachDpRxDiag(c->Dp), sizeof(PEACH_RX_DIAG) * PEACH_RX_DIAG_RINGS);
+            { ULONG n; const ULONG *cur = PeachDpRingCursors(c->Dp, &n); // owner 0.19.0.2
+              Save(c, L"DpRingCursors", REG_BINARY, (PVOID)cur, n * sizeof(ULONG));
+              cur = PeachDpRxLast(c->Dp, &n); if (n) Save(c, L"DpRxLast", REG_BINARY, (PVOID)cur, n);
+              cur = PeachDpTxLast(c->Dp, &n); if (n) Save(c, L"DpTxLast", REG_BINARY, (PVOID)cur, n);
+              cur = PeachDpWbmLast(c->Dp, &n); if (n) Save(c, L"DpWbmLast", REG_BINARY, (PVOID)cur, n); }
+            Save(c, L"HttRxLinkLayout", REG_BINARY, PeachDpRxLinkLayout(c->Dp), sizeof(ULONG) * 4);
+            Save(c, L"HttRxDmaReasons", REG_BINARY, PeachDpRxReasons(c->Dp), sizeof(ULONG) * 36);
+        }
         Save(c, L"HttRxRings", REG_BINARY, c->HttRings, sizeof(c->HttRings));
         if (!c->HttTxCount)
             PeachFreeDma(p, &c->HttTx);

@@ -17,7 +17,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | USB | host mode set up by the UEFI boot app: USB keyboard/mouse/hub work in Windows |
 | Network / remote control | USB tethering (RNDIS) from another phone; OpenSSH for remote work |
 | CPU frequency | raised to ~2.75 GHz by a UEFI app (`CpuFreq`); no OS-side DVFS yet |
-| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), and a first **Wi-Fi scan** completes (nearby 2.4 GHz networks with SSID, RSSI and security). 5 GHz RX, connecting and the Windows network driver are next |
+| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, ~21 Mbit/s down and up, 0 loss over a 10-minute soak, automatic reconnect, optional auto-start at boot**. 5 GHz RX is still deaf; no Modern Standby handling yet |
 | GPU (Adreno 830) | research only (`gpu/RESEARCH.md`) |
 | Audio, battery/charging (ADSP), sensors, display controller, camera, modem | not started |
 
@@ -32,6 +32,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | `tools/usbhost/` | `UsbHost.efi`: runs before Windows; USB role/power, PCIe0 bring-up (`PcieSeq.h`, generated from a stock-kernel register trace), ACPI patches, one-shot experiment flags in `\EFI\nx\` |
 | `routeb/selector/` | early boot selector (Android vs UEFI) chainloaded by ABL, adapted from WyUEFI's `uefi/handoff/bootselect` |
 | `drivers/` | small Windows test drivers (clock/RPMh/peek) and PCIe/PHY analysis scripts |
+| `wifi/nxwlan/`, `wifi/nxlink.h` | `nxwlan` NDIS virtual Ethernet miniport ("NX Wi-Fi") and its callback-object link to `nxpeach` mode 10 |
 | `wifi/drv/` | `nxpeach` KMDF driver for the Wi-Fi chip, the UEFI side of its interrupt/DMA setup (`PeachV2m.h`, `PeachSmmu.h`, `stage_*.py`, `build_*.sh`), test runbook `TEST.md`, design notes and the task briefs |
 | `gpu/RESEARCH.md` | Adreno 830 driver plan |
 | `re/` | small reverse-engineering helpers |

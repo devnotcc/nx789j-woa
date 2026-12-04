@@ -11,11 +11,16 @@ typedef struct {
     NTSTATUS (*Poll)(PVOID Context);
     VOID (*Wait)(PVOID Context);
     NTSTATUS (*PrepareRx)(PVOID Context);
+    NTSTATUS (*DataTx)(PVOID Context, ULONG Vdev, const UCHAR *Data, ULONG Bytes);
+    // owner 0.20.0.10: submit without waiting (completion is reaped by Poll); BUSY = no free slot
+    NTSTATUS (*DataTxAsync)(PVOID Context, ULONG Vdev, const UCHAR *Data, ULONG Bytes);
 } PEACH_SCAN_IO;
 
 typedef struct {
     UCHAR Mac[6];
     ULONG Tx2G, Rx2G, Tx5G, Rx5G, MaxScanChannels;
+    ULONG ChainMasks[4];
+    ULONG AntennaMasks[2][4]; // Common usable masks by requested SINGLE/DBS and band.
     BOOLEAN Dbs, SyncDelete, RssiDbm;
 } PEACH_SCAN_CAPS;
 
@@ -24,5 +29,19 @@ VOID PeachScanEvent(PEACH_SCAN *Scan, ULONG Id, const UCHAR *Data, ULONG Bytes);
 VOID PeachScanDpFrame(PEACH_SCAN *Scan, const UCHAR *Data, ULONG Bytes, ULONG Frequency, LONG Rssi);
 NTSTATUS PeachScanRun(PEACH_SCAN *Scan, const PEACH_SCAN_CAPS *Caps);
 VOID PeachScanRelease(PEACH_SCAN *Scan, NTSTATUS Status);
+
+typedef struct _PEACH_STA PEACH_STA;
+
+NTSTATUS PeachStaCreate(const PEACH_SCAN_IO *Io, PEACH_STA **Sta);
+VOID PeachStaCandidate(PEACH_STA *Sta, const UCHAR *Ssid, ULONG SsidBytes,
+                      const UCHAR *Bssid, ULONG Frequency, LONG Rssi, ULONG Capabilities,
+                      const UCHAR *Ies, ULONG Bytes, ULONG BeaconInterval);
+VOID PeachStaEvent(PEACH_STA *Sta, ULONG Id, const UCHAR *Data, ULONG Bytes);
+NTSTATUS PeachStaRun(PEACH_STA *Sta, const PEACH_SCAN_CAPS *Caps, ULONG ChannelInfo,
+                   ULONG RegInfo1, ULONG RegInfo2);
+ULONG PeachStaFrequency(const PEACH_STA *Sta);
+VOID PeachStaData(PEACH_STA *Sta, const UCHAR *Data, ULONG Bytes, ULONG Decap);
+VOID PeachScanDpData(PEACH_SCAN *Scan, const UCHAR *Data, ULONG Bytes, ULONG Decap);
+VOID PeachStaRelease(PEACH_STA *Sta, NTSTATUS Status);
 
 #endif

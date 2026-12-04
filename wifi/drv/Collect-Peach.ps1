@@ -47,6 +47,7 @@ $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
 if (Test-Path -LiteralPath $key) {
     $props = Get-ItemProperty -LiteralPath $key
     & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters' |
+        Where-Object { $_ -notmatch '^\s*(ScanBss|ScanList)\s+REG_' } |
         Out-File -LiteralPath (Join-Path $capture 'registry.txt')
     if ($props.ReportSchema -eq 4) {
         $labels = @(
@@ -379,7 +380,7 @@ if (Test-Path -LiteralPath $key) {
             )
             $decoded | Set-Content -LiteralPath (Join-Path $capture 'wmi.txt')
         }
-        if ($props.ScanSchema -eq 12 -and $props.EffectiveImsiMode -eq 8) {
+        if ($props.ScanSchema -in 12,14,15,16,19 -and $props.EffectiveImsiMode -in 8,9) {
             $decoded = @(
                 'Phase={0} status=0x{1:x8} HWMode={2} HWStatus=0x{3:x8}' -f
                     $props.ScanPhase, $props.ScanNtStatus, $props.ScanHwMode, $props.ScanHwStatus
@@ -391,6 +392,71 @@ if (Test-Path -LiteralPath $key) {
                     $props.ScanForeignChannels, $props.ScanTerminalEvent, $props.ScanCompletionReason
                 'Management events={0} rejected={1} accepted BSS frames={2} unique BSS={3} overflow={4}' -f
                     $props.ScanMgmtSeen, $props.ScanMgmtRejected, $props.ScanMgmtBss, $props.ScanBssCount, $props.ScanBssOverflow
+                if ($props.ScanSchema -ge 14) {
+                    'Completed scans={0}/{1} firmware diagnostic events={2} payload bytes={3}' -f
+                        $props.ScanCompleted, $props.ScanRepeatEffective, $props.ScanDiagEvents, $props.ScanDiagBytes
+                    foreach ($keyName in @('ScanFramesByBand', 'ScanAcceptedByBand', 'ScanActiveByBand', 'ScanPassiveByBand',
+                                            'ScanForeignByBand', 'ScanBssByBand')) {
+                        $bytes = $props.$keyName
+                        if ($bytes -isnot [byte[]]) { continue }
+                        if ($bytes.Length -eq 16) {
+                            $row = for ($j = 0; $j -lt 4; $j++) { [BitConverter]::ToUInt32($bytes, 4 * $j) }
+                            "$keyName WMI 2.4/5 GHz={0}/{1} DMA 2.4/5 GHz={2}/{3}" -f $row
+                        } elseif ($bytes.Length -eq 8) {
+                            "$keyName 2.4/5 GHz={0}/{1}" -f [BitConverter]::ToUInt32($bytes, 0), [BitConverter]::ToUInt32($bytes, 4)
+                        }
+                    }
+                }
+                if ($props.ScanSchema -ge 16) {
+                    'Firmware diag records={0} dictionary matches={1} malformed batches={2} antenna commands sent={3}' -f $props.ScanDiagDecoded,$props.ScanDiagKnown,$props.ScanDiagMalformed,$props.ScanAntennaSent
+                    foreach ($line in $props.ScanDiagText) { $line }
+                    $layout = $props.HttRxLinkLayout
+                    if ($layout -is [byte[]] -and $layout.Length -eq 16) {
+                        $counts = for ($j = 0; $j -lt 16; $j += 4) { [BitConverter]::ToUInt32($layout, $j) }
+                        'RXDMA raw single={0} management header={1} FCS mismatch={2} delivered={3}' -f $counts
+                    }
+                }
+                if ($props.ScanSchema -ge 15) {
+                    'Scan band={0} DMA frequency inferred={1} unavailable={2} rejected survey={3}' -f
+                        $props.ScanBandEffective, $props.ScanDpFreqInferred, $props.ScanDpFreqMissing, $props.ScanSurveyRejected
+                    $masks = $props.ScanChainMasks
+                    if ($masks -is [byte[]] -and $masks.Length -eq 16) {
+                        $row = for ($j = 0; $j -lt 4; $j++) { [BitConverter]::ToUInt32($masks, 4 * $j) }
+                        'Advertised chain masks 2.4 GHz TX/RX=0x{0:x}/0x{1:x} 5 GHz TX/RX=0x{2:x}/0x{3:x}' -f $row
+                    }
+                    $survey = $props.ScanSurvey
+                    if ($survey -is [byte[]] -and $survey.Length % 24 -eq 0 -and $survey.Length -le 1536) {
+                        for ($at = 0; $at -lt $survey.Length; $at += 24) {
+                            $row = for ($j = 0; $j -lt 6; $j++) { [BitConverter]::ToUInt32($survey, $at + 4 * $j) }
+                            if ($row[1]) {
+                                $row[2] = [BitConverter]::ToInt32($survey, $at + 8)
+                                'Survey {0} MHz samples={1} noise={2} dBm RX={3} TX={4} cycles={5}' -f $row
+                            }
+                        }
+                    }
+                    $diag = $props.HttRxDiag
+                    if ($diag -is [byte[]] -and $diag.Length -eq 1976) {
+                        for ($at = 0; $at -lt $diag.Length; $at += 152) {
+                            $row = for ($j = 0; $j -lt 14; $j++) { [BitConverter]::ToUInt32($diag, $at + 4 * $j) }
+                            if (!$row[1]) { continue }
+                            'RX ring {0} returned={1} management={2} control={3} data={4} delivered={5}' -f $row
+                            '  No descriptor={6} incomplete={7} integrity={8} no header={9} no body={10} other mgmt={11} source blocked={12} TLV observations dropped={13}' -f $row
+                            for ($j = 56; $j -lt 152; $j += 8) {
+                                $count = [BitConverter]::ToUInt32($diag, $at + $j + 4)
+                                if ($count) { '  TLV 0x{0:x3} count={1}' -f [BitConverter]::ToUInt32($diag, $at + $j), $count }
+                            }
+                        }
+                    }
+                    $reasons = $props.HttRxDmaReasons
+                    if ($reasons -is [byte[]] -and $reasons.Length -eq 144) {
+                        for ($j = 0; $j -lt 36; $j++) {
+                            $count = [BitConverter]::ToUInt32($reasons, 4 * $j)
+                            if (!$count) { continue }
+                            if ($j -lt 4) { 'RXDMA push {0} count={1}' -f $j, $count }
+                            else { 'RXDMA error {0} count={1}' -f ($j - 4), $count }
+                        }
+                    }
+                }
                 if ($null -ne $props.HttTxCount) {
                     'HTT setup=0x{0:x8} version={1}.{2} seen={3} tx={4} rx={5} last tx/rx=0x{6:x}/0x{7:x}' -f
                         $props.HttSetupStatus, $props.HttVersionMajor, $props.HttVersionMinor, $props.HttVersionSeen,
@@ -399,10 +465,15 @@ if (Test-Path -LiteralPath $key) {
                         $props.HttRingsSent, $props.HttFiltersSent, $props.HttPpduConfigsSent, $props.HttPpduIndications,
                         $props.HttMgmtMirrorEffective, $props.ScanDpMgmtSeen, $props.ScanDpMgmtRejected
                     $stats = $props.HttRxStats
-                    if ($stats -is [byte[]] -and $stats.Length -eq 56) {
+                    if ($stats -is [byte[]] -and $stats.Length -in 56,88) {
                         $rx = for ($j = 0; $j -lt 14; $j++) { [BitConverter]::ToUInt32($stats, 4 * $j) }
                         'RX refill posted={0} taken={1} monitor posted={2} taken={3} returned={4} reposted={5}' -f $rx
                         'RX REO completed={6} WBM completed={7} RXDMA errors={8} unmatched={9} DP management={10} invalid pointer=0x{11:x} MAC0/1 taken={12}/{13}' -f $rx
+                        if ($stats.Length -eq 88) {
+                            $ext = for ($j = 14; $j -lt 22; $j++) { [BitConverter]::ToUInt32($stats, 4 * $j) }
+                            'RX monitor reposted={0} waits={1} links returned={2} rejected={3} release-full polls={4}' -f $ext
+                            'RX refill empty transitions={5} destination almost-full polls={6} invalid pointers={7}' -f $ext
+                        }
                     }
                     $rings = $props.HttRxRings
                     if ($rings -is [byte[]] -and $rings.Length -eq 216) {
@@ -434,8 +505,8 @@ if (Test-Path -LiteralPath $key) {
                 }
                 foreach ($entry in @(
                     @{ Name='ScanChannels'; Count='ScanChannelCount'; Limit=64; Format='Channel {0} MHz flags=0x{1:x} max={2} dBm gain={3} dBi' },
-                    @{ Name='ScanTransitions'; Count='ScanTransitionCount'; Limit=80; Format='Scan event type=0x{0:x} reason={1} frequency={2} vdev={3}' },
-                    @{ Name='ScanWmiEvents'; Count='ScanEventCount'; Limit=96; Format='WMI event id=0x{0:x} bytes={1} first tag=0x{2:x} first word=0x{3:x}' }
+                    @{ Name='ScanTransitions'; Count='ScanTransitionCount'; Limit=340; Format='Scan event type=0x{0:x} reason={1} frequency={2} vdev={3}' },
+                    @{ Name='ScanWmiEvents'; Count='ScanEventCount'; Limit=192; Format='WMI event id=0x{0:x} bytes={1} first tag=0x{2:x} first word=0x{3:x}' }
                 )) {
                     $bytes = $props.($entry.Name)
                     $count = [int]$props.($entry.Count)
@@ -446,7 +517,6 @@ if (Test-Path -LiteralPath $key) {
                         }
                     }
                 }
-                $props.ScanList
             )
             $decoded | Set-Content -LiteralPath (Join-Path $capture 'scan.txt')
         }

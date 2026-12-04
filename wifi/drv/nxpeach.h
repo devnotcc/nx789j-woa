@@ -4,7 +4,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 
-enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4, PeachMhi = 5, PeachWlfw = 6, PeachWmi = 7, PeachScan = 8 };
+enum { PeachMemoryOnly = 0, PeachMsi = 3, PeachBhi = 4, PeachMhi = 5, PeachWlfw = 6, PeachWmi = 7, PeachScan = 8, PeachConnect = 9, PeachLink = 10 };
 
 #define PEACH_SBL_BYTES 0x80000UL
 #define PEACH_FW_BYTES  6869056UL
@@ -32,7 +32,7 @@ typedef struct {
     PDMA_ADAPTER Adapter;
     PVOID Common;
     PHYSICAL_ADDRESS Logical;
-    BOOLEAN Programmed, Submitted, Terminal, Retained;
+    BOOLEAN Programmed, Submitted, Terminal, Retained, RestartAttempted, RestartMmioUnsafe;
     NTSTATUS TransferStatus;
     ULONG Sequence, MapRegisters, IsrBefore, IsrAfter, AckBefore, AckAfter;
     PEACH_BHI_REGS Before, Armed, After, Stopped;
@@ -73,6 +73,9 @@ EVT_WDF_WORKITEM PeachBhiWorker;
 NTSTATUS PeachMhiPrepare(WDFDEVICE Device, HANDLE Firmware);
 NTSTATUS PeachMhiArmRddm(PEACH_DEVICE *p);
 VOID PeachMhiRun(WDFDEVICE Device);
+NTSTATUS PeachBhiRestart(PEACH_DEVICE *p, ULONG Method, ULONG *WaitMs);
+VOID PeachMhiReinitialize(PEACH_DEVICE *p);
+NTSTATUS PeachMhiRestartTransport(PEACH_DEVICE *p);
 VOID PeachMhiCollectRddm(PEACH_DEVICE *p);
 VOID PeachMhiCleanup(PEACH_DEVICE *p);
 NTSTATUS PeachAllocateDma(PEACH_DEVICE *p, PEACH_DMA *Dma, ULONG Size);
@@ -102,14 +105,52 @@ typedef struct {
     ULONG RefillPosted, RefillTaken, MonitorPosted, MonitorTaken, Returned, Reposted;
     ULONG ReoCompleted, WbmCompleted, RxdmaErrors, Unmatched, DpMgmt, LastPointer;
     ULONG MacTaken[2];
+    ULONG MonitorReposted, MonitorWaits, LinkReturned, LinkRejected, LinkReleaseFull;
+    ULONG RefillEmpty, NearFull, InvalidPointers;
 } PEACH_HTT_RX_STATS;
+
+#define PEACH_RX_DIAG_RINGS 13
+#define PEACH_RX_DIAG_TAGS 12
+typedef struct {
+    ULONG Id, Returned, Management, Control, Data, Delivered;
+    ULONG NoDescriptor, Incomplete, Integrity, NoHeader, NoBody, OtherMgmt, SourceBlocked;
+    ULONG TagsDropped;
+    struct { ULONG Tag, Count; } Tags[PEACH_RX_DIAG_TAGS];
+} PEACH_RX_DIAG;
 
 typedef VOID (*PEACH_DP_MGMT)(PVOID Context, const UCHAR *Data, ULONG Bytes, ULONG Frequency, LONG Rssi);
 NTSTATUS PeachDpRxPrepare(PEACH_DP *dp, PEACH_HTT_RX_RING *Rings);
 VOID PeachDpRxPublish(PEACH_DP *dp);
+VOID PeachDpSetDataRx(PEACH_DP *dp, VOID (*Receive)(PVOID, const UCHAR *, ULONG, ULONG));
+NTSTATUS PeachDpTxEthernet(PEACH_DP *dp, ULONG Vdev, const UCHAR *Data, ULONG Bytes);
+NTSTATUS PeachDpTxState(const PEACH_DP *dp);
+VOID PeachDpTxCounters(const PEACH_DP *dp, ULONG Out[36]); // owner 0.20.0.10: ok, fail, max inflight, busy mask, reasons[2][16]
 NTSTATUS PeachDpRxPoll(PEACH_DP *dp, PEACH_DP_MGMT Mgmt, PVOID Context);
 VOID PeachDpRxStats(const PEACH_DP *dp, PEACH_HTT_RX_STATS *Stats);
+const PEACH_RX_DIAG *PeachDpRxDiag(const PEACH_DP *dp);
+const ULONG *PeachDpRingCursors(const PEACH_DP *dp, ULONG *Count); // owner 0.19.0.2
+const ULONG *PeachDpRxLast(const PEACH_DP *dp, ULONG *Bytes); // owner 0.19.0.3
+const ULONG *PeachDpTxLast(const PEACH_DP *dp, ULONG *Bytes); // owner 0.19.0.4
+const ULONG *PeachDpWbmLast(const PEACH_DP *dp, ULONG *Bytes); // owner 0.19.0.10
+VOID PeachDpLastTxWords(const PEACH_DP *dp, ULONG *Info, ULONG *Word3); // owner 0.20.0.2
+const ULONG *PeachDpRxLinkLayout(const PEACH_DP *dp);
+const ULONG *PeachDpRxReasons(const PEACH_DP *dp);
 
 #define PEACH_CE_SHADOW_COUNT 8
 
 #endif
+
+// owner 0.20.0.0: mode 10 link service (peach_link.c, wifi/nxlink.h)
+typedef struct _PEACH_LINK PEACH_LINK;
+enum { PeachLinkTxQueued, PeachLinkTxDropped, PeachLinkTxSent, PeachLinkTxFailed, PeachLinkRxDelivered,
+       PeachLinkRxNoMiniport, PeachLinkHellos, PeachLinkAnnounced, PeachLinkBound, PeachLinkEapolRx,
+       PeachLinkGroupRekeys, PeachLinkStatCount };
+NTSTATUS PeachLinkCreate(PKEVENT Wake, PEACH_LINK **Out);
+VOID PeachLinkSetUp(PEACH_LINK *Link, const UCHAR Mac[6], ULONG SpeedMbps);
+VOID PeachLinkService(PEACH_LINK *Link);
+VOID PeachLinkSetDown(PEACH_LINK *Link);
+BOOLEAN PeachLinkDequeue(PEACH_LINK *Link, UCHAR *Frame, ULONG *Bytes);
+VOID PeachLinkReceive(PEACH_LINK *Link, const UCHAR *Frame, ULONG Bytes);
+VOID PeachLinkCount(PEACH_LINK *Link, ULONG Stat);
+const ULONG *PeachLinkStats(PEACH_LINK *Link);
+VOID PeachLinkRelease(PEACH_LINK *Link);
