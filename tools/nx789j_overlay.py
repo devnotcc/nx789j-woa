@@ -260,3 +260,18 @@ if os.environ.get("NX789J_LAYOUT") == "combined":
 sub(mm17, r'(\n\s*\{"hyp_high_gap1",)',
     '\n  {"nx_nomap_880", 0x880000000, 0x00200000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},' + r'\1')
 print("[nx789j] memory map: qdss/PIL tails/demura/VM carve-outs -> Conv, boot image -> BsData, 0x880000000 reserved")
+
+# ---------- 18. CPU low-power idle: ACPI _LPI (PSCI retention states from the Android DT), see tools/patches/lpi_asl.py ----------
+# NX789J_LPI = full (default: core + cluster + system containers) | core (per-CPU only) | off
+import subprocess
+lpi_mode = os.environ.get("NX789J_LPI", "full")
+if lpi_mode != "off":
+    sys.path.insert(0, str(WR / "tools/patches"))
+    import lpi_asl
+    acpi = WS / "Silicium-ACPI/Platforms/ZTE/nubia_np05j"
+    asl = acpi / "DSDT.asl"
+    asl.write_text(lpi_asl.patch(asl.read_text(encoding="utf-8"), lpi_mode), encoding="utf-8")
+    r = subprocess.run(["iasl", "-p", str(acpi / "DSDT"), str(asl)], capture_output=True, text=True)
+    if r.returncode != 0 or "Compilation successful" not in r.stdout + r.stderr:
+        die("overlay 18: iasl failed:\n" + r.stdout + r.stderr)
+    print("[nx789j] DSDT: _LPI %s (WFI + core ret%s), DSDT.aml rebuilt" % (lpi_mode, " + CL5 + APPS_PC" if lpi_mode == "full" else ""))
