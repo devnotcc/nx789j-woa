@@ -1,0 +1,65 @@
+; nxkeys.inf: NX789J power / volume keys (read-only SPMI observer + VHF HID)
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+DriverVer   = 12/06/2026,0.1.2.0
+CatalogFile = nxkeys.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Mfg% = NX, NTarm64
+
+[NX.NTarm64]
+%Desc% = NxKeys.Inst, root\nxkeys
+
+[NxKeys.Inst.NTarm64]
+CopyFiles = NxKeys.Files
+
+[NxKeys.Inst.NTarm64.HW]
+AddReg = NxKeys.HW.AddReg
+
+[NxKeys.HW.AddReg]
+HKR,,"LowerFilters",0x00010008,"vhf"
+
+[NxKeys.Inst.NTarm64.Services]
+AddService = nxkeys, 0x00000002, NxKeys.Service
+AddService = vhf, 0x00000000, Vhf.Service
+
+[NxKeys.Service]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxkeys.sys
+
+[Vhf.Service]
+DisplayName   = "Virtual HID Framework"
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\vhf.sys
+
+[NxKeys.Inst.NTarm64.Wdf]
+KmdfService = nxkeys, NxKeys.Kmdf
+
+[NxKeys.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxkeys.sys = 1
+
+[DestinationDirs]
+NxKeys.Files = 13
+
+[NxKeys.Files]
+nxkeys.sys
+
+[Strings]
+Mfg  = "NX789J"
+Desc = "NX789J Power and Volume Keys"
+Disk = "nxkeys"

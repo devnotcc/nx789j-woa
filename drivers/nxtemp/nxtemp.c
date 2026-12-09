@@ -95,9 +95,11 @@ static BOOLEAN BattTemp(ULONG *v)
     return ok;
 }
 
+
+// NOTE 2026-12-08: never read GICD/GICR or sweep TLMM INTR regs from here - it crashed the phone to dump mode.
 static void Worker(PVOID ctx)
 {
-    ULONG updates = 0, z, i;
+    ULONG updates = 0, z, i, lastTach = 0;
     BOOLEAN on = FALSE, socOn = FALSE, battHot = FALSE;
     UNREFERENCED_PARAMETER(ctx);
     for (;;) {
@@ -147,7 +149,10 @@ static void Worker(PVOID ctx)
                 }
                 FanSet(on);
                 RegSet(h, L"FanOn", on);
-                RegSet(h, L"TachHz", on ? TachHz() : 0);
+                // tach count busy-spins 100 ms: only every 10th update (30 s), else keep the last value
+                if (!on) lastTach = 0;
+                else if (lastTach == 0 || updates % 10 == 0) lastTach = TachHz();
+                RegSet(h, L"TachHz", lastTach);
                 RegSet(h, L"EnCfg", RD(gEn, 0));   // readback: did TLMM take our writes?
                 RegSet(h, L"EnIo", RD(gEn, 4));
                 RegSet(h, L"TachCfg", RD(gTach, 0));

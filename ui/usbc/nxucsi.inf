@@ -1,0 +1,51 @@
+[Version]
+Signature   = "$Windows NT$"
+Class       = UCM
+ClassGuid   = {e6f1aa1c-7f3b-4473-b2e8-c97d8ac71d53}
+Provider    = %Provider%
+CatalogFile = nxucsi.cat
+DriverVer   = 12/06/2026,0.1.3.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64.10.0...22000
+
+[Models.NTarm64.10.0...22000]
+%Description% = Ucsi,ACPI\NXUC0001
+
+[DestinationDirs]
+Ucsi.Copy = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxucsi.sys = 1
+
+[Ucsi.NT]
+CopyFiles = Ucsi.Copy
+
+[Ucsi.Copy]
+nxucsi.sys
+
+[Ucsi.NT.Services]
+AddService = nxucsi,0x00000002,Ucsi.Service
+
+[Ucsi.Service]
+DisplayName   = %Description%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxucsi.sys
+Dependencies  = UcmUcsiCx
+
+[Ucsi.NT.Wdf]
+KmdfService = nxucsi,Ucsi.Kmdf
+
+[Ucsi.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Provider    = "NX789J"
+Description = "NX789J USB-C (UCSI over ADSP)"
+Disk        = "NX789J driver disk"

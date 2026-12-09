@@ -1,0 +1,51 @@
+[Version]
+Signature   = "$Windows NT$"
+Class       = UCM
+ClassGuid   = {e6f1aa1c-7f3b-4473-b2e8-c97d8ac71d53}
+Provider    = %Provider%
+CatalogFile = nxucm.cat
+DriverVer   = 12/06/2026,0.1.4.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64.10.0...22000
+
+[Models.NTarm64.10.0...22000]
+%Description% = Ucm,ACPI\NXUC0001
+
+[DestinationDirs]
+Ucm.Copy = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxucm.sys = 1
+
+[Ucm.NT]
+CopyFiles = Ucm.Copy
+
+[Ucm.Copy]
+nxucm.sys
+
+[Ucm.NT.Services]
+AddService = nxucm,0x00000002,Ucm.Service
+
+[Ucm.Service]
+DisplayName   = %Description%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxucm.sys
+Dependencies  = UcmCx0101
+
+[Ucm.NT.Wdf]
+KmdfService = nxucm,Ucm.Kmdf
+
+[Ucm.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Provider    = "NX789J"
+Description = "NX789J USB-C connector (UcmCx)"
+Disk        = "NX789J driver disk"

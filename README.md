@@ -8,17 +8,21 @@ bootloader and every anti-rollback-bearing image stay untouched.
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
 > Nothing here is supported. Never flash XBL/ABL/TZ/HYP/modem or any anti-rollback image: the ARB fuse is one-way.
 
-## Status (2026-12-05)
+## Status (2026-12-09)
 
 | Area | State |
 | --- | --- |
 | UEFI (Mu-Silicium hybrid, from WyUEFI's NP05J port) | boots, portrait boot menu, Windows autoboot, Android passthrough |
 | Windows 11 ARM64 | boots from internal UFS, desktop on the GOP framebuffer |
 | USB | host mode set up by the UEFI boot app: USB keyboard/mouse/hub work in Windows |
-| Network / remote control | USB tethering (RNDIS) from another phone; OpenSSH for remote work |
+| Network / remote control | native Wi-Fi (below); a USB cable link to a PC (`tools/nxlink`: the phone runs as a USB function, GenericUsbFn on the phone and WinUSB on the PC, TCP ports forwarded over it, e.g. SSH); OpenSSH for remote work |
+| USB-C | `ui/usbc`: UCSI client (`nxucsi`, ADSP pmic_glink UCSI 1.1 over nxbatt's GLINK channel) and UcmCx connector (`nxucm`) so Windows switches host/function role on attach |
+| Touchscreen | `ui/touch/nxtouch`: Goodix GT9916 (Berlin-D) over QUP SPI with GPI DMA; frames are decoded in the driver and reported through VHF as a Windows multi-touch digitizer. Idle scan drops to 50 frames/s after 1 s without contact. The touch IRQ is pinned to CPU0 (see "Key techniques") |
+| Power / volume keys | `ui/keys/nxkeys`: read-only SPMI observer reads of the PMIC key status, reported as HID consumer/system keys |
+| Bluetooth | `ui/bt/nxbt`: Qualcomm BT over QUP2 SE6 UART (rampatch/NVM download, 3.2 Mbaud), exposed to Windows' inbox Bluetooth stack; A2DP audio to headphones works, hands-free (SCO) does not |
 | CPU frequency | own DVFS governor (`drivers/nxclk`, SCMI perf via CPUCP): 384 MHz–3.53 GHz on cpu0-5, 1.02–4.47 GHz on cpu6-7 (4.47 GHz is a single-core boost; CPUCP holds 4.09 GHz with both prime cores busy), thermal limiting left to Qualcomm's firmware (optional 90 °C eco cap) |
 | CPU idle | ACPI `_LPI` from the device tree's PSCI states (core retention + cluster/system containers, `tools/patches/lpi_asl.py`): Windows idles ~97 % in core retention instead of WFI only; full apps power collapse not reached yet (needs RPMh sleep votes) |
-| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. 5 GHz RX is still deaf; no chip power saving yet |
+| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. 5 GHz RX is still deaf; no chip power saving yet. Since 12-05 the native Windows Wi-Fi UI (network list, connect, signal) works through a WiFiCx front end (`ui/wifi/nxwifi`) on top of `nxpeach` |
 | GPU (Adreno 830) | research only (`gpu/RESEARCH.md`) |
 | ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
 | Audio, sensors, display controller, camera, modem | not started |
@@ -39,9 +43,13 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | `adsp/nxbatt/` | `nxbatt` WDM battery miniport: SMEM partition parsing + item allocation (TCSR mutex), GLINK over SMEM FIFOs with IPCC doorbell (polled), battmgr property queries, battery class |
 | `gpu/RESEARCH.md` | Adreno 830 driver plan |
 | `re/` | small reverse-engineering helpers |
+| `ui/` | newer Windows drivers: `touch/nxtouch`, `keys/nxkeys`, `bt/nxbt`, `usbc` (nxucsi, nxucm), `wifi/nxwifi` (WiFiCx front end for the native Wi-Fi UI) + `wifi/nxpeach`, `power/nxbatt`, `power/nxclk`; each with design notes / test runbooks |
+| `tools/nxlink/` | USB cable link: `phone/nxlink.cs` (service on the phone), `pc/nxlinkpc.cs` (PC side, port forwarder + watchdog) |
+| `drivers/nxwdt/`, `drivers/nxtemp/` | crash/hang recovery (PSCI reset after the dump, Gunyah virtual watchdog); temperatures + fan |
 
 ## Key techniques worth knowing (details in `PLAN.md`)
 
+- **Pin line interrupts to one CPU under Gunyah.** Windows interrupt steering moving a GPIO summary interrupt between cores left it stuck pending in the hypervisor's virtual GIC: the driver's ISR stopped being called after ~7 minutes and the stuck interrupt woke cores 20-60k times/s (heat, battery drain, prime cores clocked up). An `Interrupt Management\Affinity Policy` (`DevicePolicy` 4, one CPU) in the INF fixes both (`ui/touch/nxtouch/nxtouch.inf`). Do not read GICD/GICR from a Windows driver: Gunyah owns them and the phone crashes.
 - **MSI without an ITS.** Under Gunyah the GIC ITS is unusable from EL1 (access raises an SError). The boot app adds a
   MADT **GIC MSI frame** (GICv2m style, SPI 178) whose doorbell address is caught by the PCIe controller's DesignWare
   internal MSI receiver, so Windows' own GICv2m support delivers PCIe MSIs. `PCI0._OSC` is patched so `pci.sys` uses

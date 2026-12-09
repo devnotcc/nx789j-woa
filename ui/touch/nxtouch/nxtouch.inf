@@ -1,0 +1,71 @@
+; nxtouch.inf: NX789J Goodix GT9916 touchscreen (QUP1 SE4 GENI SPI + VHF HID)
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+DriverVer   = 12/06/2026,0.32.3.0
+CatalogFile = nxtouch.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Mfg% = NX, NTarm64
+
+[NX.NTarm64]
+%Desc% = NxTouch.Inst, root\nxtouch
+%Desc% = NxTouch.Inst, ACPI\NXTS0001
+
+[NxTouch.Inst.NTarm64]
+CopyFiles = NxTouch.Files
+
+[NxTouch.Inst.NTarm64.HW]
+AddReg = NxTouch.HW.AddReg
+
+[NxTouch.HW.AddReg]
+HKR,,"LowerFilters",0x00010008,"vhf"
+; 0.32.3: pin the touch IRQ (TLMM summary SPI 240) to CPU0. Windows interrupt steering moving it between
+; cores under Gunyah left it stuck pending: HW IRQ delivery stalled after ~7 min and the stuck vIRQ woke
+; cores 20-60k times/s (the "core-6 interrupt storm"). 4 = IrqPolicySpecifiedProcessors.
+HKR,"Interrupt Management\Affinity Policy",DevicePolicy,0x00010001,4
+HKR,"Interrupt Management\Affinity Policy",AssignmentSetOverride,0x00000001,01,00,00,00,00,00,00,00
+
+[NxTouch.Inst.NTarm64.Services]
+AddService = nxtouch, 0x00000002, NxTouch.Service
+AddService = vhf, 0x00000000, Vhf.Service
+
+[NxTouch.Service]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxtouch.sys
+
+[Vhf.Service]
+DisplayName   = "Virtual HID Framework"
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\vhf.sys
+
+[NxTouch.Inst.NTarm64.Wdf]
+KmdfService = nxtouch, NxTouch.Kmdf
+
+[NxTouch.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxtouch.sys = 1
+
+[DestinationDirs]
+NxTouch.Files = 13
+
+[NxTouch.Files]
+nxtouch.sys
+
+[Strings]
+Mfg  = "NX789J"
+Desc = "NX789J Goodix GT9916 Touchscreen"
+Disk = "nxtouch"
