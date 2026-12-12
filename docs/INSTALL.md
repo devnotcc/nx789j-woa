@@ -78,11 +78,13 @@ None of this can be redistributed, so it comes from your dumps:
    Panel XMLs and other raw files go to `stockfw/rawfiles/`; `tools/fvcfg.py` finds the memory-map config.
 2. **Live device tree.** From Android: `adb shell su -c 'cat /sys/firmware/fdt' > dt/live.dtb`.
    The overlay strips the `/chosen` snapshot properties.
-3. **Wi-Fi firmware.** Mount `modem_a.img` (FAT) read-only and copy the `peach` firmware set (`amss20.bin`,
-   `m3.bin`, `regdb.bin`, `bdwlan*`, `aux_ucode20.elf`, `phy_ucode20.elf`, `tmel*`). These go to Windows later
-   (`C:\peach-stage1\fw\`). `ui/wifi/phone/peachparams.ps1` checks the hash of `amss20.bin`. Update that hash if your
-   firmware version differs.
-4. **Bluetooth firmware** from `bluetooth_a`: `brhbtfw20.tlv` plus `brhbtnv20.*`. These go to `C:\peach-stage1\bt\`.
+3. **Wi-Fi firmware.** Mount `modem_a.img` (FAT) read-only and copy its whole `peach` firmware folder into one local
+   folder. The driver needs `amss20.bin`, `regdb.bin`, `bdwlan.elf` / `bdwlan.e*`, `aux_ucode20.elf`,
+   `phy_ucode20.elf`, `tmel_peach_20.elf` and `qdss_trace_config_v2.cfg`. On Windows they end up in
+   `C:\peach-stage1\fw\`. The scripts check the hash of `amss20.bin` against the tested firmware.
+   `provision_offline.ps1` patches that check to your file's hash and warns you when it differs.
+4. **Bluetooth firmware** from `bluetooth_a`: `brhbtfw20.tlv` plus `brhbtnv20.*`, in another local folder. On Windows
+   they end up in `C:\peach-stage1\bt\`.
 
 The ADSP (battery and charging) firmware is **not** copied. The boot app loads it straight from `modem_a` at every
 boot.
@@ -116,14 +118,20 @@ before forcing anything.
 
 1. Mount the ISO. Find the edition index:
    `dism /Get-WimInfo /WimFile:X:\sources\install.wim`
-2. **Elevated** PowerShell:
+2. Unzip the release (`nx789j-woa-drivers-*.zip`), e.g. to `C:\nx\pkg`. Then, in an **elevated** PowerShell:
    ```powershell
-   C:\zte\woa-redmagic\tools\win\build_win_vhdx.ps1 -Wim X:\sources\install.wim -Index 1
+   C:\zte\woa-redmagic\tools\win\build_win_vhdx.ps1 -Wim X:\sources\install.wim -Index 1 -Package C:\nx\pkg -WifiFw C:\nx\wifi-fw -BtFw C:\nx\bt-fw
    ```
+   `-Package` **preinstalls the drivers and the whole setup** (`tools/win/provision_offline.ps1`), so you do not have
+   to do POST-INSTALL by hand. Leave out `-WifiFw` / `-BtFw` if you do not have that firmware; those parts are then
+   skipped. Without `-Package` you get a bare Windows and do POST-INSTALL by hand.
+
    This makes `C:\woa-win\nx789j-win.vhdx`: 4K-sector disk with a 512 MiB FAT32 ESP and an NTFS partition sized to
    the `win` partition. The BCD has test-signing, no integrity checks, hypervisor launch off, `sos`/`bootlog`, and no
    recovery. `tools/win/unattend.xml` creates local admin `nx` with a blank password and autologon, and skips OOBE.
    Change the unattend file if you want something else.
+   On some PCs `bcdboot` copies the boot files but then fails to create the store ("BFSVC Error: Failed to create a new
+   system store. Status = [c0000035]"). The script then builds the BCD with `bcdedit` and carries on.
 3. WSL: split it into partition images and make sparse images that Firehose accepts:
    ```bash
    bash /mnt/c/zte/woa-redmagic/tools/win/parts_from_vhdx.sh
@@ -131,7 +139,8 @@ before forcing anything.
    python3 /mnt/c/zte/woa-redmagic/tools/win/coarse_simg.py ~/woa/winparts/esp.img ~/woa/winparts/esp.simg
    ```
    Use `coarse_simg.py`, not `img2simg`. `fh_loader` cannot take 4K-exact chunk lists or FILL chunks.
-4. Put the boot app on the ESP before converting it, or add it later with UEFI fastboot (`tools/esp_add.ps1`):
+4. With `-Package` the ESP already has what it needs. Without it, put these on the ESP before converting, or add them
+   later with UEFI fastboot (`tools/esp_add.ps1`):
    - `\EFI\nx\UsbHost.efi` (from the release zip, `boot/UsbHost.efi`)
    - `\EFI\nx\adsp`: an empty file. It is a persistent flag: start the ADSP (charging + battery) at every boot.
 
@@ -188,8 +197,23 @@ not work yet, and a PD hub or charger will not work for input at this point. Cha
 `\EFI\nx\adsp` is on the ESP (step 4), because the boot app starts the ADSP before Windows. Battery % and USB-C role
 switching come with the drivers.
 
-Then follow **[POST-INSTALL.md](POST-INSTALL.md)** to install the drivers (touch, keys, Wi-Fi, battery, Bluetooth, USB
-role switching, CPU scaling) and the helper tasks.
+**With `-Package`:** at the end of setup, before the first login, `SetupComplete.cmd` runs
+`C:\peach-stage1\setup\firstboot.ps1`. It:
+- trusts the test certificate and writes the driver settings
+- starts crash recovery, CPU scaling and the fan service
+- installs keys and battery right away (battery % appears on the first boot)
+- stages the touch, USB-C and Wi-Fi drivers, registers the Wi-Fi tasks and sets up the USB cable link
+- loads the ACPI table that adds the touch and USB-C devices, arms Wi-Fi, and **restarts once after 60 s**
+
+After that restart, touch, Wi-Fi (connect from the network flyout), Bluetooth and USB-C role switching work. The hub
+is only a fallback from then on. The log is in `C:\peach-stage1\setup\firstboot.log`. The setup boot itself keeps
+the stock ACPI tables, so the powered hub works there exactly as on a bare install.
+
+**Without `-Package`:** follow **[POST-INSTALL.md](POST-INSTALL.md)** to install the drivers and helper tasks by hand.
+
+> The `-Package` path was checked on the PC: an image was built with it and its contents verified, and every staged
+> script parses. It has **not yet been run on a phone.** If something fails, `firstboot.log` shows which step, and
+> POST-INSTALL has the manual steps.
 
 ## Going back to Android only
 

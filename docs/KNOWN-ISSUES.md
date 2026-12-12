@@ -46,6 +46,15 @@ Flip the plug if a USB 3 device only shows up as USB 2, or not at all.
 **Boot with Wi-Fi deliberately off once lost sshd on all paths.**
 Not reproduced. A restart fixed it.
 
+**Automatic install (`build_win_vhdx.ps1 -Package`) has not been run on a phone yet.**
+It was built and its contents checked on the PC. If the first boot does not end with touch and Wi-Fi after the
+automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with POST-INSTALL.
+
+**Building the image on a 26100 x64 PC.**
+`bcdboot` fails to create the BCD store (c0000035); the build script falls back to `bcdedit`. Offline DISM and
+`reg load` cannot open the 26300 image's registry hives. That is why every registry change happens on the phone in
+`firstboot.ps1`, not offline.
+
 ## Fixed (for reference)
 
 - Touch input stopped after ~7 minutes, and an interrupt storm kept the prime cores boosted. Cause: Windows interrupt

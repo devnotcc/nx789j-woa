@@ -1,5 +1,8 @@
 # Post-install: drivers and helper tasks (on the phone, under Windows)
 
+> **If you built the image with `build_win_vhdx.ps1 -Package`, all of this already happened automatically** (see
+> INSTALL step 7). This page is the manual path, and the reference for what `firstboot.ps1` does.
+>
 > The steps below are the ones used on the development phone, in the order that works. They were run one by one over
 > SSH during development. **They have never been run as a single fresh-install pass**, so read each script before you
 > run it. Run everything from an **elevated** PowerShell with `-ExecutionPolicy Bypass`.
