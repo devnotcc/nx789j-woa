@@ -1,4 +1,4 @@
-# Install guide: Windows 11 ARM64 on the RedMagic 10 Pro (NX789J)
+# Install guide: Windows 11 ARM64 on the RedMagic 10 Pro / 10S Pro (NX789J)
 
 > **Read [DISCLAIMER.md](../DISCLAIMER.md) first.** This guide wipes your Android data and writes partitions over EDL.
 > It is written for people who already know fastboot, EDL/Firehose, WSL and DISM. If a step does not match what you
@@ -18,7 +18,7 @@ Nothing here writes XBL, ABL, TZ, HYP, modem, vbmeta or any firmware partition. 
 ## 0. Requirements
 
 **Phone**
-- RedMagic 10 Pro NX789J with an **unlocked bootloader**, a custom or rooted Android (KernelSU or Magisk), USB debugging.
+- RedMagic 10 Pro or 10S Pro (same hardware, NX789J) with an **unlocked bootloader**, a custom or rooted Android (KernelSU or Magisk), USB debugging.
 - Tested: 12 GB / 256 GB, Android on slot `_a`. On a 512 GB or 1 TB unit every sector number in `install/edl/` is
   wrong. Regenerate them (step 4).
 

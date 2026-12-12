@@ -1,6 +1,6 @@
-# nx789j-woa — Windows 11 ARM64 on the RedMagic 10 Pro (NX789J, Snapdragon 8 Elite / SM8750)
+# nx789j-woa — Windows 11 ARM64 on the RedMagic 10 Pro / 10S Pro (NX789J, Snapdragon 8 Elite / SM8750)
 
-Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia RedMagic 10 Pro (NX789J), dual-booted
+Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia RedMagic 10 Pro / 10S Pro (NX789J, same hardware; developed on a 10S Pro), dual-booted
 with Android. UEFI is chainloaded from the boot partition by the stock ABL (like a Linux kernel); XBL, the primary
 bootloader and every anti-rollback-bearing image stay untouched.
 

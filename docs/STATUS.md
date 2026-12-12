@@ -1,6 +1,6 @@
 # What works: status at park time (2026-12-11)
 
-Hardware: RedMagic 10 Pro, NX789J, Snapdragon 8 Elite (SM8750), Gunyah hypervisor, 12 GB / 256 GB.
+Hardware: RedMagic 10S Pro (same hardware as the 10 Pro), NX789J, Snapdragon 8 Elite (SM8750), Gunyah hypervisor, 12 GB / 256 GB.
 Windows 11 ARM64 build 26300, booted natively from the phone's internal UFS (dual-boot with Android).
 
 Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started

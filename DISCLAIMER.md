@@ -7,7 +7,8 @@
 - Everything here is provided **"AS IS", with no warranty of any kind** (see [LICENSE](LICENSE)). You use it entirely at
   your own risk. The authors are not responsible for bricked devices, lost data, voided warranties, damaged batteries,
   dead SIMs, failed exams, or anything else that happens.
-- It was developed and tested on **one** RedMagic 10 Pro (NX789J, 12 GB RAM / 256 GB UFS, global firmware). Other
+- It was developed and tested on **one** RedMagic 10S Pro (NX789J, 12 GB RAM / 256 GB UFS, global firmware). The 10 Pro and 10S Pro are the
+  same hardware (both NX789J). Other
   variants (16/24 GB RAM, 512 GB / 1 TB storage, CN firmware), other firmware versions and other phones have **not**
   been tested. Partition offsets, memory maps and firmware hashes in this repo are for that one unit. You must
   regenerate them for yours (the guide explains how).
