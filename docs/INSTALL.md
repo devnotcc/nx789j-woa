@@ -34,6 +34,13 @@ Nothing here writes XBL, ABL, TZ, HYP, modem, vbmeta or any firmware partition. 
 - Python 3 on Windows: `pip install uefi_firmware`.
 - A **Windows 11 ARM64 ISO**, your own media and licence. Tested: build 26300 `en-us`. You need
   `sources\install.wim` from it.
+- **A USB 2.0 hub with its own power supply, and NOT a USB-PD hub** (e.g. a plain hub with a 5 V micro-USB or barrel
+  power input), plus a USB keyboard and mouse. Until the drivers are installed this is the only way to control Windows:
+  - The UEFI cannot switch on the phone's 5 V output (the PMIC function for it is a stub), so the hub has to power
+    itself.
+  - A USB-PD hub or dock is a power *source*. It takes the host data role, and without a PD role swap the phone ends up
+    as the USB device instead of the host.
+  - A USB-C to USB-A OTG adapter in front of the hub is fine.
 - Optional: the WDK, for `asl.exe` (loads the ACPI table, step 7) and for building the drivers yourself.
 
 **Paths.** Most scripts assume this repo lives at `C:\zte\woa-redmagic` (`/mnt/c/zte/woa-redmagic` in WSL), and
@@ -176,7 +183,10 @@ At the picker press **Vol-Down**, then **Power** → UEFI menu → *Windows 11 A
 (USB host mode, PCIe0, ADSP, ACPI patches), then Windows Boot Manager.
 
 The first boot runs setup with the unattend file and logs in as `nx`. You get the desktop on the framebuffer. USB
-keyboard and mouse work through a USB-C hub; touch does not work yet.
+keyboard and mouse work through the **separately powered, non-PD USB 2.0 hub** from the requirements. Touch does
+not work yet, and a PD hub or charger will not work for input at this point. Charging works from the first boot if
+`\EFI\nx\adsp` is on the ESP (step 4), because the boot app starts the ADSP before Windows. Battery % and USB-C role
+switching come with the drivers.
 
 Then follow **[POST-INSTALL.md](POST-INSTALL.md)** to install the drivers (touch, keys, Wi-Fi, battery, Bluetooth, USB
 role switching, CPU scaling) and the helper tasks.

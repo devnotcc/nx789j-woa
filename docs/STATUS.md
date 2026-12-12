@@ -32,7 +32,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 |---|---|---|
 | Touchscreen | ✅ | `nxtouch`: multi-touch, palm rejection, works after display off/on. Raw THP frames are decoded in the driver. |
 | Power + volume keys | ✅ | `nxkeys` (read-only SPMI observer). |
-| USB keyboard / mouse / hub | ✅ | Host mode through the USB-C port or a PD hub. |
+| USB keyboard / mouse / hub | ✅ | Before the drivers are installed: only through a separately powered, non-PD USB 2.0 hub (the UEFI cannot source 5 V). With `nxbatt` + `nxucm` installed, USB-PD hubs work too. |
 | Fingerprint, shoulder triggers, slider | ❌ | |
 
 ## Connectivity

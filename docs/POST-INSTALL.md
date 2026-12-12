@@ -4,7 +4,7 @@
 > SSH during development. **They have never been run as a single fresh-install pass**, so read each script before you
 > run it. Run everything from an **elevated** PowerShell with `-ExecutionPolicy Bypass`.
 
-You need a USB-C hub with keyboard and mouse (touch only works after step 3), plus a way to copy files to the phone:
+You need the separately powered, non-PD USB 2.0 hub with keyboard and mouse from INSTALL's requirements (touch only works after step 3), plus a way to copy files to the phone:
 a USB stick, or the network once Wi-Fi is up.
 
 ## 0. Prepare
