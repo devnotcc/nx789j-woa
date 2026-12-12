@@ -1,0 +1,8 @@
+LUN0: 61390848 sectors x 4K = 234.2 GiB; usable 6..61390842
+userdata 4350760..61390842 (217.6 GiB)  ->  4350760..35045119 (117.1 GiB)
+esp      35045120..35176191 (512 MiB)  entry #12
+win      35176192..61390842 (100.0 GiB)  entry #13
+backup GPT stays at LBA 61390843..61390847 (unchanged position)
+EDL: main -> start_sector 0 num 6; backup -> start_sector 61390843 num 5
+EDL erase: metadata + first 64 MiB of userdata (start 4350760) so Android reformats both on boot
+metadata 4203304..4219687 (64 MiB)

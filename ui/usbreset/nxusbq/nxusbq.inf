@@ -1,0 +1,55 @@
+; nxusbq.inf: NX789J DWC3 USB gadget quirk helper (OFF by default via Parameters\Enable=0)
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+DriverVer   = 12/09/2026,0.1.0.0
+CatalogFile = nxusbq.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Mfg% = NX, NTarm64
+
+[NX.NTarm64]
+%Desc% = NxUsbq.Inst, root\nxusbq
+
+[NxUsbq.Inst.NTarm64]
+CopyFiles = NxUsbq.Files
+
+[NxUsbq.Inst.NTarm64.Services]
+AddService = nxusbq, 0x00000002, NxUsbq.Service
+
+[NxUsbq.Service]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxusbq.sys
+AddReg        = NxUsbq.Params
+
+[NxUsbq.Params]
+HKR,Parameters,Enable,0x00010001,0
+
+[NxUsbq.Inst.NTarm64.Wdf]
+KmdfService = nxusbq, NxUsbq.Kmdf
+
+[NxUsbq.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxusbq.sys = 1
+
+[DestinationDirs]
+NxUsbq.Files = 13
+
+[NxUsbq.Files]
+nxusbq.sys
+
+[Strings]
+Mfg  = "NX789J"
+Desc = "NX789J DWC3 USB Quirk Helper"
+Disk = "nxusbq"

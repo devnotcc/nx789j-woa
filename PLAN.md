@@ -383,7 +383,7 @@ Quick win: RDP over Tailscale (needs a password on user nx) -- use the desktop f
 - 2026-12-01 16:24 ChatGPT ran out of usage before doing round 11 (no files changed after BRIEF11, no done11). Round 11 handed to Gemini in Antigravity (project woa-redmagic, Gemini 4 Carbon, Turbo; window on monitor VX24G1-HD, message box ~(658,713)), same rules + explicit no-ssh/no-phone. Watcher on done11 unchanged.
 - 2026-12-01 17:17 Round 11: Gemini (Antigravity) wrote 0.11.0.0 (peach_dp.c DP/REO/WBM/TCL rings, SERVICE_READY_EXT/EXT2,
   WMI_INIT) and ran out of usage before docs/done11; I built, signed and tested it. **WMI READY on the first run**:
-  init status 0, MAC 00:03:7f:12:31:7c, 2 PHYs, 2 HW modes, chip healthy. Wi-Fi control plane is up under Windows.
+  init status 0, MAC 00:03:7f:xx:xx:xx, 2 PHYs, 2 HW modes, chip healthy. Wi-Fi control plane is up under Windows.
   Next: vdev create + scan (WMI), then the Windows network driver (DATA-PATH.md).
 - 2026-12-01 18:12 Round 12 to ChatGPT (BRIEF12.md): ImsiMode 8 = STA vdev + first scan, BSS list in registry (ScanList), 0.12.0.0. Watcher on done12.
 - 2026-12-01 18:40 Round 12 (ChatGPT 0.12.0.0 + owner 0.12.0.1: DBS accepted for HW mode 5, REG ext rules tag 0x260): mode 8 scan RUNS ON AIR (US, 39 ch, 2412..5745 visited) but MgmtSeen=0 and firmware asserts (cmnos_assert_patched.c line 3356, RDDM live/wifi_mode8). Cause: no HTT messages at all (no version req / SRING_SETUP / rx filter). Round 13 to ChatGPT (BRIEF13.md). Note: peach_reinstall wipes Parameters when the device isn't started; re-arm after reinstall and set LineGsiv 0.
@@ -417,6 +417,13 @@ Quick win: RDP over Tailscale (needs a password on user nx) -- use the desktop f
   timer fires mid-winload otherwise). Auto-arm task re-arms adsp-once after a healthy boot if C:\peach-stage1\adsp.enabled.
   Also fixed autoarm wait (Stopwatch; clock sync jumps Get-Date by hours). Next: Windows GLINK/pmic_glink battmgr driver
   for battery % (ref refs/oneplus-open-windows drivers/charger + OpenBattery).
+- 2026-12-05 ~00:50 MILESTONE: BATTERY IN WINDOWS. adsp/nxbatt (WDM root\nxbatt, Class=Battery): SMEM part (host 0,2) size 0x60000,
+  items 478 (desc) + 479 (tx 16K) allocated by us under TCSR mutex 3 (0x1F43000), ADSP's 480 (rx 16K) appears; GLINK v1 features=1,
+  channel PMIC_RTR_ADSP_APPS opens first try, 6 remote intents; battmgr 0x30/0x32 property gets all answered. Values: capacity
+  in 0.01 %, volt uV (2S pack ~8.9 V), curr uA (+ = charging), temp 0.01 C, FullDesign 7050000 uAh (1S-equivalent), SOH 90,
+  cycles 229. Battery class (0.2.0.0): mWh = uAh * 3.87 V; Win32_Battery shows "NX789J Battery" 100 %, AC. Arm: Parameters\Arm
+  1 = one-shot, 2 = persistent (now 2). Public repo 89951c7. Next: verify on battery (unplugged) that % falls / discharging state;
+  TTE; then UCSI/PD dock, audio later.
 - 2026-12-05 ~01:10 nxbatt 0.2.1.0: unplugged test OK: battmgr status 2 (discharging), USB offline, curr -164..-292 mA,
   Win32_Battery BatteryStatus 1 (discharging); estimated time = capacity / |V*I| -> EstimatedRunTime 574 min at ~2 W. ADSP boot
   with no charger attached also fine. Capacity still 100 % right after unplug (gauge holds; recheck later).
@@ -433,3 +440,188 @@ Quick win: RDP over Tailscale (needs a password on user nx) -- use the desktop f
   PSCI probe driver drivers/nxpsci (PSCI 1.1; FEATURES(CPU_SUSPEND)=3 = OSI capable + extended StateID): core 0x4 -> 0 (slept ~640 us); cluster/system from a non-last core -> DENIED; SET_SUSPEND_MODE(PC) DENIED even with all cores held awake in an IPI -> Gunyah only allows OS-initiated mode. Windows' container coordination is used as-is (containers SYSM > CL0 cpu0-5 / CL1 cpu6-7). SMEM sleep stats (drivers/nxstats, item 631 apss): count 0 -> APPS_PC never entered (Linux flushes RPMh RSC sleep/wake votes before it; Windows doesn't) - cluster CL5 has no counter.
   Testing via test-signing DSDT override: asl.exe /loadtable (needs 'Action' value too; tools/win/phone/acpiov.ps1 -Remove undoes). Power (charger in same state, batt+USB): core-only 1.92 W, full hierarchy 1.83 / 1.79 W; earlier 2.65 W WFI-only baseline was all-USB (charger losses) -> not strictly comparable; clean unplugged A/B still to do.
   Baked into UEFI: overlay 18 + tools/patches/lpi_asl.py (NX789J_LPI=full|core|off), DSDT.aml rebuilt by iasl; boot_a 3b26b2c8 (prev ac7d8c93 .bak). Override removed; burst test + 16 boots: 0 WHEA / 0 Kernel-Power 41 / 0 bugchecks.
+- 2026-12-05 ~02:30-02:45 UI round (Gemini, ui/BRIEF.md; Antigravity stays on Orchestrator). PART B DONE: ui/power/nxbatt 0.3.0.0
+  (BATTERY_MINIPORT_INFO_V1_1 + Fdo, BatteryClassSystemControl/WMI, granularity/date/serial, real notify thresholds, 3 s poll)
+  -> WinRT AggregateBattery now Idle 23405/23405 mWh (was NotPresent), root\wmi BatteryStatus/StaticData/FullCharged/Runtime OK.
+  Arm=2 (persistent). ui/power/nxclk: follows Windows power mode (overlay 961cc777 eco -> EffEco 1, max 10/9; balanced; ded574b5-45a0
+  best performance -> auto with min 8/6, headroom 160 (I changed it from Mode 2 = pinned max; Gemini's perf GUID was wrong, fixed);
+  outputs PowerMode/OverlayClass/EffEco (Gemini wrote Eco back = clobbered input; renamed). Deployed, start=auto.
+  PART A (ui/wifi): nxwifi (WiFiCx 1.0/NetAdapterCx 2.1, root\nxwifi) + nxpeach 0.21 mode 11 (OS 4-way handshake over
+  \Callback\NxPeachWlan). I added boot-loop guards: nxwifi Parameters\Arm (0 refuse, 1 once, 2 persistent), nxpeach WlanArm (mode 11
+  falls back to 10 unless 1/2). Phone scripts ui/wifi/phone (wlanguard boot task installed = re-arms mode 10 + reboots if no net on a
+  trial boot flagged by C:\peach-stage1\wlan11.test; wlanprofile.ps1 builds a profile from SOFTWARE\nxpeach without printing).
+  02:42 'devcon install nxwifi.inf root\nxwifi' (mode 10 still active, nxwifi Arm=1) -> phone went OFFLINE (no ping, no USB dump mode)
+  = likely bugcheck/hang in nxwifi load/WiFiCx init. Next boot: nxwifi refuses (Arm consumed). TODO: read the minidump/WHEA after
+  recovery (C:\Windows\Minidump), fix nxwifi, retry. nxpeach 0.21 NOT installed yet (package in C:\peach-stage1\package21).
+- 2026-12-05 ~07:40-08:10 WiFiCx bring-up. The 02:42 hang = BUGCODE_NETADAPTER_DRIVER 0x19E (p1 0x2C; shipped enum = public+1 ->
+  InvalidQueueHandle): Gemini's shared queue Cancel called NetTxQueueGetRingCollection on the RX queue (minidump triage parsed by
+  hand: stack nxwifi+0x13d4 -> netadaptercx on ExecutionContext thread). Fixed nxwifi 0.1.1: separate Tx/Rx cancel, RX takes
+  fragments from the fragment ring (driver sets FragmentIndex), RX notify only when armed, RxQueue cleared on destroy. Loads OK:
+  "Wi-Fi" Native 802.11 adapter, WlanSvc auto+running, netsh sees it (g/n, Open + WPA2-PSK CCMP, 2.4 GHz). nxwifi Arm=2.
+  nxpeach 0.21.1: Gemini diverted ALL WMI events/frames to the Wlan module as soon as it existed -> startup scan never saw its
+  scan-complete -> no handoff; now gated by WlanActive (set right before PeachWlanRun). Mode 11 now: bound, WlanSvc scans arrive
+  (WlanScans 5, BssFound 1-6), but no network list visible via netsh (location consent 'Access is denied' even as SYSTEM, even with
+  location registry Allow) and no auto-connect yet (profile added via wlanprofile.ps1). PITFALL: pnputil /delete-driver nxpeach
+  WIPES Services\nxpeach\Parameters -> restore with ui/wifi/phone/peachparams.ps1 -Mode N [-WlanArm N] (also arms ESP + adsp).
+  nxpeach ImagePath now \SystemRoot\System32\drivers\nxpeach.sys (DriverStore copy is TrustedInstaller-only; the .old there).
+  Phone has USB RNDIS tether "Ethernet 5" (SSH survives Wi-Fi tests). Guard task nx-wlan-guard installed and working.
+- 2026-12-05 ~08:20-09:30 WiFiCx CONNECT WORKS. Root cause of "checking network requirements": the INF is NdisMediumNative802_11,
+  so NetAdapterCx frames are Native 802.11 (24-byte data header + LLC/SNAP, no QoS/FCS), but nxwifi passed nxpeach's Ethernet II
+  frames straight through -> the OS never parsed M1. nxwifi 0.1.4 converts both ways (RX: FromDS hdr A1=DA A2=BSSID A3=SA + SNAP;
+  TX: strip hdr/SNAP -> Eth). Result (after devcon update): 4-way handshake by the OS, 2 keys, DHCP, "Internet" on Wi-Fi,
+  ~42 Mbit/s curl bound to the Wi-Fi IP, link 72 Mbps. Also AssocResult BandID now from the frequency.
+  Reboot problems found after that: (1) nxwifi creates its adapter before nxpeach's PeachUp, so the adapter kept the 02:4E:58:37:38:39
+  placeholder while the vdev used the firmware READY MAC -> PTK/addressing mismatch; (2) the firmware READY MAC is RANDOM per boot
+  (nothing provisioned). Fix: both use the fixed SOFTWARE\nxpeach StaMac (same value link mode/nxwlan already uses): nxpeach 0.21.2
+  PeachWlanRun loads it (WlanMacFromRegistry=1), nxwifi 0.1.6 reads it at DeviceAdd (MacFromReg=1). DON'T use WdfDeviceSetFailed
+  AttemptRestart on a root-enumerated nxwifi: it ends in CM_PROB_FAILED_POST_START (tried in 0.1.5, removed).
+  (3) after 21 failed boot connects WlanSvc stopped auto-connecting; deleting + re-adding the profile (wlanprofile.ps1) unblocked it.
+  Persistence: autoarm.ps1 now accepts "Wi-Fi" or "NX Wi-Fi" Up and arms ImsiMode 11 + WlanArm 2 (C:\peach-stage1\mode10.force keeps
+  mode 10); old script kept as autoarm.ps1.mode10. nxwlan devnode ROOT\NET\0000 disabled. nxpeach runs from
+  System32\drivers\nxpeach21N.sys (a running .sys is locked; stage under a new name + ImagePath, then reboot).
+  PITFALL: ssh 'powershell -Command & script.ps1' fails on execution policy; always pass -ExecutionPolicy Bypass.
+  09:20-09:40 last two pieces: (a) nxwifi starts before SMSS loads the SOFTWARE hive, so it could not read SOFTWARE\nxpeach StaMac at
+  boot (fell back to the placeholder -> 69 failed boot connects, M1 never answered). nxwifi 0.1.7 reads its own SYSTEM-hive copy
+  Services\nxwifi\Parameters\PeachMac first (written from PeachUp = StaMac), SOFTWARE second. (b) after a failed run WlanSvc stops
+  auto-connecting and netsh connect is blocked by the location gate; the native WlanConnect API is NOT gated -> new boot task
+  nx-wifi-keep (ui/wifi/phone/wifikeep.ps1 + _install) calls WlanConnect every ~40 s while "Wi-Fi" is not Up.
+  VERIFIED reboot: Wi-Fi Up at uptime 33 s, IPv4 Internet, autoarm "link up via Wi-Fi, armed mode 11 next boot". Throughput
+  ~42-51 Mbit/s (curl bound to the Wi-Fi IP), link 72 Mbps (HT20 2.4 GHz). Deployed: nxwifi 0.1.7.0 (DriverStore), nxpeach 0.21.3.0
+  (System32\drivers\nxpeach213.sys; logs WlanTargetSeen/Rssi/Freq per scan, never the SSID). Not yet tested: a run with no USB tether.
+- 2026-12-05 ~09:55 nxbatt 0.3.2: (1) taskbar battery icon missing after boot = the battery comes online after Explorer starts
+  and the tray never re-checks (late BatteryClassInitializeDevice hot-add alone did NOT help; Explorer restart or a real
+  replug did). Fix: register the battery class from the worker once ADSP data is valid, then fake ONE AC-offline round
+  (Flip) -> tray rebuilds its icon. Verified after a cold boot (icon + % without touching Explorer). (2) "charging" on the
+  RNDIS tether was the charger's status while the pack net-discharges (~-0.5 A at 0.35-0.4 A USB input): status 1 with
+  BattCurrNow < -30 mA is now reported as plugged-in-not-charging. (3) Settings % (11) vs taskbar (13): Settings uses
+  Designed capacity; DesignedCapacity now = learned full (P[17]) so both match the fuel-gauge SOC.
+- 2026-12-05 ~09:58 nxbatt 0.3.3: after unplugging the cable mid-session the ADSP kept USB online=1 (VBUS 9 mV, I 0) -> Windows
+  showed plugged in/charging. Online now requires UsbVoltNow >= 3.5 V (and status "charging" is dropped when offline).
+  Verified cable-free: rebooted with nothing plugged in, SSH came back over Wi-Fi only (Wi-Fi Up at 45 s), battery reports
+  offline + discharging (-0.22 A), 5%.
+- 2026-12-05 ~10:05 nxbatt 0.3.4: plug/unplug latency was ~5-6 s (20 props x fixed 100 ms post-wait + 3 s sleep). Now Ask()
+  waits for the actual reply, a fast path polls USB online+VBUS every ~0.5 s and publishes immediately on a change
+  (FastPublish counter), full sweep every ~5 s. Verified on the 60 W charger: 16.3 V, charging, ~38 GLINK requests / 5 s.
+- 2026-12-05 ~10:30 BATTERY LIFE round 1: powercfg /energy showed a permanent kernel 1 ms timer request = nxpeach mode 11 run
+  loop (ExSetTimerResolution(10000) + 1 ms poll on Bhi.Event) -> defeats the _LPI deep idle. nxpeach 0.21.4: adaptive poll
+  (fast 1 ms only while data frames/TX flow, 100 ms hold; slow = default tick, wait on Bhi.Event which TX/commands/MSI DPC
+  signal; slow->fast needs >= 4 data/TX frames per tick or a TX backlog; scan/connect/keys force fast). Firmware sends
+  ~10 WMI events/s (id 0x7001) - NOT counted as activity. Counters WlanHiRes/WlanIdleEntries/WlanAct*; live A/B switch
+  Parameters\WlanForceFast=1 (re-read every 5 s). Result: no outstanding kernel timer request, download ~41-47 Mbit/s,
+  gateway ping 14.6 ms avg (was ~2 ms; sparse traffic waits one tick). Runs as System32\drivers\nxpeach216.sys.
+- 2026-12-05 BATTERY LIFE round 2 (Wi-Fi STA power save): nxpeach 0.21.5 (nxpeach217.sys) adds live reg knob
+  Services\nxpeach\Parameters WlanPowerSave (applied every 5 s via WMI 0x6c, WlanPsActive reports it). Unplugged A/B
+  (on/off/on/off, 75 s each, no traffic): PS on 1.46/1.30 W, PS off 1.33/1.28 W median -> NO saving (Wi-Fi idle is not
+  the consumer; the first test was biased by safety pings in the PS-on phase only). Default stays 0. Idle on battery,
+  screen on, Wi-Fi associated: ~1.3 W. Remaining suspects: display panel/backlight (no DSI control under GOP), CPU
+  power collapse, nxclk 40 ms tick. Scheduled tasks on battery need -AllowStartIfOnBatteries.
+- 2026-12-06 CRASH RECOVERY: CrashControl AutoReboot was 0 -> every bugcheck parked on the BSOD (dumps were written). Now
+  AutoReboot 1, CrashDumpEnabled 3, bcd recoveryenabled No + bootstatuspolicy IgnoreAllFailures (no WinRE parking without touch).
+  drivers/nxwdt (system start, tools/win/phone/crashsetup.ps1): bugcheck callback -> 3 s -> PSCI SYSTEM_RESET (fallback RESET2);
+  Gunyah virt wdt armed (bite 60 s, pet every 15 s only while a DelayedWorkQueue item completes). Test hooks Parameters
+  TestCrash=1 / TestHang=1 (flushed one-shots). VERIFIED: TestCrash -> bugcheck 0xE2 (0x4E58), minidump written, rebooted alone.
+  TestHang (bite -> dump mode -> PC tools/win/dumpwatch.ps1 Sahara reset) NOT yet tested.
+  The boot after the crash test had no Wi-Fi: IPCR ch20 START timeout (the known intermittent bug) -> nxpeach 0.21.6
+  (nxpeach218.sys) retries up to 2x with SoC global reset + BHI + transport (MhiIpcrRetry*). And autoarm used to skip re-arming
+  pcie/v2m/ADSP after any no-link boot (= Wi-Fi AND battery gone until manual re-arm); now re-arms up to 3 failed-link boots in
+  a row (C:\peach-stage1\autoarm.fails). LAN SSH: firewall rule nx-ssh-lan (LocalSubnet); PC ssh aliases nx (LAN) / nxts (Tailscale).
+  NEXT (user ask): phone reachable from the PC over USB while Windows runs = USB device mode (UFX/URS role switch + net function).
+- 2026-12-06 ~02:15 *** USB LINK TO THE PC WHILE WINDOWS RUNS *** (`ssh nxusb` = 127.0.0.1:2222 on the PC -> phone sshd, ~20 MB/s, USB2 HS).
+  Pieces: (1) DSDT override live/dsdt_urspld.aml (URSE=1 + \_SB.UCSI NXUC0001/CON0 + _PLD on URS0; asl.exe /loadtable, Action 0).
+  (2) nxbatt 0.4.0 bridges UCSI over pmic_glink (owner 0x800B) via \Callback\NxUcsi (ui/usbc/nxucsi_if.h).
+  (3) ui/usbc/nxucm.c (0.1.4, UcmCx client, replaces nxucsi on ACPI\NXUC0001): PPM reset + notifications + GET_CONNECTOR_STATUS,
+      UcmConnectorTypeCAttach/Detach; Parameters Attached/Partner(2=DFP=PC)/StatusRaw; QSCRATCH VBUS override (was already set;
+      QscrPending crash guard); debug PeekAddr/PeekLen->PeekData, PokeAddr/Mask/Val (USB windows only).
+      UcmCx->URS role events do NOT reach URS here (tried RoleSwitchMode 0,3,4,5,6, _PLD match) -> role is driven via
+      Enum\ACPI\QCOM0C8B\0\Device Parameters RoleSwitchMode: 1 = host (xHCI child), 2 = function (UFX child) + device restart.
+  (4) tools/win/phone/usbfncfg.ps1: USBFN 1209:8751 bcd 0x0101, GenericUsbFn bulk 0x81/0x01, MS OS compat WINUSB + DeviceInterfaceGUID
+      {8E2A61F3-...}. ufx01000 gotchas: USBFN\Default AND Configurations\Default keys must exist, NO InterfaceNumber value.
+      UFX only sets DCTL.RunStop after a class driver sends IOCTL_GENERICUSBFN_ACTIVATE_USB_BUS; without it it times out as
+      "invalid DCP". Restarting the controller while a handle is open -> "pending reboot" (nxlink now closes on query-remove).
+  (5) tools/nxlink/phone/nxlink.cs = service nxlink (csc on the phone, install.ps1): role loop (Attached&&Partner==2 -> mode 2,
+      else 1, 2 s debounce, pnputil restart) + GenericUsbFn <-> TCP mux (frame type/chan/len16; HELLO/OPEN port/DATA/CLOSE).
+      Log C:\peach-stage1\nxlink.log. PC: tools/nxlink/pc/nxlinkpc.exe (WinUSB, no admin/driver; Startup shortcut, log
+      %LOCALAPPDATA%\nxlinkpc.log; args local:remote, default 2222:22). ssh alias nxusb (HostKeyAlias nx-phone).
+  NOT yet verified: unplug -> back to host mode (hub/tether) automatically; SS (only HS links; DSTS SS.Disabled).
+- 2026-12-06 Round UI-2 (touch) handed to Gemini/Antigravity: ui/touch/BRIEF.md (GT9916 on GENI SPI 0xA90000, reset gpio161,
+  irq gpio162, L4 1.8 V / L14 3.2 V). Results go to ui/touch/RESULTS.md; 30-min check-in watcher in the Claude session.
+- 2026-12-06 02:15 VERIFIED watchdog hang recovery: nxwdt TestHang=1 -> no pets -> Gunyah bite (~30 s after arming) -> ZTE dump mode
+  19D2:0112 -> PC tools/win/dumpwatch.ps1 (usbipd attach + sahara RESET) -> Windows back on its own (~3.5 min total), Wi-Fi and the
+  USB link (nxlinkpc reconnects by itself) restored. Needs the PC + cable + dumpwatch running; without them a hang still needs a forced restart.
+- 2026-12-06 07:50-09:16 *** TOUCH: GT9916 TALKS OVER SPI, Windows has an HID touch screen *** (ui/touch/nxtouch 0.15.0.0 by Gemini,
+  tested by Claude, results ui/touch/RESULTS.md). SE4 is GSI-only (FIFO_IF_DISABLE=1) -> GPI DMA (gpi_dma1 GPII 1, polling).
+  apps_smmu: USFCFG=1 (unmatched SID -> silent hard reset); hyp turns S2CR bypass into fault -> claim free SMRs 5/6 for SID 0xB6
+  (gpi) + 0xA3 (QUP1 SE wrapper) with S2CR=0x1 (CB1, UEFI's S1-off identity CB). + RPMh BCM votes (QUP1/CN1/SN2/SN0/SH0/MC0/CN0/
+  SH1/ACV) + LDO votes ldob4/ldob14. FW "BERLIN"/9916, IC info OK, touch-data 0x10308. Mode 3/4 = touch via VHF (edge polling of
+  gpio162, ~3 idle INT pulses/s, empty). OPEN: physical touch test (owner), display off/on test, HW IRQ via TLMM summary GSIV 0xF0
+  (not installed - storm risk), Arm 2 (persistent) guard untested -> still one-shot Arm 1 (touch is off after a reboot).
+- 2026-12-06 ~09:40 Wi-Fi 5 GHz re-look: all WLAN rails incl. ant-share L6K 1800 mV are voted by UsbHost PcieSeq.h (rail theory out); DT
+  has no FEM/antenna GPIOs (FEM via chip RFFE). Old fw log m17/g6.dec: "phyrf_reset_IsChannelSwitchFCS: Scan FCS failed, phyId=1,
+  doScanCalFcsFlag=1, reloadIni=0" (phy 1 = 5 GHz side; phyId=0 had reloadIni=1) + WMAC1_DIS:1 + coex UwbSystemUpdateResult(10).
+  Lead: the 5 GHz phy never gets its INI/cal loaded for scan channel switches -> deaf. Next: find what makes reloadIni=1 for phy 1
+  (BDF/cal/INI download per phy, WMI_PDEV_SET_HW_MODE / per-pdev init on the 2nd pdev) vs Android's WMI sequence.
+- 2026-12-06 10:10 touch on ACPI: live/dsdt_touch.aml (= dsdt_urspld + \_SB.NXTS NXTS0001, Interrupt 0xF0 shared only) loaded via
+  asl /loadtable; root\nxtouch removed; ACPI\NXTS0001 binds nxtouch, Mode 4 runs from boot (Arm 1 one-shot, consumed). HW IRQ
+  connected but ISR never fires (TLMM routing, done-22 with Gemini); edge polling still works. Rollback: re-load dsdt_urspld.aml.
+- 2026-12-06 10:50 owner tests: (1) TOUCH: no events at all while touching; INT ~240/s constant = THP firmware streams raw frames
+  (FrameDataAddr 0x10400), TouchDataAddr 0x10308 always empty -> need coordinate-mode command or host-side frame processing
+  (done-24 with Gemini). (2) USB-PD hub (05E3:0610 USB2 hub + 05E3:0626 SS hub + RTL8153): phone gets 9 V PD and charges, host
+  role OK (RoleSwitchMode 1, nxucm Partner 4), SS path works (Ethernet), but USB2 devices on it -> "Device Descriptor Request
+  Failed" (VID_0000&PID_0002), mouse 1532:008C enumerated once at 08:35 phone time. Suspect eUSB2 repeater/HS signal path with
+  this hub. (3) Power/volume buttons do nothing in Windows (ACPI0011 HID button device in Error).
+- 2026-12-06 10:55 PD hub follow-up: not nxlink (no role change), not hot-plug/PD (mouse pre-plugged, cold replug: the hub's own USB2
+  hub 05E3:0610 now fails "Device Descriptor Request Failed" on root port 1, SS hub 0626 OK). => HS/USB2 signal path phone<->hub
+  unreliable in host mode (eUSB2 repeater tuning? host-mode HS PHY settings), SS fine. Next: orientation flip test, then compare
+  eUSB2 repeater (PMIC/I2C repeater on SM8750, DT "eusb2-repeater" tuning params) vs what UEFI programs.
+  Flip test (plug rotated): SS hub 0626 GONE (SS lanes fixed to one orientation - no Type-C lane mux/orientation switch under
+  Windows), USB2 hub 0610 now enumerates but flaps every ~5 s (descriptor failures on root port 1). => HS marginal in BOTH
+  orientations (signal quality/eUSB2 repeater host-mode tuning), SS only in the original orientation. Owner flips back for Ethernet.
+
+## 2026-12-06 17:20 - NATIVE TOUCHSCREEN WORKS (nxtouch 0.31.0.0, ui/touch)
+- GT9916 runs THP firmware: raw 240 Hz frames, no coordinate mode (Android = zte_tpd.ko forwarder + libgdix_tsa.so userspace).
+- Key: frames are scrambled per 64-B block (XOR 0x5A5A5A5A + 16-dword permutation, from libgdix_tsa gdix_decrypt);
+  18x40 grid at frame byte 20; finger lowers raw ~1000; noise +-35.
+- Host-side detector: baseline + spatial/temporal tests + 5x5 centroid + adaptive smoothing + 20 px deadband + track rescue,
+  valley-aware NMS (2 fingers), palm rejection. Report native portrait coords (AxisFlags 0); Windows rotates for landscape.
+- Arm 2 persistent (Arm2FailCount failsafe). Verified: boot, reboot, display off/on resume, multi-touch, palm.
+- Stock Android THP libs pulled read-only from vendor_a (super on PhysicalDrive0 LBA 8968) -> ui/touch/ref.
+- 2026-12-06 ~15:20 Keys + PD hub follow-up: power/volume keys WORK (ui/keys/nxkeys, read-only SPMI observer, VHF; see
+  ui/keys/RESULTS.md). PD hub USB2: eUSB2 repeater (PMIH010x SID7 0xFD00) holds the stock DT override (0x51=0x0A, 0x57=0x03,
+  EN 0x46=0x80) -> repeater tuning NOT the cause; DWC3 GUSB2PHYCFG=0x00102400 (SUSPHY/ENBLSLPM already 0), GCTL host.
+  After the 5 GHz reboots the PD hub + mouse 1532:008C + RTL8153 Ethernet work, USB2 hub 0610 stable over 40 s of polling
+  (SS hub 0626 absent this time, so Ethernet runs over USB2 -> probably the other plug orientation). Earlier flapping not reproduced.
+  Remaining USB gap = SS only in one orientation (no Type-C lane mux/orientation switch under Windows).
+- 2026-12-06 ~18:00 PAUSED by owner. State: phone at Windows desktop with ADSP + Wi-Fi dead (boot 17:42, nxbatt 0.4.1.0,
+  nxpeach 0.22.1.0 all W5 switches 0). 5 GHz: ui/wifi5g RESULTS.md (6 safe runs, all 0 frames; Flags2 6/7 kills WMI READY);
+  Gemini done-7 = nxpeach 0.22.2.0 (W5BdfElf/W5HdsBin/W5SoftSku/W5ChainMask5g) built+signed in ui/usbc/package/nxpeach, NOT
+  installed/tested. Battery abandon bug: C:\zte\backup\BUGS.md. Keys DONE (ui/keys). PD hub USB2 OK.
+- 2026-12-06 ~20:30 RECOVERED. Root cause of the evening's Wi-Fi/ADSP/hub deaths: nxpeach 0.22.x saved cfg->Flags2 into its own
+  switch W5InitFlags2 -> self-arming WMI READY hang every 2nd boot (W5InitVdevs was also left 1). Hive patched offline from Android
+  (ntfs-3g rw, 3 bytes, original live/hive/SYSTEM.orig-20261206), nxpeach 0.22.2.1 (W5InitFlags2Value) live via ImagePath
+  \SystemRoot\System32\drivers\nxpeach.sys; 2 clean reboots. Touch: vGIC stopped delivering SPI 240 once -> nxtouch 0.31.1.0
+  status-polling fallback (works). Testers: zero ALL W5 switches (w5off.ps1 was incomplete).
+- 2026-12-06 ~20:30 ADSP DECOUPLED FROM WI-FI: ESP \EFI\nx\adsp (persistent; UsbHost AdspUp() already honoured it, runs BEFORE
+  PcieUp) set; autoarm.ps1 now re-asserts adsp + adsp-once FIRST, before the 4-min Wi-Fi wait and the 3-fail cutoff (old copy
+  autoarm.ps1.pre-adsp). Root of "ADSP gone after a bad Wi-Fi boot": adsp-once was only re-armed by autoarm after the Wi-Fi wait.
+  VERIFIED: boot with BhiArm 0, no pcie/v2m/adsp-once -> battmgr up, 92 %, charging. Undo: delete S:\EFI\nx\adsp (or from Android, ESP sda13).
+
+## 2026-12-07 .. 12-11 summary (public log; details in ui/*/RESULTS.md and docs/KNOWN-ISSUES.md)
+- 2026-12-08 Bluetooth (ui/bt/nxbt): BthMini PnP deadlock fixed (non-power-managed child queues), BT_EN cycle + GENI
+  M-cancel at each driver start (chip no longer goes mute after a restart), **3.2 Mbaud** via the peripheral-core 0x31 baud
+  packet (HCI 0xFC48 is ignored on this chip). nxbt 0.1.39: A2DP 267-412 kbit/s, 0 drops. SCO (hands-free) still silent.
+- 2026-12-08 idle heat: nxtouch busy-polled after the touch HW IRQ stalled -> nxtouch 0.32.2 (50 Hz idle scan, no 1 ms
+  timer, sleep during GPI DMA): idle CPU 12 % -> 2.4 %, SoC 54 -> 47 C. CPU DVFS verified working (drivers/nxcpuf SCMI
+  probe). The remaining prime-core boost was an interrupt storm on core 6.
+- 2026-12-09 root cause of both: Windows interrupt steering under Gunyah left the TLMM summary SPI stuck pending in the
+  virtual GIC. Fix: INF `Interrupt Management\Affinity Policy` DevicePolicy 4 (one CPU) -> nxtouch 0.32.3; the USB
+  controller IRQs are pinned the same way.
+- 2026-12-09 USB link drops (phone sees a reset the PC never sent): nxlinkpc probes GET_CONFIGURATION and cycles the hub
+  port on a STALL (needs elevation); ui/usbreset analysis (LPM already off; remaining Android diff = GUSB2PHYCFG.SUSPHY),
+  nxusbq filter built, not installed.
+- 2026-12-09 ui/wifips: STA power-save parameter set (nxpeach 0.22.0.0 branch) built, not deployed (no measurable saving
+  at screen-on idle in the earlier A/B).
+- 2026-12-09/10 Modern Standby: phone never wakes after a few minutes of screen-off, also unplugged (test 3) ->
+  phone-side. Theory: deepest idle under Gunyah + no wake timer; nxkeys polls the power button on a timer (no IRQ).
+  Workaround: standby disabled. Open.
+- 2026-12-11 PARKED. Phone back on Android, WoA boot chain + partitions kept. Public docs, release packages and this
+  summary published 2026-12-12.

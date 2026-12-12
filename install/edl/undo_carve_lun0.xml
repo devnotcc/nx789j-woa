@@ -1,0 +1,8 @@
+<?xml version="1.0" ?>
+<!-- Rollback: original LUN0 GPT (userdata full size, no esp/win). Android data is already gone at this point. -->
+<data>
+  <program filename="orig_gpt_main0.bin"   label="PrimaryGPT" physical_partition_number="0" start_sector="0"                   num_partition_sectors="6" SECTOR_SIZE_IN_BYTES="4096"/>
+  <program filename="orig_gpt_backup0.bin" label="BackupGPT"  physical_partition_number="0" start_sector="NUM_DISK_SECTORS-5." num_partition_sectors="5" SECTOR_SIZE_IN_BYTES="4096"/>
+  <erase label="metadata" physical_partition_number="0" start_sector="4203304" num_partition_sectors="16384" SECTOR_SIZE_IN_BYTES="4096"/>
+  <erase label="userdata" physical_partition_number="0" start_sector="4350760" num_partition_sectors="16384" SECTOR_SIZE_IN_BYTES="4096"/>
+</data>

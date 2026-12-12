@@ -4,11 +4,30 @@ Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia Re
 with Android. UEFI is chainloaded from the boot partition by the stock ABL (like a Linux kernel); XBL, the primary
 bootloader and every anti-rollback-bearing image stay untouched.
 
+> **Project status: PARKED (2026-12-11).** The port works well enough to use as a small Windows tablet: touch,
+> keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio, USB. But Modern Standby freezes the phone, and there is no
+> GPU, audio, camera or modem. No updates are planned for now.
+>
 > **Warning.** This is research code for one specific phone. It talks to PMIC rails, PCIe PHYs, the SMMU and boot
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
 > Nothing here is supported. Never flash XBL/ABL/TZ/HYP/modem or any anti-rollback image: the ARB fuse is one-way.
+> **Read [DISCLAIMER.md](DISCLAIMER.md) before doing anything.**
 
-## Status (2026-12-09)
+## Documentation
+
+| Doc | What |
+| --- | --- |
+| [docs/STATUS.md](docs/STATUS.md) | **What works**: a feature-by-feature table and the driver versions |
+| [docs/INSTALL.md](docs/INSTALL.md) | **Install guide**: backups, firmware extraction, UEFI + Windows image build, carve + flash over EDL |
+| [docs/POST-INSTALL.md](docs/POST-INSTALL.md) | Driver and helper-task setup under Windows |
+| [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) | Open bugs, workarounds, things that crash the phone |
+| [docs/RESTORE-ANDROID.md](docs/RESTORE-ANDROID.md) | Uninstall: back to plain Android, with or without a wipe |
+| [install/edl/](install/edl/) | The Firehose XMLs used for the carve / restore (sector numbers are for a 256 GB unit) |
+| [Releases](https://github.com/devnotcc/nx789j-woa/releases) | Prebuilt, test-signed driver packages, the `UsbHost.efi` boot app, the `nxlinkpc` PC tool |
+
+## Status (2026-12-11)
+
+Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 
 | Area | State |
 | --- | --- |
@@ -25,6 +44,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. 5 GHz RX is still deaf; no chip power saving yet. Since 12-05 the native Windows Wi-Fi UI (network list, connect, signal) works through a WiFiCx front end (`ui/wifi/nxwifi`) on top of `nxpeach` |
 | GPU (Adreno 830) | research only (`gpu/RESEARCH.md`) |
 | ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
+| Modern Standby | **broken**: after a few minutes with the screen off the phone never wakes (keep standby disabled, see docs/KNOWN-ISSUES.md) |
 | Audio, sensors, display controller, camera, modem | not started |
 
 `PLAN.md` is the full, dated engineering log (hard rules, findings, every hardware test and its result).
@@ -46,6 +66,10 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | `ui/` | newer Windows drivers: `touch/nxtouch`, `keys/nxkeys`, `bt/nxbt`, `usbc` (nxucsi, nxucm), `wifi/nxwifi` (WiFiCx front end for the native Wi-Fi UI) + `wifi/nxpeach`, `power/nxbatt`, `power/nxclk`; each with design notes / test runbooks |
 | `tools/nxlink/` | USB cable link: `phone/nxlink.cs` (service on the phone), `pc/nxlinkpc.cs` (PC side, port forwarder + watchdog) |
 | `drivers/nxwdt/`, `drivers/nxtemp/` | crash/hang recovery (PSCI reset after the dump, Gunyah virtual watchdog); temperatures + fan |
+| `ui/wifi5g/` | 5 GHz investigation (six experiment rounds, all negative so far). `ui/wifi5g/nxpeach` is the **current nxpeach source (0.22.3.1)**; leave all `W5*` switches at 0 |
+| `ui/wifips/` | Wi-Fi station power-save parameter experiment (nxpeach 0.22.0.0 branch, not deployed) |
+| `ui/usbreset/` | analysis of the USB link drops and `nxusbq`, an experimental DWC3 filter (built, not installed or tested) |
+| `install/`, `docs/` | EDL XMLs, the ACPI override table used at park time, install / status / restore docs |
 
 ## Key techniques worth knowing (details in `PLAN.md`)
 

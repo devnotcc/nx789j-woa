@@ -1,0 +1,9 @@
+<?xml version="1.0" ?>
+<!-- NX789J carve: LUN0 only. New GPT (userdata shrunk, +esp +win at end), then erase metadata + head of userdata so
+     Android reformats both on first boot (same as fastboot -w). Nothing outside LUN0 is touched. -->
+<data>
+  <program filename="lun0_gpt_main_new.bin"   label="PrimaryGPT" physical_partition_number="0" start_sector="0"                   num_partition_sectors="6" SECTOR_SIZE_IN_BYTES="4096"/>
+  <program filename="lun0_gpt_backup_new.bin" label="BackupGPT"  physical_partition_number="0" start_sector="NUM_DISK_SECTORS-5." num_partition_sectors="5" SECTOR_SIZE_IN_BYTES="4096"/>
+  <erase label="metadata" physical_partition_number="0" start_sector="4203304" num_partition_sectors="16384" SECTOR_SIZE_IN_BYTES="4096"/>
+  <erase label="userdata" physical_partition_number="0" start_sector="4350760" num_partition_sectors="16384" SECTOR_SIZE_IN_BYTES="4096"/>
+</data>

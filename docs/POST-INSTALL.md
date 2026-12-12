@@ -1,0 +1,143 @@
+# Post-install: drivers and helper tasks (on the phone, under Windows)
+
+> The steps below are the ones used on the development phone, in the order that works. They were run one by one over
+> SSH during development. **They have never been run as a single fresh-install pass**, so read each script before you
+> run it. Run everything from an **elevated** PowerShell with `-ExecutionPolicy Bypass`.
+
+You need a USB-C hub with keyboard and mouse (touch only works after step 3), plus a way to copy files to the phone:
+a USB stick, or the network once Wi-Fi is up.
+
+## 0. Prepare
+
+1. Copy the release zip (`nx789j-woa-drivers-*.zip`) and this repo to the phone, e.g. to `C:\nx`.
+2. Make the staging folder all the scripts expect: `C:\peach-stage1\`. Put in it:
+   - `fw\`: the Wi-Fi firmware set from your `modem_a` (see INSTALL step 2)
+   - `bt\`: `brhbtfw20.tlv` + `brhbtnv20.*` from your `bluetooth_a`
+   - `nxwlan\devcon.exe`: `devcon` from the WDK (Tools\arm64). The scripts use it to create the root-enumerated
+     devices.
+3. Trust the test certificate (the drivers are signed with it):
+   ```powershell
+   certutil -addstore Root C:\nx\cert\NX789J-Test.cer
+   certutil -addstore TrustedPublisher C:\nx\cert\NX789J-Test.cer
+   ```
+   The BCD made by `build_win_vhdx.ps1` already has test-signing on (`bcdedit /set testsigning on`).
+4. **Disable standby** (open bug, the phone never wakes):
+   ```powershell
+   powercfg /change standby-timeout-ac 0
+   powercfg /change standby-timeout-dc 0
+   ```
+
+## 1. Crash recovery first
+
+`tools/win/phone/crashsetup.ps1`. Copy `services\nxwdt.sys` to `C:\peach-stage1\nxwdt.sys` first. The script:
+- installs `nxwdt` (bugcheck → reset, Gunyah watchdog)
+- sets AutoReboot and small dumps
+- turns off Automatic Repair, which you cannot click through without touch
+
+## 2. ACPI table (touch device + USB-C connector)
+
+The touch controller (`ACPI\NXTS0001`) and the USB-C connector (`ACPI\NXUC0001`) are not in the DSDT that the UEFI
+build ships. Load `install/acpi/dsdt_nx789j.aml` as a test-signing DSDT override:
+```powershell
+C:\nx\tools\win\phone\acpiov.ps1 -Aml C:\nx\install\acpi\dsdt_nx789j.aml
+```
+Reboot. Undo with `acpiov.ps1 -Remove`. The source is `install/acpi/dsdt_nx789j.dsl`. It is a disassembly of the
+build's DSDT plus `\_SB.NXTS`, `\_SB.UCSI` and `URSE=1`. If your UEFI build differs, merge
+`ui/touch/dsdt_nxtouch.dsl` and the UCSI device into your own DSDT instead of using this file.
+
+## 3. Touch + keys
+
+```powershell
+pnputil /add-driver C:\nx\drivers\nxtouch\nxtouch.inf /install
+New-Item HKLM:\SYSTEM\CurrentControlSet\Services\nxtouch\Parameters -Force | Out-Null
+Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\nxtouch\Parameters Arm 2 -Type DWord
+```
+`Arm`: 0 = off, 1 = one boot, 2 = persistent. A failsafe counter disarms the driver after 2 boots that fail to start
+touch. Start with `Arm 1` if you want to be careful. Everything else runs on code defaults.
+
+Keys (power/volume):
+```powershell
+C:\peach-stage1\nxwlan\devcon.exe install C:\nx\drivers\nxkeys\nxkeys.inf root\nxkeys
+```
+
+## 4. Battery, charging, USB-C roles
+
+1. Make sure `\EFI\nx\adsp` exists on the ESP (INSTALL step 4). It makes the boot app start the ADSP at every boot.
+   ```powershell
+   mountvol S: /s; Get-ChildItem S:\EFI\nx; mountvol S: /d
+   ```
+2. Battery driver: copy `drivers\nxbatt` to `C:\peach-stage1\nxbatt` and run `tools/win/phone/nxbatt_install.ps1`.
+   This uses `Arm 1`. Set `Arm` to `2` under `Services\nxbatt\Parameters` once it works.
+3. USB-C connector manager:
+   ```powershell
+   pnputil /add-driver C:\nx\drivers\nxucm\nxucm.inf /install
+   ```
+   Host/device role then follows what is plugged in. The role is applied through
+   `Enum\ACPI\QCOM0C8B\0\Device Parameters\RoleSwitchMode` (1 = host, 2 = function).
+4. `C:\peach-stage1\adsp.enabled` (an empty file) tells `autoarm.ps1` to keep re-asserting the ADSP flags.
+
+## 5. Wi-Fi (2.4 GHz)
+
+The Wi-Fi chip's PCIe link and its interrupt/DMA setup are done by the boot app, but only when the one-shot flags
+`\EFI\nx\pcie-once` and `peach-v2m-once` are on the ESP. `autoarm.ps1` re-arms them after every healthy boot.
+
+1. Driver for the PCI device, then the parameters (a `pnputil /delete-driver` wipes them, so re-run this after any
+   reinstall):
+   ```powershell
+   pnputil /add-driver C:\nx\drivers\nxpeach\nxpeach.inf /install
+   C:\nx\ui\wifi\phone\peachparams.ps1 -Mode 11 -WlanArm 2
+   ```
+   `peachparams.ps1` refuses to run if `fw\amss20.bin` does not match the hash it expects. It also calls
+   `C:\peach-stage1\v2m_boot.ps1` (copy `tools\win\v2m_boot.ps1` there) to arm the ESP flags.
+2. WiFiCx front end (native Windows Wi-Fi UI):
+   ```powershell
+   C:\peach-stage1\nxwlan\devcon.exe install C:\nx\drivers\nxwifi\nxwifi.inf root\nxwifi
+   New-Item HKLM:\SYSTEM\CurrentControlSet\Services\nxwifi\Parameters -Force | Out-Null
+   Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\nxwifi\Parameters Arm 2 -Type DWord
+   ```
+3. Boot tasks. Copy the scripts from `ui/wifi/phone` to `C:\peach-stage1\`, then:
+   - `tools/win/phone/autoarm_install.ps1`: task `nx-wifi-autoarm`, re-arms the flags each healthy boot (max 3 failed
+     boots in a row, then it stops)
+   - `ui/wifi/phone/wifikeep_install.ps1`: task `nx-wifi-keep`, reconnects when WlanSvc gives up
+   - optionally `ui/wifi/phone/wlanguard_install.ps1`: falls back if a trial boot gets no network
+4. Reboot. Connect from the normal Windows network flyout. 2.4 GHz WPA2-PSK only; 5 GHz networks will not show up.
+
+Never create `peach-msi-once` or `peach-imsi-once` on the ESP, and leave every `W5*` switch at 0. See
+[KNOWN-ISSUES](KNOWN-ISSUES.md).
+
+## 6. Bluetooth
+
+Copy `drivers\nxbt` to `C:\peach-stage1\nxbt`, then:
+```powershell
+C:\nx\tools\win\phone\btinst.ps1 -Mode 1
+```
+Bluetooth then appears in Settings. A2DP headphones work. Hands-free does not.
+
+## 7. CPU scaling and fan
+
+```powershell
+Copy-Item C:\nx\services\nxclk.sys, C:\nx\services\nxtemp.sys C:\Windows\System32\drivers\
+sc.exe create nxclk type= kernel start= auto binPath= System32\drivers\nxclk.sys
+sc.exe create nxtemp type= kernel start= auto binPath= System32\drivers\nxtemp.sys
+```
+`nxclk` follows the Windows power mode (best power efficiency / balanced / best performance). `Eco=1` under its
+Parameters key adds a 90 °C step limiter. By default, thermal limiting is left to Qualcomm's firmware.
+
+## 8. Remote access (optional)
+
+- **OpenSSH server:** `tools/win/nxssh.ps1`. Put your own public key in it first.
+- **USB cable link to a PC.** On the phone, run `tools/win/phone/usbfncfg.ps1`, then `tools/nxlink/phone/install.ps1`
+  (compiles and installs the `nxlink` service). On the PC, run `pc\nxlinkpc.exe`, ideally through
+  `tools/nxlink/pc/install-elevated.ps1` so it can recover dropped links. Then `ssh -p 2222 nx@127.0.0.1` reaches the
+  phone. The PC side needs no driver (WinUSB through MS OS descriptors).
+- **Wi-Fi:** plain SSH to the phone's IP (`PHONE_IP` in the scripts), or Tailscale.
+
+## Checking it worked
+
+- Device Manager: no yellow marks on the NX devices (`nxtouch`, `nxkeys`, `nxbatt`, `nxucm`, `nxpeach`, `nxwifi`,
+  `nxbt`).
+- Taskbar: battery percentage, and Wi-Fi with networks listed.
+- Each driver writes its state under `HKLM\SYSTEM\CurrentControlSet\Services\<driver>\Parameters`: phase
+  strings, counters and error codes. That is the first place to look when something is off. The meanings are in the
+  per-driver `TEST.md` / `RESULTS.md` files.
+- `C:\peach-stage1\autoarm.log` shows the boot task's decisions.

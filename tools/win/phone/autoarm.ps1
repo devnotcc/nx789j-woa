@@ -1,29 +1,42 @@
 # autoarm.ps1 (boot task, SYSTEM): if C:\peach-stage1\autoarm.enabled exists and THIS boot's Wi-Fi link came up
-# ("NX Wi-Fi" Up within 4 min), arm mode 10 for the next boot (BhiArm=1 + ESP pcie-once/peach-v2m-once, no reboot).
-# A boot that crashed or never linked is not re-armed, so a bad state cannot loop.
+# ("Wi-Fi" = WiFiCx nxwifi, or legacy "NX Wi-Fi", Up within 4 min), arm mode 11 (PeachWlan, WlanArm=2) for the next
+# boot (BhiArm=1 + ESP pcie-once/peach-v2m-once, no reboot). C:\peach-stage1\mode10.force keeps the old nxwlan mode 10.
+# A boot that reached this task (Windows healthy 4 min) but never linked is still re-armed, at most 3 boots in a row
+# (C:\peach-stage1\autoarm.fails); after that it stops, so a bad state cannot loop forever.
+# ADSP (battery/charging/PD/USB-C) does NOT depend on Wi-Fi (2026-12-06): UEFI loads it every boot from the persistent
+# ESP flag \EFI\nx\adsp. This task re-asserts that flag (+ adsp-once) FIRST, before the Wi-Fi wait.
+# Undo: delete S:\EFI\nx\adsp (mountvol S: /s), or from Android mount the ESP (sda13, vfat) and delete EFI/nx/adsp.
 $log = 'C:\peach-stage1\autoarm.log'
 function L($m) { "{0:yyyy-MM-dd HH:mm:ss} $m" -f (Get-Date) | Add-Content $log }
 if (!(Test-Path C:\peach-stage1\autoarm.enabled)) { L 'disabled'; exit }
 $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters'
-# monotonic: the boot-time clock sync jumps Get-Date by hours (phone RTC is UTC)
-$sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
-while ($sw.Elapsed.TotalMinutes -lt 4) {
-  $a = Get-NetAdapter -Name 'NX Wi-Fi' -ErrorAction SilentlyContinue
-  if ($a -and $a.Status -eq 'Up') { $up = $true; break }
-  Start-Sleep 10
-}
-$phase = (Get-ItemProperty $k -ErrorAction SilentlyContinue).ConnectPhase
-if (!$up) { L "link not up this boot (phase=$phase), not re-arming"; exit }
-if ((Get-FileHash C:\peach-stage1\fw\amss20.bin).Hash -ne '2453ABD681C65D829E977C36526C7C501B5F6ECE2A268B5B10A1B555781E3C85') { L 'firmware mismatch'; exit }
-Set-ItemProperty $k ImsiMode 10 -Type DWord
-Set-ItemProperty $k BhiArm 1 -Type DWord
-& C:\peach-stage1\v2m_boot.ps1 -NoReboot | Out-Null
-# ADSP (battery/charging) rides on the same rule: re-arm only after a healthy boot
 $adsp = 'no'
 if (Test-Path C:\peach-stage1\adsp.enabled) {
   mountvol S: /s | Out-Null
+  if (!(Test-Path S:\EFI\nx\adsp)) { Set-Content -LiteralPath S:\EFI\nx\adsp -Value 1 -Encoding ascii }
   Set-Content -LiteralPath S:\EFI\nx\adsp-once -Value 1 -Encoding ascii
   mountvol S: /d | Out-Null
   $adsp = 'yes'
 }
-L "link up (phase=$phase), armed next boot (adsp $adsp)"
+# monotonic: the boot-time clock sync jumps Get-Date by hours (phone RTC is UTC)
+$sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
+while ($sw.Elapsed.TotalMinutes -lt 4) {
+  $a = Get-NetAdapter -Name 'Wi-Fi','NX Wi-Fi' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up'
+  if ($a) { $up = $true; break }
+  Start-Sleep 10
+}
+$phase = (Get-ItemProperty $k -ErrorAction SilentlyContinue).ConnectPhase
+$ff = 'C:\peach-stage1\autoarm.fails'
+$fails = 0; if (Test-Path $ff) { $fails = [int](Get-Content $ff) }
+if ($up) { Set-Content $ff 0 } else {
+  if ($fails -ge 3) { L "link not up this boot (phase=$phase), $fails failed boots in a row, not re-arming Wi-Fi (adsp $adsp)"; exit }
+  $fails++; Set-Content $ff $fails
+  L "link not up this boot (phase=$phase), re-arming anyway (failed boot $fails of 3)"
+}
+if ((Get-FileHash C:\peach-stage1\fw\amss20.bin).Hash -ne '2453ABD681C65D829E977C36526C7C501B5F6ECE2A268B5B10A1B555781E3C85') { L "firmware mismatch (adsp $adsp)"; exit }
+$mode = if (Test-Path C:\peach-stage1\mode10.force) { 10 } else { 11 }
+Set-ItemProperty $k ImsiMode $mode -Type DWord
+Set-ItemProperty $k WlanArm 2 -Type DWord
+Set-ItemProperty $k BhiArm 1 -Type DWord
+& C:\peach-stage1\v2m_boot.ps1 -NoReboot | Out-Null
+if ($up) { L "link up via $($a[0].Name), armed mode $mode next boot (adsp $adsp)" } else { L "armed mode $mode next boot after a failed link (adsp $adsp)" }

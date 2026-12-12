@@ -1,0 +1,8 @@
+<?xml version="1.0" ?>
+<!-- EDL fallback (2026-12-11): original Android boot_a (sha 4c2a9c92...) + the known-good LUN4 GPT dumped
+     from the running phone on 2026-12-11 (clears any "unbootable" slot flag). Primary AND backup GPT. -->
+<data>
+  <program filename="orig_boot_a.img"      label="boot_a"     physical_partition_number="4" start_sector="113318"              num_partition_sectors="24576" SECTOR_SIZE_IN_BYTES="4096"/>
+  <program filename="good_gpt_main4.bin"   label="PrimaryGPT" physical_partition_number="4" start_sector="0"                   num_partition_sectors="6"     SECTOR_SIZE_IN_BYTES="4096"/>
+  <program filename="good_gpt_backup4.bin" label="BackupGPT"  physical_partition_number="4" start_sector="NUM_DISK_SECTORS-5." num_partition_sectors="5"     SECTOR_SIZE_IN_BYTES="4096"/>
+</data>

@@ -586,7 +586,7 @@ done-35 (the big one - static reverse engineering only, nothing runs on the phon
    when you have something solid, then continue in done-36.
 
 ## 2026-12-06 16:00 - step 35 (0.29.0.0) FrameDecode 1: BREAKTHROUGH - clean data
-- Offline check (analysis\s33_decoded_results.txt): mid finger = one compact blob at (10,19), top-left = (17,1). 
+- Offline check (analysis\s33_decoded_results.txt): mid finger = one compact blob at (10,19), top-left = (17,1).
 - On the phone, FrameDecode 1 + Sign 2 + AxisFlags 2, no freq lock, untouched 30 s: MaxPos 37 / MaxNeg 27 (!), 0 outliers,
   0 two-state nodes, 0 spatial/temporal rejects, 0 events, 241 fps, ReadErr 0.
 - FrameTouchReport 1 enabled at 16:00 (Arm 1, one-shot), untouched 15 s: 0 events. Waiting for the owner to touch.

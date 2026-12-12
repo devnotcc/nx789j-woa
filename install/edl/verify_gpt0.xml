@@ -1,0 +1,5 @@
+<?xml version="1.0" ?>
+<data>
+  <read filename="ver_gpt_main0.bin"   physical_partition_number="0" start_sector="0" num_partition_sectors="6" SECTOR_SIZE_IN_BYTES="4096" label="PrimaryGPT"/>
+  <read filename="ver_gpt_backup0.bin" physical_partition_number="0" start_sector="NUM_DISK_SECTORS-5." num_partition_sectors="5" SECTOR_SIZE_IN_BYTES="4096" label="BackupGPT"/>
+</data>

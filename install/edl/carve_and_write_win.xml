@@ -1,0 +1,11 @@
+<?xml version="1.0" ?>
+<!-- ONE EDL session: carve LUN0 (= carve_lun0.xml) + write the Windows ESP and win partitions from sparse images.
+     esp start 35045120 (131072 sectors), win start 35176192 (26214651 sectors) - from layout.txt. -->
+<data>
+  <program filename="lun0_gpt_main_new.bin"   label="PrimaryGPT" physical_partition_number="0" start_sector="0"                   num_partition_sectors="6" SECTOR_SIZE_IN_BYTES="4096"/>
+  <program filename="lun0_gpt_backup_new.bin" label="BackupGPT"  physical_partition_number="0" start_sector="NUM_DISK_SECTORS-5." num_partition_sectors="5" SECTOR_SIZE_IN_BYTES="4096"/>
+  <erase label="metadata" physical_partition_number="0" start_sector="4203304" num_partition_sectors="16384" SECTOR_SIZE_IN_BYTES="4096"/>
+  <erase label="userdata" physical_partition_number="0" start_sector="4350760" num_partition_sectors="16384" SECTOR_SIZE_IN_BYTES="4096"/>
+  <program filename="esp.simg" label="esp" sparse="true" physical_partition_number="0" start_sector="35045120" num_partition_sectors="131072"   SECTOR_SIZE_IN_BYTES="4096"/>
+  <program filename="win-coarse.simg" label="win" sparse="true" physical_partition_number="0" start_sector="35176192" num_partition_sectors="26214651" SECTOR_SIZE_IN_BYTES="4096"/>
+</data>

@@ -22,7 +22,7 @@ tested it unchanged. Result: SERVICE_READY + EXT + EXT2, DP common/pdev rings pu
    event (ath12k `ath12k_mgmt_rx_event`), or the minimum RX ring needed if the firmware insists on delivering them
    over a DP ring. Parse BSSID, SSID, channel/frequency, RSSI, capability and security (RSN/WPA IEs). Log scan events
    (started/channel/completed reason) and up to ~32 unique BSS entries to the registry (`ScanBss` binary + a readable
-   `ScanList` REG_MULTI_SZ like `aa:bb:cc:dd:ee:ff  2437  -55  WPA2  MySSID`), plus counters.
+   `ScanList` REG_MULTI_SZ like `aa:bb:cc:xx:xx:xx  2437  -55  WPA2  MySSID`), plus counters.
 4. Clean stop: WMI_STOP_SCAN on timeout, VDEV_DELETE, keep the retained-DMA rules on any error.
 5. Same bar: `build.sh` + `Package.ps1`, version 0.12.0.0, TEST.md runbook + interpretation (what a good run looks
    like), PLAN.md, update `DATA-PATH.md` with what the WiFiCx scan task now needs, then create `wifi\drv\done12` last.

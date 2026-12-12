@@ -153,19 +153,25 @@ class Link
     public void Watchdog()
     {
         int bad = 0, lastCycle = Environment.TickCount - 60000;
-        bool lastOk = true;
+        bool lastOk = true, asleep = false; int lastErr = 0;
         Log("watchdog start");
         for (;;) {
             Thread.Sleep(3000);
-            if (!up) { bad = 0; continue; }
+            if (!up) { bad = 0; asleep = false; continue; }
             var c = new byte[1]; int got; bool ok;
             // not under wlock: a bulk write to an unconfigured phone blocks forever while holding it
             var u = usb;
             if (u == IntPtr.Zero) continue;
             ok = W.WinUsb_ControlTransfer(u, new W.Setup { Rt = 0x80, Req = 8, Len = 1 }, c, 1, out got, IntPtr.Zero)
                  && got == 1 && c[0] != 0;
-            if (ok != lastOk) { lastOk = ok; Log("config probe " + (ok ? "ok" : "failed " + Marshal.GetLastWin32Error())); }
-            if (ok) { bad = 0; continue; }
+            int perr = ok ? 0 : Marshal.GetLastWin32Error();
+            if (ok != lastOk || perr != lastErr) { lastOk = ok; lastErr = perr; Log("config probe " + (ok ? "ok" : "failed " + perr)); }
+            if (ok) { bad = 0; asleep = false; continue; }
+            // only a STALL (31) means "phone unconfigured"; a timeout (121) is a suspended phone (Modern Standby) -
+            // cycling its port then knocks it off the bus (and froze the phone twice). After a timeout the probe can
+            // turn into a STALL while the phone is still asleep, so never cycle until a probe has succeeded again.
+            if (perr == 121) asleep = true;
+            if (perr != 31 || asleep) { bad = 0; continue; }
             if (++bad < 2 || Environment.TickCount - lastCycle < 30000) continue;
             lastCycle = Environment.TickCount; bad = 0;
             Log("phone lost its USB configuration -> cycling port: " + CyclePort());
