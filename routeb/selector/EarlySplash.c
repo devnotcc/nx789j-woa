@@ -159,7 +159,7 @@ unsigned PianoEarlyChoose(CONST VOID *Fdt,unsigned DefaultTarget) {
          (Now&(PIANO_EARLY_KEY_UP|PIANO_EARLY_KEY_DOWN))!=
              (PIANO_EARLY_KEY_UP|PIANO_EARLY_KEY_DOWN)) {
         if(Pressed&PIANO_EARLY_KEY_UP)Selected=PIANO_BOOT_REQUEST_NONE;
-        if(Pressed&PIANO_EARLY_KEY_DOWN)Selected=PIANO_BOOT_REQUEST_LINUX;
+        if(Pressed&PIANO_EARLY_KEY_DOWN)Selected=PIANO_BOOT_REQUEST_UEFI_MENU;
         if(Pressed&(PIANO_EARLY_KEY_UP|PIANO_EARLY_KEY_DOWN)) {
           Shown=Seconds=3;
           PianoEarlyDrawChoice(Selected,3,HaveKeys,0);

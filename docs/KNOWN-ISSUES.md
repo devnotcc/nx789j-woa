@@ -57,6 +57,11 @@ automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with PO
 
 ## Fixed (for reference)
 
+**Vol-Down at the picker started Windows without Wi-Fi, ADSP and fan (2026-12-26).**
+The picker asked the UEFI for Linux instead of its menu. With no Linux installed, the UEFI fell back to
+`\EFI\BOOT\BOOTAA64.EFI` (plain Windows) and `UsbHost.efi` never ran. If you built your `boot_a` image before this fix,
+rebuild the picker and the image. A correct start shows a 5-second Windows countdown, then waits about 30 seconds.
+
 - Touch input stopped after ~7 minutes, and an interrupt storm kept the prime cores boosted. Cause: Windows interrupt
   steering under Gunyah. Fixed by pinning the IRQ to CPU0 in `nxtouch.inf`. The USB controller IRQs are pinned the same
   way.
