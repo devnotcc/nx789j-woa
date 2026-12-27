@@ -115,6 +115,7 @@ static NTSTATUS NxtouchDisplayPowerCb(LPCGUID SettingGuid, PVOID Value, ULONG Va
         InterlockedExchange(&d->DisplayOff, 1);
         d->DisplayOffCount++;
     } else {
+        if (d->DisplayOff) d->DisplayOnAt = NxNow();
         InterlockedExchange(&d->DisplayOff, 0);
         d->DisplayOnCount++;
     }
@@ -619,7 +620,7 @@ static VOID TouchWorker(PVOID Ctx)
 
             {
                 LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
-                BOOLEAN nowIdle = (idleFrameMs != 0 && !hadTouch && qpcFreq.QuadPart > 0 &&
+                BOOLEAN nowIdle = (idleFrameMs != 0 && !hadTouch && !FrameTouchLearning(d) && qpcFreq.QuadPart > 0 &&
                                    (ULONGLONG)(now - lastActiveQpc.QuadPart) * 1000ULL / (ULONGLONG)qpcFreq.QuadPart >= idleAfterMs);
                 if (nowIdle != idle) {
                     idle = nowIdle;
@@ -674,7 +675,10 @@ static VOID TouchWorker(PVOID Ctx)
                 NtRegDword(L"DisplayResumeOkCount", d->DisplayResumeOkCount);
                 NtRegDword(L"DisplayResumeErrCount", d->DisplayResumeErrCount);
                 NtRegDword(L"DisplayResumeSpiReinitCount", d->DisplayResumeSpiReinitCount);
-                if (d->FrameTouch != 0) FrameTouchResetBaseline(d);
+                if (d->FrameTouch != 0) FrameTouchResume(d);
+                NtRegDword(L"ResumeInitMs", (ULONG)((NxNow() - d->DisplayOnAt) / 10000ULL));
+                d->ResumeWatch = TRUE;
+                lastActiveQpc = KeQueryPerformanceCounter(NULL);        // 0.33: full frame rate, someone is about to touch it
                 d->PrevIrqLow = FALSE;
                 KeClearEvent(&d->IrqEvent);
                 if (useHwIrq) GoodixEnableTlmmIrq(d, TRUE);
@@ -738,6 +742,10 @@ static VOID TouchWorker(PVOID Ctx)
                 if (NT_SUCCESS(st) && hasFrame) {
                     BOOLEAN allowVhf = !(d->Mode == NxTouchModeIrq && d->FrameTouch != 0 && d->FrameTouchReport == 0);
                     if (cnt > 0) d->TouchEventCount++;
+                    if (cnt > 0 && d->ResumeWatch) {
+                        d->ResumeWatch = FALSE;
+                        NtRegDword(L"ResumeFirstTouchMs", (ULONG)((NxNow() - d->DisplayOnAt) / 10000ULL));
+                    }
                     if (cnt > 0 || hadTouch) {
                         if (allowVhf)
                             (void)NxtouchVhfSubmit(d, contacts, cnt);

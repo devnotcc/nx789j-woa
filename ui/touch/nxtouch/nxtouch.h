@@ -230,6 +230,8 @@ typedef struct _NXTOUCH_DEV {
     ULONG D0EntryCount, D0ExitCount;
     PVOID DisplayPowerHandle;
     volatile LONG DisplayOff;
+    ULONGLONG DisplayOnAt;      // interrupt time of the last screen-on
+    BOOLEAN ResumeWatch;        // report the first touch after it
     ULONG DisplayOffCount, DisplayOnCount;
     ULONG DisplayResumeOkCount, DisplayResumeErrCount, DisplayResumeSpiReinitCount;
 
@@ -332,6 +334,9 @@ VOID GoodixFrameDecrypt(const UCHAR *Src, UCHAR *Dst, ULONG Len);
 NTSTATUS FrameTouchInit(NXTOUCH_DEV *d);
 VOID FrameTouchDeinit(NXTOUCH_DEV *d);
 VOID FrameTouchResetBaseline(NXTOUCH_DEV *d);
+static __forceinline ULONGLONG NxNow(VOID) { ULONG64 q; return KeQueryInterruptTimePrecise(&q); }      // 100 ns
+VOID FrameTouchResume(NXTOUCH_DEV *d);
+BOOLEAN FrameTouchLearning(NXTOUCH_DEV *d);
 NTSTATUS FrameTouchProcessIrq(NXTOUCH_DEV *d, NXTOUCH_CONTACT *Out, ULONG *OutCount, BOOLEAN *HasFrame);
 VOID FrameTouchFlushSec(NXTOUCH_DEV *d);
 

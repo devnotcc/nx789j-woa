@@ -3,6 +3,8 @@
 
 #define SETTLE_FRAMES           32UL
 #define BASE_CALIB_FRAMES       64UL
+#define RESUME_SETTLE_FRAMES    8UL     // 0.33: after the screen was off, before the old baseline is checked
+#define RESUME_BAD_DIV          8UL     // more than 1/8 of the nodes off: learn anew (a finger covers about 20 of 720)
 #define BASE_CALIB_FRAMES_HIGH  256UL
 #define RELEARN_SOLO_FRAMES     480UL
 #define STEP_HIST_BINS          32UL
@@ -79,6 +81,7 @@ typedef struct _NXTOUCH_FRAME_STATE {
     SHORT LastRaw[GOODIX_MAX_NODES];
     SHORT MedRaw[GOODIX_MAX_NODES];
     BOOLEAN BaseReady;
+    BOOLEAN Resume;             // 0.33: screen just came on, the old baseline still has to be checked
     ULONG BaseCount;
     LONG BaseSum[GOODIX_MAX_NODES];
     LONG BaseQ8[GOODIX_MAX_NODES];
@@ -380,6 +383,7 @@ VOID FrameTouchResetBaseline(NXTOUCH_DEV *d)
     NXTOUCH_FRAME_STATE *st = (NXTOUCH_FRAME_STATE *)d->FrameState;
     if (!st) return;
     st->BaseReady = FALSE;
+    st->Resume = FALSE;
     st->BaseCount = 0;
     st->SettleCount = 0;
     st->MinMaxInit = FALSE;
@@ -420,6 +424,62 @@ VOID FrameTouchResetBaseline(NXTOUCH_DEV *d)
     NtRegDword(L"FrameTwoStateNodes", 0);
     NtRegDword(L"FrameTwoStateSmallNodes", 0);
     ApplyFrameChipModes(d);
+}
+
+// 0.33: the screen was off. The untouched panel reads the same as before, so keep what was learned (0.4 s at best, seconds at the
+// idle frame rate) and only check it against the first frames. Fingers that are already down don't spoil it that way.
+VOID FrameTouchResume(NXTOUCH_DEV *d)
+{
+    NXTOUCH_FRAME_STATE *st = (NXTOUCH_FRAME_STATE *)d->FrameState;
+    if (!st) return;
+    if (!st->BaseReady || !st->QuietBaselineOk || st->GridIsDiff || d->FrameTouchSign == 1UL) {
+        FrameTouchResetBaseline(d);
+        return;
+    }
+    st->Resume = TRUE;
+    st->SettleCount = 0;
+    st->RingIdx = 0;
+    st->RingFilled = 0;
+    st->QuietBaselineOk = FALSE;        // until proven again: more than 5 contacts at once mean ghosts, learn anew
+    st->QuietFrames = 0;
+    st->ActiveContacts = 0;
+    st->PeakHistIdx = 0;
+    st->DecimCtr = 0;
+    st->PalmHoldoff = 0;
+    st->PalmActive = FALSE;
+    RtlZeroMemory(st->Tracks, sizeof(st->Tracks));
+    RtlZeroMemory(st->PeakHist, sizeof(st->PeakHist));
+    RtlZeroMemory(st->TrigStreak, sizeof(st->TrigStreak));
+    RtlZeroMemory(st->HighSoloStreak, sizeof(st->HighSoloStreak));
+    ApplyFrameChipModes(d);
+}
+
+BOOLEAN FrameTouchLearning(NXTOUCH_DEV *d)
+{
+    NXTOUCH_FRAME_STATE *st = (NXTOUCH_FRAME_STATE *)d->FrameState;
+    return st && !st->GridIsDiff && (!st->BaseReady || st->Resume);
+}
+
+static BOOLEAN ResumeCheck(NXTOUCH_DEV *d, NXTOUCH_FRAME_STATE *st, ULONG n, LONG thresh)
+{
+    ULONG bad = 0;
+    LONG most = 0;
+    for (ULONG i = 0; i < n; i++) {
+        LONG a = (LONG)st->MedRaw[i] - (st->BaseQ8[i] >> 8), b;
+        if (a < 0) a = -a;
+        if (st->IsTwoState[i]) {
+            b = (LONG)st->MedRaw[i] - (st->BaseLoQ8[i] >> 8);
+            if (b < 0) b = -b;
+            if (b < a) a = b;
+        }
+        if (a > thresh) bad++;
+        if (a > most) most = a;
+    }
+    NtRegDword(L"ResumeBadNodes", bad);
+    NtRegDword(L"ResumeMaxDiff", (ULONG)most);
+    NtRegDword(L"ResumeKept", bad <= n / RESUME_BAD_DIV);
+    NtRegDword(L"ResumeReadyMs", (ULONG)((NxNow() - d->DisplayOnAt) / 10000ULL));
+    return bad <= n / RESUME_BAD_DIV;
 }
 
 static VOID CaptureDumpFrame(NXTOUCH_DEV *d, NXTOUCH_FRAME_STATE *st)
@@ -566,6 +626,10 @@ NTSTATUS FrameTouchProcessIrq(NXTOUCH_DEV *d, NXTOUCH_CONTACT *Out, ULONG *OutCo
         CaptureDumpFrame(d, st);
 
     // Discard first SETTLE_FRAMES valid frames so FrameFreqLock/FrameDataMode settles before calibration
+    if (st->Resume && st->SettleCount < RESUME_SETTLE_FRAMES) {
+        st->SettleCount++;
+        return STATUS_SUCCESS;
+    }
     if (!st->GridIsDiff && !st->BaseReady && st->SettleCount < SETTLE_FRAMES) {
         st->SettleCount++;
         return STATUS_SUCCESS;
@@ -600,6 +664,14 @@ NTSTATUS FrameTouchProcessIrq(NXTOUCH_DEV *d, NXTOUCH_CONTACT *Out, ULONG *OutCo
         for (i = 0; i < n; i++) {
             st->MedRaw[i] = Median5(st->Ring5[0][i], st->Ring5[1][i], st->Ring5[2][i],
                                     st->Ring5[3][i], st->Ring5[4][i]);
+        }
+    }
+
+    if (st->Resume) {
+        st->Resume = FALSE;
+        if (!ResumeCheck(d, st, n, (LONG)threshOff)) {
+            FrameTouchResetBaseline(d);
+            return STATUS_SUCCESS;
         }
     }
 

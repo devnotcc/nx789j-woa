@@ -61,7 +61,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | Charging | ✅ | USB-PD fast charging (18 V, ~40 W measured): the UEFI boot app starts the ADSP, which runs the charger firmware. |
 | Battery % and status | ✅ | `nxbatt`: percentage, charging state, rate, voltage, temperature, health, cycle count, estimated runtime. Taskbar icon works. |
 | Screen-on idle power | 🟡 | ~1.3 W whole phone (screen on, Wi-Fi associated). |
-| Modern Standby / sleep | 🟡 | Since 12-27 the phone survives standby and the power button wakes it (tested for 12 minutes). **With the released display driver the screen does not go dark:** it keeps showing the last picture and ignores touch until the next press. Fix in the source, being tested. |
+| Modern Standby / sleep | ✅ | Since 12-27: the power button switches the screen off and wakes the phone (standby tested for 12 minutes, the dark screen only briefly). Touch needs 3-5 s after waking, fix being tested. Hours of standby and battery drain not measured. |
 | Hibernate | ❌ | Not tested. |
 
 ## Multimedia and sensors

@@ -3,9 +3,11 @@
 ## Open
 
 **The screen seems to freeze when you press the power button.**
-Windows is in standby, but the display driver in release 2026.12.27 does not switch the panel off, so it keeps showing the last picture and
-touch does nothing. Press the power button again to go on. `drivers/nxdisp` in the source now sends the panel "off" and "on"; that is
-still being tested.
+Fixed: the first upload of release 2026.12.27 left the panel on in standby, so it kept showing the last picture and touch did nothing.
+Download the graphics zip again (display driver 2.361.2242 or newer).
+
+**Touch needs 3-5 seconds after waking.** `nxtouch` learned the untouched state of the panel anew after every wake, at its slow idle rate.
+Version 0.33 keeps what it knew and checks it against the first frames; still being tested.
 
 **Graphics: phone resets or a torn picture on a new install.**
 Windows moves interrupts between cores, and the hypervisor cannot take that. `tools/win/phone/graphics_install.ps1` locks the routing
