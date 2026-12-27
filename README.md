@@ -45,7 +45,7 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | GPU (Adreno 830) | own drivers: `drivers/nxgpu` (GPU, up to 1200 MHz) and `drivers/nxdisp` (WDDM display driver: 144 Hz, brightness, Task Manager). **Direct3D 10/11, Vulkan, OpenGL 4.6** for ARM64, x64 and 32-bit programs; Direct3D 8/9 and 12 per game. Uses normal shared RAM, nothing is reserved. See [gpu/README.md](gpu/README.md) |
 | ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
 | Sleep / Modern Standby | works since 12-27: power button off and on; hours of standby and battery drain not measured |
-| Speakers | `ui/audio/nxaudio`: sound through the ADSP and both AW882xx amplifiers, with a fixed volume cap. New, tested on one phone only |
+| Speakers | `ui/audio/nxaudio`: sound through the ADSP and both AW882xx amplifiers, tuned separately for the earpiece and the bottom speaker, with a volume limit. New, tested on one phone only |
 | Headphone jack, microphones, sensors, camera, modem | not working |
 
 `PLAN.md` is the full, dated engineering log (hard rules, findings, every hardware test and its result).

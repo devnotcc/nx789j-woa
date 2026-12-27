@@ -68,7 +68,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 
 | Feature | State | Notes |
 |---|---|---|
-| Speakers | 🟡 | `nxaudio`: 48 kHz stereo, limited volume. No drop-outs in an 18 s test under full 3D load. Very new. |
+| Speakers | 🟡 | `nxaudio` 0.2: 48 kHz stereo, own tuning for the earpiece and the bottom speaker, limits for bass, peaks and heat. About 4 dB below Android's amplifier setting. Not tested for hours at full volume. |
 | Earpiece, microphones, 3.5 mm jack | ❌ | Bluetooth A2DP and USB audio devices work. |
 | Cameras | ❌ | |
 | Sensors (accelerometer, gyroscope, light, proximity) | ❌ | No auto-rotate. Rotate manually in Display settings. |
@@ -87,7 +87,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | nxucm (USB-C connector manager) | 0.1.4.0 | `ACPI\NXUC0001` |
 | nxgpu (GPU) | 7.23 | kernel service (no INF) |
 | nxdisp (display, Direct3D, OpenGL) | 2.361 | `ACPI\NXGP0001` |
-| nxaudio (speakers) | 0.1.1 | `root\nxaudio` |
+| nxaudio (speakers) | 0.2.0 | `root\nxaudio` |
 | nxclk (CPU + RAM speed), nxtemp (fan/temps), nxwdt 1.2 (crash/hang recovery) | — | kernel services (no INF) |
 | UsbHost.efi (UEFI boot app: USB, PCIe0, ADSP start, ACPI patches) | 2026-12-05 | `\EFI\nx\` on the ESP |
 

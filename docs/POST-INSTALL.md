@@ -171,8 +171,12 @@ Needs `nxbatt` 0.5.1 or newer (step 4), because the sound goes through its link 
    ```powershell
    C:\nx\tools\win\phone\audio_install.ps1
    ```
-3. Start with the Windows volume low. The driver has its own upper limit (`Att`, in 1/8 dB below full, 112 = -14 dB). Louder settings
-   have not been tested for long and could damage the speakers.
+3. Start with the Windows volume low. The driver has its own upper limit (`Loud`, in 1/8 dB below full; 48 = -6 dB is the default and
+   the most it accepts, a higher number is quieter). It also limits bass, peaks and heat, but that is not the maker's speaker
+   protection, and hours at full volume have not been tested. If you hear rattling, turn it down.
+
+The sound is corrected separately for the earpiece (left) and the bottom speaker (right). To compare with the plain sound, set the
+DWORD `Tone` to 0 under `HKLM\SYSTEM\CurrentControlSet\Services\nxaudio\Parameters`; it counts from the next sound after 8 s of silence.
 
 ## Checking it worked
 

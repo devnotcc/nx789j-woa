@@ -63,7 +63,12 @@ automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with PO
 `reg load` cannot open the 26300 image's registry hives. That is why every registry change happens on the phone in
 `firstboot.ps1`, not offline.
 
+**Speakers: possible tiny gaps.** In 13 minutes of video, 17 of 78,719 pieces of sound (10 ms each) were refilled late (nxaudio 0.1.1).
+Nobody has reported hearing it. The count is written to `C:\Windows\Temp\nxaudio.log` when the sound stops.
+
 ## Fixed (for reference)
+
+**Speakers muffled and quiet (fixed 2026-12-27, nxaudio 0.2.0).** The first version sent uncorrected sound to both speakers.
 
 **Freeze with the screen off (fixed 2026-12-27).** Windows put the whole chip into its deepest idle state, and no timer woke it from that.
 The ACPI table in `install/acpi` now switches off the idle states for whole clusters and the whole chip (`tools/patches/lpi_off.py`);

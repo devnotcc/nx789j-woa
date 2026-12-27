@@ -21,7 +21,10 @@ extern "C" {
 int _fltused = 1;
 int _purecall(void) { return 0; }
 }
-#define VER "0.1.1"
+#define VER "0.2.0"
+extern "C" {
+#include "tone.inc"
+}
 #define Q_PIECES 5
 #define FRAMES 480                              // 10 ms
 #define PIECE (FRAMES * 8)
@@ -52,7 +55,9 @@ static struct {
 } gS;
 static double gHx[2][2], gHy[2][2], gEnv;
 static double gBoost = 2.0;
+static BOOLEAN gTone = TRUE;                     // 0: the plain sound of 0.1
 static volatile LONG gMade, gEmpty;
+static BOOLEAN gToneUsed = TRUE;
 
 // 10 ms of sound for the speakers; silence while nothing plays. IRQL <= DISPATCH
 static void Take(LONG *out)
@@ -67,12 +72,14 @@ static void Take(LONG *out)
         for (i = 0; i < FRAMES; i++) {
             double y[2], m = 0, g;
             for (c = 0; c < 2; c++) {
-                double x = gS.bits == 16 ? ((SHORT *)(gS.buf + o))[c] / 32768.0 : ((LONG *)(gS.buf + o))[c] / 2147483648.0, v;
+                double v, x = gS.bits == 16 ? ((SHORT *)(gS.buf + o))[c] / 32768.0 : ((LONG *)(gS.buf + o))[c] / 2147483648.0;
+                if (gTone) { y[c] = x; continue; }
                 v = B0 * x + B1 * gHx[c][0] + B0 * gHx[c][1] - A1 * gHy[c][0] - A2 * gHy[c][1];
                 gHx[c][1] = gHx[c][0]; gHx[c][0] = x; gHy[c][1] = gHy[c][0]; gHy[c][0] = v;
                 y[c] = v * gBoost;
                 if (y[c] > m) m = y[c]; else if (-y[c] > m) m = -y[c];
             }
+            if (gTone) { Tone(y, gBoost); m = 0; }
             gEnv = m > gEnv ? m : gEnv * 0.99985;               // falls back over about 0.15 s
             g = gEnv > 0.98 ? 0.98 / gEnv : 1.0;
             for (c = 0; c < 2; c++) if (out) out[2 * i + c] = (LONG)(y[c] * g * 2147483000.0);
@@ -80,10 +87,11 @@ static void Take(LONG *out)
         }
         gS.last = was; gS.pos = was + FRAMES * gS.frame; gS.at = Now();
         if (step && gS.pos / step != was / step) for (k = 0; k < 8; k++) if (gS.ev[k]) KeSetEvent(gS.ev[k], 0, FALSE);
-        gMade++;
+        gMade++; gToneUsed = gTone;
     } else {
         if (out) RtlZeroMemory(out, PIECE);
         gHx[0][0] = gHx[0][1] = gHx[1][0] = gHx[1][1] = gHy[0][0] = gHy[0][1] = gHy[1][0] = gHy[1][1] = gEnv = 0;
+        if (gToneUsed) { ToneReset(); gToneUsed = FALSE; }
         gEmpty++;
     }
     KeReleaseSpinLock(&gS.lock, irql);
@@ -131,7 +139,7 @@ static void HwStop(void)
 }
 static BOOLEAN HwStart(void)
 {
-    ULONG st = 0, i, att = max(Reg(L"Att", 112), 64u);
+    ULONG st = 0, i, att;
     LONGLONG t0 = Now();
     const char *at = "link";
     if (!GprUp() || SpfState() != 1) { Log("the sound processor is not ready"); return FALSE; }
@@ -141,7 +149,10 @@ static BOOLEAN HwStart(void)
         gAmpLoaded = AmpInit(0) & AmpInit(1);
     }
     if (!SmmuAdsp(TRUE)) { Log("no smmu entry"); return FALSE; }
-    gBoost = min(max(Reg(L"Boost", 20), 10u), 80u) / 10.0;
+    gTone = Reg(L"Tone", 1) != 0;
+    // 48 = -6 dB: 6 V at the most, held down by Tone(). Without it there is no protection against bass, so stay at -14 dB
+    att = gTone ? max(Reg(L"Loud", 48), 48u) : 112;
+    gBoost = min(max(Reg(L"Boost", 20), 5u), 40u) / 10.0;
     RtlZeroMemory(gRing, PIECE * Q_PIECES);
     PrmCore(1, TRUE); PrmClk(RATE * 64);
     PinSet(126, 0xC4); PinSet(128, 0xC4); PinSet(129, 0xC4);

@@ -1,8 +1,8 @@
 # puts the sound driver on this phone (or updates it)
-param([int]$Att=0)
+param([int]$Loud=0)
 $p='HKLM:\SYSTEM\CurrentControlSet\Services\nxaudio\Parameters'
 if (!(Test-Path $p)) { New-Item $p -Force | Out-Null }
-if ($Att) { Set-ItemProperty $p Att $Att -Type DWord }
+if ($Loud) { Set-ItemProperty $p Loud $Loud -Type DWord }
 cd C:\peach-stage1\nxaudio
 $d='C:\peach-stage1\nxwlan\devcon.exe'
 if (Get-PnpDevice -ea 0 | ? { $_.HardwareID -contains 'root\nxaudio' }) { & $d update nxaudio.inf root\nxaudio } else { & $d install nxaudio.inf root\nxaudio }
