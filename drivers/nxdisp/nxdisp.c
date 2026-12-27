@@ -156,6 +156,9 @@ static ULONG gSubmits, gDone, gWaits, gLateWaits, gBlts;
 static LONGLONG gBltT;
 static ULONG BltUs(void) { LARGE_INTEGER f; KeQueryPerformanceCounter(&f); ULONG u = gBlts ? (ULONG)(gBltT * 1000000 / f.QuadPart / gBlts) : 0; gBltT = 0; gBlts = 0; return u; }
 static void BlHeat(void);
+static BOOLEAN PanelPower(BOOLEAN on);
+static void PanelWake(void);
+static volatile LONG gPanOff;
 static void HelperMain(PVOID x)
 {
     LARGE_INTEGER t;
@@ -539,7 +542,7 @@ static NTSTATUS StopDevice(const PVOID ctx)
 {
     UNREFERENCED_PARAMETER(ctx);
     Log("stop");
-    if (gMode >= 2) ScrStop();
+    if (gMode >= 2) { PanelWake(); ScrStop(); }
     Join(&gWorker, &gQStop);
     if (gUp) RegSet(L"Tries", 0);           // an orderly stop is not a failed start
     gUp = FALSE;
@@ -557,7 +560,13 @@ static VOID Unload(VOID)
 static NTSTATUS IoRequest(const PVOID c, ULONG s, PVIDEO_REQUEST_PACKET v) { UNREFERENCED_PARAMETER(c); UNREFERENCED_PARAMETER(s); UNREFERENCED_PARAMETER(v); return STATUS_NOT_SUPPORTED; }
 static BOOLEAN Isr(const PVOID c, ULONG m) { UNREFERENCED_PARAMETER(c); UNREFERENCED_PARAMETER(m); return FALSE; }
 static VOID Dpc(const PVOID c) { UNREFERENCED_PARAMETER(c); gDx.DxgkCbNotifyDpc(gDx.DeviceHandle); }
-static NTSTATUS SetPower(const PVOID c, ULONG uid, DEVICE_POWER_STATE s, POWER_ACTION a) { UNREFERENCED_PARAMETER(c); Log("power: uid %x state %u action %u", uid, s, a); return STATUS_SUCCESS; }
+static NTSTATUS SetPower(const PVOID c, ULONG uid, DEVICE_POWER_STATE s, POWER_ACTION a)
+{
+    UNREFERENCED_PARAMETER(c);
+    Log("power: uid %x state %u action %u", uid, s, a);
+    if (uid == 0 && gMode >= 2) PanelPower(s == PowerDeviceD0);     // 0 = the panel, the only screen
+    return STATUS_SUCCESS;
+}
 static VOID ResetDev(const PVOID c) { UNREFERENCED_PARAMETER(c); }
 static NTSTATUS Brightness(const PVOID c, PQUERY_INTERFACE q);
 static NTSTATUS QueryIf(const PVOID c, PQUERY_INTERFACE q)

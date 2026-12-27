@@ -833,6 +833,7 @@ static NTSTATUS APIENTRY Visibility(const HANDLE h, const DXGKARG_SETVIDPNSOURCE
     Log("visible: %u", A->Visible);
     gVisible = A->Visible;
     gDirty = 1; KeSetEvent(&gScrEvt, 2, FALSE);
+    if (gVisible && gPanDim && !gPanOff) PanelBright(gBright);
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY ScanLine(const HANDLE h, DXGKARG_GETSCANLINE *A)

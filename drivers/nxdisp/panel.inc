@@ -28,7 +28,7 @@ static BOOLEAN DsWait(ULONG reg, ULONG mask, ULONG want, ULONG ms)      // PASSI
         KeStallExecutionProcessor(5);
     }
 }
-static BOOLEAN DcsN(const UCHAR *b, ULONG n)                    // a write of two or three bytes
+static BOOLEAN DcsN(const UCHAR *b, ULONG n)                    // a write of one to three bytes
 {
     ULONG dma, dma1, trig, en;
     BOOLEAN ok;
@@ -37,7 +37,7 @@ static BOOLEAN DcsN(const UCHAR *b, ULONG n)                    // a write of tw
     DsSet(0x110, en | 1);
     DsSet(0x15C, 0x30006);
     DsSet(0x17C, 0xC0390000 | n);
-    DsSet(0x17C, (n == 3 ? 0xFF000000 | (ULONG)b[2] << 16 : 0xFFFF0000) | (ULONG)b[1] << 8 | b[0]);
+    DsSet(0x17C, (n == 3 ? 0xFF000000 | (ULONG)b[2] << 16 : 0xFFFF0000) | (n > 1 ? (ULONG)b[1] << 8 : 0xFF00) | b[0]);
     DsSet(0x3C, (dma & ~0xC0000000) | 0x14000000);
     DsSet(0x390, dma1 & ~2u);
     DsSet(0x4C, 8);
@@ -132,6 +132,32 @@ static BOOLEAN PanelRate(ULONG hz)
 // (zte,mdss-dsi-hbm-on-commands); registry BlMax sets another end, 2047 was the first one here.
 static ULONG gBlCap = 4094;                                     // the most the panel may get now; less while the battery is hot (BlHeat)
 static ULONG gBlLog, gBright = 100, gDbv;                               // what Windows asked for, in %; what the panel was told
+static volatile LONG gPanDim;                                    // gPanOff: the panel is off; gPanDim: it is on again, but still at brightness 0
+static BOOLEAN PanQuiet(void)                                   // pictures pause, so that the line to the panel is free
+{
+    LONGLONG end = Now() + 1000000;
+    gHold = 1; KeMemoryBarrier();
+    while (gFlying && Now() < end) { TimerWake(); KeStallExecutionProcessor(50); }
+    return !gFlying && DsWait(0x08, 6, 0, 60);
+}
+// The panel has its own memory: without this it goes on showing the last picture while Windows sleeps. 28 / 29 = display off / on
+// (dtbo: qcom,mdss-dsi-off-command). Not 10 (sleep): that would need the whole start-up list again.
+static BOOLEAN PanelPower(BOOLEAN on)                           // PASSIVE_LEVEL
+{
+    static const UCHAR page0[2] = { 0xFE, 0x00 }, dark[3] = { 0x51, 0, 0 }, off = 0x28, show = 0x29;
+    BOOLEAN ok = FALSE;
+    if (!gScrUp || !gDs || !gKick) return FALSE;
+    KeWaitForSingleObject(&gPanEvt, Executive, KernelMode, FALSE, NULL);
+    if (on == !gPanOff) { KeSetEvent(&gPanEvt, 0, FALSE); return TRUE; }
+    for (ULONG i = 0; i < 3 && !ok; i++) {
+        if (PanQuiet()) ok = DcsN(page0, 2) && DcsN(dark, 3) && DcsN(on ? &show : &off, 1);
+        KeMemoryBarrier(); gHold = 0; TimerWake();
+    }
+    if (on) { gPanDim = 1; gPanOff = 0; } else if (ok) gPanOff = 1;
+    KeSetEvent(&gPanEvt, 0, FALSE);
+    Log("panel %s: %s", on ? "on" : "off", ok ? "ok" : "FAILED");
+    return ok;
+}
 static BOOLEAN PanelBright(ULONG pct)                           // PASSIVE_LEVEL
 {
     static const UCHAR page0[2] = { 0xFE, 0x00 };
@@ -142,6 +168,7 @@ static BOOLEAN PanelBright(ULONG pct)                           // PASSIVE_LEVEL
     BOOLEAN ok = FALSE;
     KeWaitForSingleObject(&gPanEvt, Executive, KernelMode, FALSE, NULL);
     v = min(v, gBlCap);
+    if (gPanOff) { KeSetEvent(&gPanEvt, 0, FALSE); return TRUE; }     // gBright is sent when it comes on
     b[0] = 0x51; b[1] = (UCHAR)(v >> 8); b[2] = (UCHAR)v;
     if (gScrUp && gDs && gKick) {
         end = Now() + 1000000;
@@ -151,10 +178,11 @@ static BOOLEAN PanelBright(ULONG pct)                           // PASSIVE_LEVEL
         KeMemoryBarrier(); gHold = 0; TimerWake();
     }
     KeSetEvent(&gPanEvt, 0, FALSE);
-    if (ok) gDbv = v;
+    if (ok) { gDbv = v; gPanDim = 0; }
     if (!ok || gBlCap > 4000 || !(++gBlLog % 16)) Log("brightness %u %%: panel %u (most %u) %s", pct, v, gBlCap, ok ? "ok" : "NOT set");
     return ok;
 }
+static void PanelWake(void) { if (gPanOff) { PanelPower(TRUE); PanelBright(gBright); } }
 // Every 2 s: a hot battery takes away the top of the range, in steps too small to notice. The slider in Windows stays where it is.
 static ULONG BlLimit(ULONG t)                                   // battery in 0.1 C -> panel value
 {
@@ -175,6 +203,12 @@ static void BlHeat(void)
     to = BlLimit(t);
     top = gBlCap > to ? max(to, gBlCap - gBlCap / 25) : min(to, gBlCap + gBlCap / 50 + 1);
     gBlCap = top;
+    if (gPanDim) PanelBright(gBright);                          // came on without a picture: never leave it dark
+    if ((t = RegGet(L"PanelTest", 0)) != 0) {                   // testing: off for so many seconds
+        LARGE_INTEGER w;
+        RegSet(L"PanelTest", 0); w.QuadPart = -10000000LL * min(t, 10);
+        PanelPower(FALSE); KeDelayExecutionThread(KernelMode, FALSE, &w); PanelPower(TRUE); PanelBright(gBright);
+    }
     if (gDbv && gDbv > top) PanelBright(gBright);               // too bright now
     else if (gDbv && gDbv == was && top > was) PanelBright(gBright);    // was held back, may have a little more
 }
