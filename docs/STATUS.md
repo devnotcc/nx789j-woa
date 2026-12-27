@@ -36,7 +36,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 |---|---|---|
 | Touchscreen | ✅ | `nxtouch`: multi-touch, palm rejection, works after display off/on. Raw THP frames are decoded in the driver. |
 | Power + volume keys | ✅ | `nxkeys` (read-only SPMI observer). |
-| USB keyboard / mouse / hub | ✅ | Before the drivers are installed: only through a separately powered, non-PD USB 2.0 hub (the UEFI cannot source 5 V). With `nxbatt` + `nxucm` installed, USB-PD hubs work too. |
+| USB keyboard / mouse / hub | ✅ | Before the drivers are installed: only through a separately powered, non-PD USB 2.0 hub (the UEFI cannot source 5 V). With `nxbatt` + `nxucm` 0.1.8 installed and USB power saving off, USB-PD hubs with keyboard, mouse and Ethernet work and come back after a replug. |
 | Fingerprint, shoulder triggers, slider | ❌ | |
 
 ## Connectivity
@@ -84,7 +84,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | nxtouch (GT9916 touch) | 0.32.3.0 | `ACPI\NXTS0001` |
 | nxkeys (power/volume keys) | 0.1.2.0 | `root\nxkeys` |
 | nxbt (Bluetooth UART transport) | 0.1.39.0 | `root\nxbt` |
-| nxucm (USB-C connector manager) | 0.1.4.0 | `ACPI\NXUC0001` |
+| nxucm (USB-C connector manager) | 0.1.8.0 | `ACPI\NXUC0001` |
 | nxgpu (GPU) | 7.23 | kernel service (no INF) |
 | nxdisp (display, Direct3D, OpenGL) | 2.361 | `ACPI\NXGP0001` |
 | nxaudio (speakers) | 0.2.0 | `root\nxaudio` |

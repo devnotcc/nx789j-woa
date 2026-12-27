@@ -4,7 +4,7 @@ Class       = UCM
 ClassGuid   = {e6f1aa1c-7f3b-4473-b2e8-c97d8ac71d53}
 Provider    = %Provider%
 CatalogFile = nxucm.cat
-DriverVer   = 12/06/2026,0.1.4.0
+DriverVer   = 12/27/2026,0.1.8.0
 PnpLockdown = 1
 
 [Manufacturer]

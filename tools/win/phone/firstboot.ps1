@@ -103,6 +103,12 @@ try { & "$St\nxlink\install.ps1" | Out-Null; L "nxlink: $((Get-Service nxlink -E
 $urs = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\QCOM0C8B\0\Device Parameters'
 try { if (Test-Path (Split-Path $urs)) { New-Item $urs -Force | Out-Null; Set-ItemProperty $urs RoleSwitchMode 1 -Type DWord; L 'RoleSwitchMode 1' } } catch { L "RoleSwitchMode: $_" }
 
+# USB hubs: restart the USB 2 signal booster after every unplug as Android does (nxucm writes six PMIC registers for it), and keep the
+# USB controller awake, because plugging something in does not wake it on this phone.
+try { New-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\nxucm\Parameters' -Force | Out-Null
+  Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\nxucm\Parameters' RptHost 1 -Type DWord
+  & "$St\usbnosleep.ps1" | Out-Null; L 'USB: booster restart on, power saving off' } catch { L "USB power saving: $_" }
+
 # 5. ACPI override (adds \_SB.NXTS touch + \_SB.UCSI connector, URS role switch). Active from the next boot.
 & "$St\acpiov.ps1" -Aml "$St\setup\dsdt_nx789j.aml" | ForEach-Object { L $_ }
 

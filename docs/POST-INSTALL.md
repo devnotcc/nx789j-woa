@@ -77,7 +77,16 @@ C:\peach-stage1\nxwlan\devcon.exe install C:\nx\drivers\nxkeys\nxkeys.inf root\n
 3. USB-C connector manager:
    ```powershell
    pnputil /add-driver C:\nx\drivers\nxucm\nxucm.inf /install
+   $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\nxucm\Parameters'
+   if (!(Test-Path $k)) { New-Item $k -Force | Out-Null }
+   Set-ItemProperty $k RptHost 1 -Type DWord
+   C:\nx\ui\usbc\usbnosleep.ps1
    ```
+   `RptHost 1` makes the driver restart the USB 2 signal booster after every unplug and set it up the way Android does. For
+   that it writes six registers of one power chip (PMIH010x, peripheral 0xFD), only if they hold the expected values. They are
+   not permanent: `RptHost 0` and a full power-off undo it. Without it hubs drop out or show up as "Unknown USB Device".
+   `usbnosleep.ps1` turns off USB power saving, because plugging something in does not wake the sleeping controller. Run it as
+   administrator with the hub plugged in, then restart. `usbnosleep.ps1 -Undo` puts it back.
    Host/device role then follows what is plugged in. The role is applied through
    `Enum\ACPI\QCOM0C8B\0\Device Parameters\RoleSwitchMode` (1 = host, 2 = function).
 4. `C:\peach-stage1\adsp.enabled` (an empty file) tells `autoarm.ps1` to keep re-asserting the ADSP flags.

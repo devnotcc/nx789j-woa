@@ -27,6 +27,11 @@ switches. Six rounds of experiments are documented in `ui/wifi5g/`.
   hang the firmware init, and the hang also breaks the next warm boot (Wi-Fi, ADSP and battery are all gone until
   another reboot).
 
+**USB hubs.**
+Fixed 2026-12-28 with `nxucm` 0.1.8 plus USB power saving off (POST-INSTALL step 4). Not checked: a restart with exactly this
+driver version, how much battery standby uses with the USB controller awake, and other hubs than one (05E3:0610 / 05E3:0626).
+If a hub does not show up, unplug it and plug it in again once.
+
 **USB link drops.**
 The phone sometimes sees a bus reset the PC never sent and goes unconfigured. `nxlinkpc` detects this and cycles the
 hub port, but only when it runs elevated (`tools/nxlink/pc/install-elevated.ps1`).

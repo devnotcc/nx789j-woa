@@ -39,7 +39,7 @@ Copy-Item "$Package\boot\UsbHost.efi" "$St\UsbHostPeachV2m.efi" -Force       # v
 Copy-Item "$Package\services\nxwdt.sys" "$St\nxwdt.sys" -Force
 $scripts = @{ 'ui\wifi\phone\autoarm.ps1' = 'autoarm.ps1'; 'ui\wifi\phone\wifikeep.ps1' = 'wifikeep.ps1'; 'ui\wifi\phone\peachparams.ps1' = 'peachparams.ps1'
               'ui\wifi\phone\wlanprofile.ps1' = 'wlanprofile.ps1'; 'tools\win\v2m_boot.ps1' = 'v2m_boot.ps1'; 'tools\win\phone\acpiov.ps1' = 'acpiov.ps1'
-              'tools\win\phone\usbfncfg.ps1' = 'usbfncfg.ps1'; 'tools\win\phone\firstboot.ps1' = 'setup\firstboot.ps1'
+              'tools\win\phone\usbfncfg.ps1' = 'usbfncfg.ps1'; 'ui\usbc\usbnosleep.ps1' = 'usbnosleep.ps1'; 'tools\win\phone\firstboot.ps1' = 'setup\firstboot.ps1'
               'tools\nxlink\phone\nxlink.cs' = 'nxlink\nxlink.cs'; 'tools\nxlink\phone\install.ps1' = 'nxlink\install.ps1' }
 foreach ($s in $scripts.Keys) { Copy-Item "$Repo\$s" "$St\$($scripts[$s])" -Force }
 $aml = "$Package\boot\dsdt_nx789j.aml"; if (!(Test-Path $aml)) { $aml = "$Repo\install\acpi\dsdt_nx789j.aml" }

@@ -9,6 +9,7 @@
 #include <ucm/1.0/UcmCx.h>
 #include "nxucsi_if.h"
 
+#define DFP_POLLS 4
 typedef struct {
     UCMCONNECTOR Conn;
     PCALLBACK_OBJECT Obj;
@@ -21,6 +22,12 @@ typedef struct {
     ULONG Polls, Kicks, CmdFails, ResetMs;
     BOOLEAN QscrOn, QscrDisabled;
     ULONG QscrWrites;
+    UCHAR RptRole;              // what the USB 2 booster is set up for: 0 unknown, 1 host, 2 device
+    BOOLEAN Fresh;              // booster and PHY were restarted since the last unplug
+    ULONG LastRaw, LogN;
+    struct { LONGLONG T; ULONG What, Val; } Log[64];
+    ULONG RptRuns;
+    ULONG DfpSeen, DfpSwaps;    // a hub with a charger starts as DFP and swaps to UFP within about 2 s
 } NXM;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NXM, Ctx)
 
@@ -44,6 +51,18 @@ static void Sleep(ULONG Ms)
     LARGE_INTEGER t;
     t.QuadPart = -(LONGLONG)Ms * 10000;
     KeDelayExecutionThread(KernelMode, FALSE, &t);
+}
+
+// time log of the last 64 events (REG_BINARY "Log": FILETIME, what, value; "LogN" = events so far)
+// what: 1 connector status changed, 2 booster restarted, 3 clock bits set without a restart, 4 attach, 5 detach, 6 PHY restarted
+static void Note(NXM *u, ULONG What, ULONG Val)
+{
+    LARGE_INTEGER t;
+    ULONG i = u->LogN++ % 64;
+    KeQuerySystemTimePrecise(&t);
+    u->Log[i].T = t.QuadPart; u->Log[i].What = What; u->Log[i].Val = Val;
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nxucm\\Parameters", L"Log", REG_BINARY, u->Log, sizeof(u->Log));
+    RegDword(L"LogN", u->LogN);
 }
 
 // one round trip through nxbatt (single slot, retried while busy / not up yet)
@@ -152,6 +171,119 @@ static void Qscratch(NXM *u, BOOLEAN On)
     RegDword(L"QscrOn", On); RegDword(L"QscrWrites", u->QscrWrites);
 }
 
+// ---- USB 2 signal booster (eUSB2 repeater, PMIH010x SID 7 peripheral 0xFD, PPID 0x7FD) ----
+// What Android does at every plug (repeater-qti-pmic-eusb2.ko): switch the booster off and on, write the device tree's tuning, and in
+// host mode force its 19.2 MHz clock on (0xE8 and 0xED bit 6); device mode clears those two. Windows did none of it.
+// Param RptHost=1 enables it. Only the registers listed here are written, and only if everything reads as expected.
+#define ARB_CORE 0x0C400000ULL
+#define ARB_CFG  0x0C42D000ULL
+#define ARB_OBS  0x0C440000ULL
+#define ARB_CHNLS 0x0C500000ULL
+static volatile ULONG *Map(ULONGLONG Pa, ULONG Len)
+{
+    PHYSICAL_ADDRESS a;
+    a.QuadPart = (LONGLONG)Pa;
+    return (volatile ULONG *)MmMapIoSpaceEx(a, Len, PAGE_NOCACHE | PAGE_READWRITE);
+}
+static BOOLEAN SpmiDone(volatile ULONG *Ch)
+{
+    ULONG i, st;
+    for (i = 0; i < 2000; i++) {
+        st = Ch[2];
+        if (st & 1) return !(st & 0xE);
+        KeStallExecutionProcessor(2);
+    }
+    return FALSE;
+}
+static BOOLEAN RptRead(volatile ULONG *Obs, UCHAR Reg, UCHAR *V)
+{
+    Obs[0] = (1u << 27) | ((ULONG)Reg << 4);
+    if (!SpmiDone(Obs)) return FALSE;
+    *V = (UCHAR)Obs[6];
+    return TRUE;
+}
+static BOOLEAN RptWrite(volatile ULONG *Obs, volatile ULONG *Ch, UCHAR Reg, UCHAR V)
+{
+    UCHAR b;
+    Ch[4] = V;
+    Ch[0] = (ULONG)Reg << 4;                // EXT_WRITEL, one byte
+    return SpmiDone(Ch) && RptRead(Obs, Reg, &b) && b == V;
+}
+// The PHY half of the same start-up (phy-msm-m31-eusb2.ko tables): puts the PHY through its own power-on reset, so that it sets the
+// freshly started booster up again. Only with nothing plugged in.
+static void PhyRestart(NXM *u)
+{
+    static const struct { USHORT Off; UCHAR Mask, Val; } t[] = {
+        { 0x94, 2, 2 }, { 0x50, 2, 2 }, { 0x154, 1, 1 }, { 0xB8, 1, 1 }, { 0x54, 0x70, 0x60 }, { 0x16C, 0xC, 0 }, { 0x17C, 0xF, 7 },
+        { 0x168, 7, 0 }, { 0x15C, 3, 0 }, { 0x64, 8, 8 }, { 0x64, 4, 4 }, { 0x3C, 1, 1 }, { 0x54, 2, 2 }, { 0x54, 4, 0 },
+        { 0x50, 2, 0 }, { 0x64, 8, 0 }, { 0x94, 2, 0 } };
+    volatile ULONG *p = Map(0x088E3000ULL, 0x1000);
+    ULONG i;
+    if (!p) return;
+    for (i = 0; i < RTL_NUMBER_OF(t); i++) {
+        p[t[i].Off / 4] = (p[t[i].Off / 4] & ~(ULONG)t[i].Mask) | t[i].Val;
+        (void)p[t[i].Off / 4];
+        KeStallExecutionProcessor(10);
+    }
+    MmUnmapIoSpace((PVOID)p, 0x1000);
+    Note(u, 6, 0);
+}
+// Restart: only while nothing is plugged in. Otherwise only the settings are written, and only where they differ.
+static void Repeater(NXM *u, UCHAR Role, BOOLEAN Restart)
+{
+    static const struct { UCHAR Reg, Def, Val; } t[] = { { 0x51, 0x0A, 0x0E }, { 0x54, 0x03, 0x05 }, { 0x57, 0x03, 0x05 } };
+    volatile ULONG *core, *cfg, *obs = NULL, *ch = NULL;
+    ULONG i, cnt, apid = 0xFFFF, res;
+    UCHAR v = 0, clk = Role == 1 ? 0x40 : 0;
+    BOOLEAN ok = TRUE;
+    if (u->RptRole == Role && !Restart) return;
+    u->RptRole = Role;
+    if (!RegReadAbs(NXUCM_PARAMS, L"RptHost", 0)) return;
+    if (RegReadAbs(NXUCM_PARAMS, L"RptPending", 0)) { RegDword(L"RptHost", 0); RegDwordFlush(L"RptPending", 0); RegDword(L"RptResult", 2); return; }
+    core = Map(ARB_CORE, 0x3000); cfg = Map(ARB_CFG, 0x1000);
+    if (core && cfg && core[0] >= 0x70000000 && core[0] < 0x80000000) {
+        cnt = core[1] & 0x7FF;
+        for (i = 0; i < cnt && i < 1024; i++)
+            if (((core[0x800 + i] >> 8) & 0xFFF) == 0x7FD && core[0x800 + i] && !(cfg[i] & 7)) apid = i;
+    }
+    if (core) MmUnmapIoSpace((PVOID)core, 0x3000);
+    if (cfg) MmUnmapIoSpace((PVOID)cfg, 0x1000);
+    if (apid == 0xFFFF) { RegDword(L"RptResult", 3); return; }
+    {
+        volatile ULONG *obsBase = Map(ARB_OBS, 0x8000);
+        ch = Map(ARB_CHNLS + 0x1000ULL * apid, 0x1000);
+        if (!obsBase || !ch) { res = 4; goto done; }
+        obs = obsBase + 8 * apid;
+        // expected: a booster (ids 0B 0E), known tuning, clock bits 0 or ours
+        res = 5;
+        if (!RptRead(obs, 0x04, &v) || v != 0x0B || !RptRead(obs, 0x05, &v) || v != 0x0E) goto done;
+        if (!RptRead(obs, 0x46, &v) || (v & 0x7F)) goto done;
+        if (!RptRead(obs, 0xE8, &v) || (v & ~0x40) || !RptRead(obs, 0xED, &v) || (v & ~0x40)) goto done;
+        for (i = 0; i < 3; i++) if (!RptRead(obs, t[i].Reg, &v) || (v != t[i].Def && v != t[i].Val)) goto done;
+        RegDwordFlush(L"RptPending", 1);
+        if (Restart) {
+            ok &= RptWrite(obs, ch, 0x46, 0x00);
+            Sleep(5);
+            ok &= RptWrite(obs, ch, 0x46, 0x80);
+            Sleep(1);
+        }
+        for (i = 0; i < 3; i++) if (!RptRead(obs, t[i].Reg, &v) || v != t[i].Val) ok &= RptWrite(obs, ch, t[i].Reg, t[i].Val);
+        if (!RptRead(obs, 0xE8, &v) || v != clk) ok &= RptWrite(obs, ch, 0xE8, clk);
+        if (!RptRead(obs, 0xED, &v) || v != clk) ok &= RptWrite(obs, ch, 0xED, clk);
+        for (i = 0; i < 20; i++) { if (RptRead(obs, 0x08, &v) && (v & 0x80)) break; Sleep(1); }
+        RegDword(L"RptStatus", v);
+        RegDwordFlush(L"RptPending", 0);
+        if (Restart) { RegDword(L"RptRuns", ++u->RptRuns); PhyRestart(u); }
+        Note(u, Restart ? 2 : 3, ((ULONG)Role << 8) | v);
+        res = !ok ? 8 : !(v & 0x80) ? 7 : 9;
+done:
+        if (obsBase) MmUnmapIoSpace((PVOID)obsBase, 0x8000);
+        if (ch) MmUnmapIoSpace((PVOID)ch, 0x1000);
+    }
+    RegDword(L"RptRole", Role);
+    RegDword(L"RptResult", res);
+}
+
 static NTSTATUS Poll(NXM *u, ULONG Mask, ULONG TimeoutMs, ULONG *Cci, UCHAR *Msg)
 {
     UCHAR b[NXUCSI_BLOCK];
@@ -243,8 +375,29 @@ static void Refresh(NXM *u)
     case 6: p = UcmTypeCPartnerAudioAccessory; break;
     default: p = UcmTypeCPartnerInvalid; break;
     }
+    // as early as possible in a plug: the controller stays in host mode between plugs, so the hub answers before Windows is told
+    // and must not be disturbed while it starts up. So: restart booster and PHY once after each unplug, ready for the next hub.
+    if (*(ULONG *)m != u->LastRaw) { u->LastRaw = *(ULONG *)m; Note(u, 1, u->LastRaw); }
+    if (!connected) {
+        if (!u->Fresh && RegReadAbs(URS_PARAMS, L"RoleSwitchMode", 1) != 2) { u->Fresh = TRUE; Repeater(u, 1, TRUE); }
+    } else {
+        u->Fresh = FALSE;
+        if (p == UcmTypeCPartnerUfp || p == UcmTypeCPartnerPoweredCableWithUfp) Repeater(u, 1, FALSE);
+    }
+    // Do not follow such a hub into device mode and back: that would throw every device on it off again just after it came up.
+    // DFP counts only after DFP_POLLS answers in a row, one second apart. A real PC stays DFP.
+    if (connected && p == UcmTypeCPartnerDfp && !(u->Attached && u->Partner == p)) {
+        if (++u->DfpSeen < DFP_POLLS)
+            return;
+    } else if (u->DfpSeen) {
+        if (u->DfpSeen < DFP_POLLS && connected && p == UcmTypeCPartnerUfp)
+            RegDword(L"DfpSwaps", ++u->DfpSwaps);
+        if (p != UcmTypeCPartnerDfp || !connected)
+            u->DfpSeen = 0;
+    }
     if (u->Attached && (!connected || p != u->Partner)) {
         UcmConnectorTypeCDetach(u->Conn);
+        Note(u, 5, 0);
         u->Attached = FALSE;
         RegDword(L"Attached", 0);
     }
@@ -255,8 +408,10 @@ static void Refresh(NXM *u)
         a.CurrentAdvertisement = pmode == 5 ? UcmTypeCCurrent3000mA : pmode == 4 ? UcmTypeCCurrent1500mA :
                                  pmode == 3 ? UcmTypeCCurrent3000mA : UcmTypeCCurrentDefaultUsb;
         a.ChargingState = srcing ? UcmChargingStateNotCharging : UcmChargingStateNominalCharging;
+        if (p == UcmTypeCPartnerDfp) Repeater(u, 2, FALSE);
         s = UcmConnectorTypeCAttach(u->Conn, &a);
         RegDword(L"AttachStatus", (ULONG)s);
+        Note(u, 4, (ULONG)p);
         if (NT_SUCCESS(s)) {
             u->Attached = TRUE;
             u->Partner = p;
@@ -361,7 +516,7 @@ static VOID Worker(PVOID C)
                 break;
             // connector-change notifications kick us; otherwise poll every 10 s (2 s while a host is attached and
             // the VBUS override is not on yet, so it follows nxlink's role switch quickly)
-            refresh = w == STATUS_WAIT_1 ||
+            refresh = w == STATUS_WAIT_1 || (u->DfpSeen && u->DfpSeen < DFP_POLLS) ||
                       ++ticks >= ((u->Attached && u->Partner == UcmTypeCPartnerDfp && !u->QscrOn) ? 2u : 10u);
         }
     }
