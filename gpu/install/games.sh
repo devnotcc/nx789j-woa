@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# games.sh: puts the per-game Direct3D files and the drag-and-drop helper on the phone
+cd /c/zte/woa-redmagic/gpu; D=C:/peach-stage1/games
+timeout 20 ssh nx 'mkdir C:\peach-stage1\games\x86,C:\peach-stage1\games\x64,C:\peach-stage1\games\arm64,C:\peach-stage1\games\x86\d3d12,C:\peach-stage1\games\x64\d3d12,C:\peach-stage1\games\arm64\d3d12 -Force | Out-Null'
+(scp -q out/x86/d3d8.dll out/x86/d3d9.dll nx:$D/x86/ & scp -q out/x64/d3d9.dll nx:$D/x64/ & scp -q out/dxvk/d3d9.dll nx:$D/arm64/ & for k in x86:x86 x64:x64 dxvk:arm64; do scp -q out/${k%:*}/{d3d12,d3d12core,dxgi,d3d11,d3d10core}.dll nx:$D/${k#*:}/d3d12/ & done; scp -q install/game.ps1 nx:$D/ & wait)
+timeout 30 ssh nx '$g="C:\Program Files\nxgpu\games"; mkdir $g -Force | Out-Null; Copy-Item C:\peach-stage1\games\* $g -Recurse -Force; $w=New-Object -ComObject WScript.Shell; $l=$w.CreateShortcut("$env:PUBLIC\Desktop\Direct3D for a game - drag its exe here.lnk"); $l.TargetPath="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $l.Arguments="-NoProfile -ExecutionPolicy Bypass -File `"$g\game.ps1`""; $l.IconLocation="$env:SystemRoot\System32\dxdiag.exe,0"; $l.Save(); (Get-ChildItem $g -Recurse -File | % { $_.FullName.Substring($g.Length+1) }) -join ", "' | grep -v CLIXML

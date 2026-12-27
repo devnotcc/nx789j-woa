@@ -1,0 +1,59 @@
+Base: https://github.com/HansKristian-Work/vkd3d-proton commit 16ff748bd71a8662ac993fdf66f79370357608c4
+Apply: git checkout <commit> && git apply <this file>
+
+diff --git a/include/private/vkd3d_common.h b/include/private/vkd3d_common.h
+index d6035b9..1f56885 100644
+--- a/include/private/vkd3d_common.h
++++ b/include/private/vkd3d_common.h
+@@ -52,7 +52,7 @@ static inline uint64_t align64(uint64_t addr, uint64_t alignment)
+     return (addr + (alignment - 1)) & ~(alignment - 1);
+ }
+ 
+-static inline size_t align(size_t addr, size_t alignment)
++static inline uint64_t align(uint64_t addr, uint64_t alignment)
+ {
+     assert(alignment > 0 && (alignment & (alignment - 1)) == 0);
+     return (addr + (alignment - 1)) & ~(alignment - 1);
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index b95ca81..ec04b4a 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -1962,7 +1962,7 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
+ 
+     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+     {
+-        tile_count = align(desc->Width, VKD3D_TILE_SIZE) / VKD3D_TILE_SIZE;
++        tile_count = align64(desc->Width, VKD3D_TILE_SIZE) / VKD3D_TILE_SIZE;
+ 
+         packed_mip_info->NumStandardMips = 0;
+         packed_mip_info->NumPackedMips = 0;
+@@ -2012,7 +2012,7 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
+                 : desc->MipLevels;
+ 
+         packed_tiles = standard_mips < desc->MipLevels
+-                ? align(vk_info->imageMipTailSize, VKD3D_TILE_SIZE) / VKD3D_TILE_SIZE
++                ? align64(vk_info->imageMipTailSize, VKD3D_TILE_SIZE) / VKD3D_TILE_SIZE
+                 : 0;
+ 
+         if (!(vk_info->formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT))
+@@ -3797,7 +3797,7 @@ static HRESULT d3d12_resource_init_sparse_info(struct d3d12_resource *resource,
+         {
+             VkDeviceSize offset = VKD3D_TILE_SIZE * i;
+             sparse->tiles[i].buffer.offset = offset;
+-            sparse->tiles[i].buffer.length = align(min(VKD3D_TILE_SIZE, resource->desc.Width - offset),
++            sparse->tiles[i].buffer.length = align64(min(VKD3D_TILE_SIZE, resource->desc.Width - offset),
+                     VKD3D_TILE_SIZE);
+         }
+         else if (sparse->packed_mips.NumPackedMips && i >= sparse->packed_mips.StartTileIndexInOverallResource)
+@@ -3809,7 +3809,7 @@ static HRESULT d3d12_resource_init_sparse_info(struct d3d12_resource *resource,
+             if ((!(vk_memory_requirements.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT)) &&
+                     resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+             {
+-                unsigned int tiles_per_layer = align(vk_memory_requirements.imageMipTailSize, VKD3D_TILE_SIZE) / VKD3D_TILE_SIZE;
++                unsigned int tiles_per_layer = align64(vk_memory_requirements.imageMipTailSize, VKD3D_TILE_SIZE) / VKD3D_TILE_SIZE;
+ 
+                 layer_index = tile_index / tiles_per_layer;
+                 tile_index %= tiles_per_layer;
+diff --git a/subprojects/.wraplock b/subprojects/.wraplock
+new file mode 100644
+index 0000000..e69de29

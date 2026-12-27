@@ -1,5 +1,8 @@
 # Adreno 830 on Windows: research (2026-11-30)
 
+> **Outdated since 2026-12-26: read `READINESS-20261226.md` first.** Wrong below: the template GPU code is not all MIT;
+> `d3d10umd` is gone from Mesa main but still in our two older trees (software only as it stands); a display-only driver is not a low-risk first step.
+
 ## Our GPU
 - `dt/live.dts`: `qcom,chipid = <0x44050001>`, `qcom,gpu-model = "Adreno830v2"`, compatible `qcom,adreno-gpu-gen8-0-1`.
 - Firmware already saved: `live/gpufw/gen80000_{sqe.fw,aqe.fw,gmu.bin,zap.mbn}`.

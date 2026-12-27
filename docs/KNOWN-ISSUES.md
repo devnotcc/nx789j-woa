@@ -1,16 +1,33 @@
-# Known issues (2026-12-11)
+# Known issues (2026-12-27)
 
 ## Open
 
-**Modern Standby freeze. Most important.**
-After a few minutes with the screen off, the phone stops responding on every path: Wi-Fi, USB link, power button.
-A short screen off/on works. Unplugged tests fail too, so it is a phone-side problem, not USB or the PC.
-- Leading theory: all cores reach the deepest idle state under the Gunyah hypervisor and the wake timer never fires.
-  `nxkeys` polls the power button on a timer instead of an interrupt, so a press is never seen.
-- **Workaround:** never let it enter standby. Set "When plugged in / on battery, turn off my screen after" and "make
-  my device sleep after" to *Never*, or run `powercfg /change standby-timeout-ac 0` and
-  `powercfg /change standby-timeout-dc 0`.
-- If it happens: hold Power until the phone restarts.
+**Sleep / screen off. Most important.**
+With the screen off, the phone stops responding on every path. In December it took a few minutes; on 2026-12-27 it was off the
+network within 20 seconds.
+- Leading theory, not proven: all cores reach the deepest idle state under the Gunyah hypervisor and the wake timer never fires.
+- **Workaround:** never let the screen turn off. Set "turn my screen off after" and "make my device sleep after" to *Never*, or run
+  `powercfg /change monitor-timeout-ac 0`, `monitor-timeout-dc 0`, `standby-timeout-ac 0` and `standby-timeout-dc 0`. Do not press the
+  power button to turn the screen off.
+- If it happens: hold Power for 10-15 seconds until the phone restarts.
+
+**Graphics: phone resets or a torn picture on a new install.**
+Windows moves interrupts between cores, and the hypervisor cannot take that. `tools/win/phone/graphics_install.ps1` locks the routing
+(`lockirq.ps1`). If you install by hand, do not skip it.
+
+**Graphics: what is not there.**
+- Direct3D 8/9 and 12 are not system-wide; they need the per-game shortcut.
+- Direct3D 12 tests that still fail: ExecuteIndirect state changes, view instancing, coverage mask, border colours, and some rarer ones.
+- A single GPU job is stopped after 2-3 seconds.
+- Superposition's launcher crashes on GPUs it does not know; the benchmark itself runs.
+- Keep an eye on the battery in long 3D tests. The phone froze once with the battery at 1 %.
+
+**The battery gets warm under 3D load.**
+44-45 °C was measured in FurMark. The GPU then slows down.
+
+**One crash in the storage driver (bugcheck 0x133).** Seen once, cause unknown.
+
+**Wi-Fi is off for one start after a crash.** Restart once more.
 
 **Wi-Fi 5 GHz deaf.**
 Scans only ever see 2.4 GHz networks. The firmware's 5 GHz phy never gets its calibration loaded for scan channel

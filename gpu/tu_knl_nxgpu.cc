@@ -1,0 +1,533 @@
+/*
+ * Turnip on the nxgpu Windows driver of the RedMagic 10 Pro / 10S Pro (SM8750, Adreno 830): plain device I/O controls, no WDDM.
+ * Every buffer is mapped for the CPU (write-combined, or cached and snooped by the GPU) and the GPU by the driver when it is made; the driver picks both addresses.
+ * One ring, one address space, no GPU-side waits. For bring-up.
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+
+#include "util/os_time.h"
+#include "vk_util.h"
+
+#include "tu_cmd_buffer.h"
+#include "tu_cs.h"
+#include "tu_device.h"
+#include "tu_knl.h"
+#include "tu_queue.h"
+#include "tu_rmv.h"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <winioctl.h>
+
+#define NX_IO(n) CTL_CODE(0x8A30, 0x800 + (n), METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+enum { NX_INFO = 0, NX_ALLOC = 1, NX_FREE = 2, NX_WAIT = 4, NX_SUBMITN = 5, NX_EXPORT = 6, NX_IMPORT = 7, NX_JOIN = 8, NX_SPRESERVE = 9, NX_SPRELEASE = 10, NX_SPBIND = 11 };
+#define NX_VA_BASE 0x100000000ull      /* driver 7: 4 GB of our own */
+#define NX_VA_SIZE 0x100000000ull
+#define NX_MAX_IB 256
+
+struct nx_ib { uint64_t va; uint32_t words, zero; };
+
+/* One connection per process, opened at the first use and kept: the driver frees everything when the process ends. */
+static HANDLE nx_handle = INVALID_HANDLE_VALUE;
+static uint32_t nx_last_fence;
+
+static DWORD
+nx_call(unsigned n, const void *in, DWORD in_size, void *out, DWORD out_size)
+{
+   OVERLAPPED ov = {};     /* so that a waiting thread does not hold up the others; the driver always finishes inline */
+   DWORD got = 0;
+   if (DeviceIoControl(nx_handle, NX_IO(n), (void *)in, in_size, out, out_size, &got, &ov))
+      return 0;
+   return GetLastError();
+}
+
+static VkResult
+nx_wait(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
+{
+   static uint32_t known;       /* the newest job known to be finished: most questions need no call at all */
+   if ((int32_t)(p_atomic_read(&known) - fence) >= 0 && p_atomic_read(&known))
+      return VK_SUCCESS;
+   if (abs_timeout_ns != UINT64_MAX && abs_timeout_ns <= (uint64_t)os_time_get_nano()) {
+      uint32_t info[9] = {};
+      DWORD e = nx_call(NX_INFO, NULL, 0, info, sizeof(info));
+      if (e || info[2])
+         return vk_device_set_lost(&dev->vk, "nxgpu: GPU stopped, reason %u (%lu)", info[2], e);
+      if (info[4])
+         p_atomic_set(&known, info[4]);
+      return (int32_t)(info[4] - fence) >= 0 ? VK_SUCCESS : VK_TIMEOUT;
+   }
+   for (;;) {
+      uint64_t now = os_time_get_nano();
+      uint64_t left = abs_timeout_ns == UINT64_MAX ? 1000000000ull : abs_timeout_ns > now ? abs_timeout_ns - now : 0;
+      uint32_t req[2] = { fence, (uint32_t)MIN2(DIV_ROUND_UP(left, 1000000), 1000) };
+      DWORD e = nx_call(NX_WAIT, req, sizeof(req), NULL, 0);
+      if (e == 0) {
+         if ((int32_t)(fence - p_atomic_read(&known)) > 0)
+            p_atomic_set(&known, fence);
+         return VK_SUCCESS;
+      }
+      if (e != ERROR_SEM_TIMEOUT)
+         return vk_device_set_lost(&dev->vk, "nxgpu: wait for job %u failed: %lu", fence, e);
+      if (left == 0 || (abs_timeout_ns != UINT64_MAX && (uint64_t)os_time_get_nano() >= abs_timeout_ns))
+         return VK_TIMEOUT;
+   }
+}
+
+static VkResult
+nxgpu_queue_wait_fence(struct tu_queue *queue, uint32_t fence, uint64_t timeout_ns)
+{
+   return nx_wait(queue->device, fence, timeout_ns == UINT64_MAX ? UINT64_MAX : os_time_get_nano() + timeout_ns);
+}
+
+static int
+nxgpu_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+{
+   queue->msm_queue_id = 0;
+   return 0;
+}
+
+static void nxgpu_submitqueue_close(struct tu_device *dev, struct tu_queue *queue) {}
+
+/* ---- buffers ---- */
+
+/* For the Direct3D driver: memory can be given a name and opened by that name in another process. */
+static __thread uint64_t nx_next_name;
+
+extern "C" __declspec(dllexport) void nx_import_next(uint64_t name);
+extern "C" __declspec(dllexport) uint64_t nx_memory_name(VkDeviceMemory _mem);
+
+extern "C" __declspec(dllexport) void nx_import_next(uint64_t name) { nx_next_name = name; }   /* the next allocation of this thread */
+
+extern "C" __declspec(dllexport) uint64_t
+nx_memory_name(VkDeviceMemory _mem)
+{
+   VK_FROM_HANDLE(tu_device_memory, mem, _mem);
+   uint64_t name = 0;
+   if (!mem || !mem->bo || nx_call(NX_EXPORT, &mem->bo->iova, 8, &name, 8))
+      return 0;
+   return name;
+}
+
+static VkResult
+nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo **out_bo, uint64_t size, uint64_t client_iova,
+              VkMemoryPropertyFlags mem_property, enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy_vma, const char *name)
+{
+   if (lazy_vma)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   if (client_iova)
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   uint64_t import = nx_next_name;
+   nx_next_name = 0;
+   uint32_t req[2] = { (uint32_t)size, (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1u : 0u };
+   uint64_t r[2] = {};
+   DWORD e = size > UINT32_MAX ? ERROR_INVALID_PARAMETER : import ? 0 : nx_call(NX_ALLOC, req, sizeof(req), r, sizeof(r));
+   if (import && !e) {
+      struct { uint64_t va, map; uint32_t size, cached; } m = {};
+      e = nx_call(NX_IMPORT, &import, 8, &m, sizeof(m));
+      if (!e && m.size < size) {
+         nx_call(NX_FREE, &m.va, 8, NULL, 0);
+         e = ERROR_INVALID_PARAMETER;
+      }
+      r[0] = m.va;
+      r[1] = m.map;
+   }
+   if (e)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "nxgpu: buffer of %llu bytes (%s) failed: %lu",
+                       (unsigned long long)size, name ? name : "", e);
+
+   uint32_t gem_handle = (uint32_t)((r[0] - NX_VA_BASE) >> 16) + 1;
+   struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);
+   assert(bo && bo->gem_handle == 0);
+   name = tu_debug_bos_add(dev, size, name);
+   *bo = (struct tu_bo) {
+      .gem_handle = gem_handle,
+      .size = size,
+      .iova = r[0],
+      .map = (void *)(uintptr_t)r[1],
+      .name = name,
+      .refcnt = 1,
+      .never_unmap = true,
+      .base = base,
+   };
+   tu_dump_bo_init(dev, bo);
+   TU_RMV(bo_allocate, dev, bo);
+   *out_bo = bo;
+   return VK_SUCCESS;
+}
+
+static VkResult
+nxgpu_bo_init_dmabuf(struct tu_device *dev, struct tu_bo **out_bo, uint64_t size, enum tu_bo_alloc_flags flags, int prime_fd)
+{
+   return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+static int nxgpu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo) { return -1; }
+
+static VkResult
+nxgpu_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+{
+   return bo->map && !placed_addr ? VK_SUCCESS : vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+}
+
+static void nxgpu_bo_allow_dump(struct tu_device *dev, struct tu_bo *bo) {}
+
+static void
+nxgpu_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+{
+   u_rwlock_rdlock(&dev->dma_bo_lock);
+   if (!p_atomic_dec_zero(&bo->refcnt)) {
+      u_rwlock_rdunlock(&dev->dma_bo_lock);
+      return;
+   }
+   tu_debug_bos_del(dev, bo);
+   tu_dump_bo_del(dev, bo);
+   TU_RMV(bo_destroy, dev, bo);
+   uint64_t va = bo->iova;
+   memset(bo, 0, sizeof(*bo));               /* before the driver can give the same place, so the same slot, out again */
+   nx_call(NX_FREE, &va, sizeof(va), NULL, 0);  /* the driver keeps it until all jobs so far are done */
+   u_rwlock_rdunlock(&dev->dma_bo_lock);
+}
+
+/* ---- submissions ---- */
+
+struct nx_bind { uint64_t va, size, buf, at; };
+struct nx_submit { struct util_dynarray ibs, binds; };
+
+static void *
+nxgpu_submit_create(struct tu_device *dev)
+{
+   return vk_zalloc(&dev->vk.alloc, sizeof(struct nx_submit), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+}
+
+static void
+nxgpu_submit_finish(struct tu_device *dev, void *_submit)
+{
+   struct nx_submit *submit = (struct nx_submit *)_submit;
+   util_dynarray_fini(&submit->ibs);
+   util_dynarray_fini(&submit->binds);
+   vk_free(&dev->vk.alloc, submit);
+}
+
+static void
+nxgpu_submit_add_entries(struct tu_device *dev, void *_submit, struct tu_cs_entry *entries, unsigned num_entries)
+{
+   struct nx_submit *submit = (struct nx_submit *)_submit;
+   for (unsigned i = 0; i < num_entries; i++) {
+      struct nx_ib ib = { entries[i].bo->iova + entries[i].offset, (uint32_t)(entries[i].size / 4), 0 };
+      if (ib.words)
+         util_dynarray_append(&submit->ibs, ib);
+   }
+}
+
+static void
+nxgpu_submit_add_bind(struct tu_device *dev, void *_submit, struct tu_sparse_vma *vma, uint64_t vma_offset, struct tu_bo *bo,
+                      uint64_t bo_offset, uint64_t size)
+{
+   struct nx_submit *submit = (struct nx_submit *)_submit;
+   struct nx_bind b = { vma->msm.iova + vma_offset, align64(size, 4096), bo ? bo->iova : 0, bo ? bo_offset : 0 }, *l = NULL;
+   if (util_dynarray_num_elements(&submit->binds, struct nx_bind))
+      l = util_dynarray_top_ptr(&submit->binds, struct nx_bind);
+   if (l && l->va + l->size == b.va && l->buf == b.buf && (!b.buf || l->at + l->size == b.at))
+      l->size += b.size;                     /* goes on where the last piece ended */
+   else
+      util_dynarray_append(&submit->binds, b);
+}
+
+/* A sync is unsignaled, signaled, or waits for one job. */
+struct nx_sync {
+   struct vk_sync vk;
+   bool set;
+   uint32_t fence;      /* 0 = signaled outright */
+};
+
+static VkResult
+nx_sync_init(struct vk_device *device, struct vk_sync *sync, uint64_t initial_value)
+{
+   struct nx_sync *s = container_of(sync, struct nx_sync, vk);
+   s->set = initial_value != 0;
+   s->fence = 0;
+   return VK_SUCCESS;
+}
+
+static void nx_sync_finish(struct vk_device *device, struct vk_sync *sync) {}
+
+static VkResult
+nx_sync_reset(struct vk_device *device, struct vk_sync *sync)
+{
+   return nx_sync_init(device, sync, 0);
+}
+
+static VkResult
+nx_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_sync *src)
+{
+   struct nx_sync *d = container_of(dst, struct nx_sync, vk), *s = container_of(src, struct nx_sync, vk);
+   d->fence = s->fence;
+   d->set = s->set;
+   s->set = false;
+   s->fence = 0;
+   return VK_SUCCESS;
+}
+
+static VkResult
+nx_sync_wait_many(struct vk_device *_device, uint32_t count, const struct vk_sync_wait *waits, enum vk_sync_wait_flags flags,
+                  uint64_t abs_timeout_ns)
+{
+   struct tu_device *dev = container_of(_device, struct tu_device, vk);
+   const bool any = flags & VK_SYNC_WAIT_ANY;
+   for (uint32_t i = 0;;) {
+      struct nx_sync *s = container_of(waits[i].sync, struct nx_sync, vk);
+      VkResult r = VK_TIMEOUT;
+      if (p_atomic_read(&s->set))
+         r = !s->fence || (flags & VK_SYNC_WAIT_PENDING) ? VK_SUCCESS : nx_wait(dev, s->fence, any && count > 1 ? 0 : abs_timeout_ns);
+      if (r != VK_TIMEOUT && (r != VK_SUCCESS || any || i + 1 == count))
+         return r;
+      if (r == VK_SUCCESS) { i++; continue; }
+      if (any && i + 1 < count) { i++; continue; }
+      if (any)
+         i = 0;
+      if (abs_timeout_ns != UINT64_MAX && (uint64_t)os_time_get_nano() >= abs_timeout_ns)
+         return VK_TIMEOUT;
+      if (vk_device_is_lost_no_report(_device))
+         return VK_ERROR_DEVICE_LOST;
+      os_time_sleep(500);
+   }
+}
+
+static const struct vk_sync_type nx_sync_type = {
+   .size = sizeof(struct nx_sync),
+   .features = (enum vk_sync_features)(VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT |
+                                       VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_WAIT_ANY |
+                                       VK_SYNC_FEATURE_WAIT_PENDING),
+   .init = nx_sync_init,
+   .finish = nx_sync_finish,
+   .reset = nx_sync_reset,
+   .move = nx_sync_move,
+   .wait_many = nx_sync_wait_many,
+};
+
+static VkResult
+nxgpu_queue_submit(struct tu_queue *queue, void *_submit, struct vk_sync_wait *waits, uint32_t wait_count,
+                   struct vk_sync_signal *signals, uint32_t signal_count, struct tu_u_trace_submission_data *u_trace_submission_data)
+{
+   struct nx_submit *submit = (struct nx_submit *)_submit;
+   struct tu_device *dev = queue->device;
+
+   unsigned nb = util_dynarray_num_elements(&submit->binds, struct nx_bind);
+   if (nb) {                                 /* done by the CPU, so what they wait for must really be finished */
+      VkResult r = wait_count ? nx_sync_wait_many(&dev->vk, wait_count, waits, (enum vk_sync_wait_flags)0, UINT64_MAX) : VK_SUCCESS;
+      if (r != VK_SUCCESS)
+         return vk_device_set_lost(&dev->vk, "nxgpu: wait before a bind failed");
+      for (unsigned i = 0; i < nb; i += 2048) {
+         DWORD e = nx_call(NX_SPBIND, util_dynarray_element(&submit->binds, struct nx_bind, i), MIN2(nb - i, 2048) * sizeof(struct nx_bind), NULL, 0);
+         if (e)
+            return vk_device_set_lost(&dev->vk, "nxgpu: bind failed: %lu", e);
+      }
+      for (uint32_t i = 0; i < signal_count; i++) {
+         struct nx_sync *s = container_of(signals[i].sync, struct nx_sync, vk);
+         s->fence = 0;
+         p_atomic_set(&s->set, true);
+      }
+      return VK_SUCCESS;
+   }
+   if (wait_count) {                         /* the GPU runs the jobs strictly in order: enough that the others are handed over */
+      VkResult r = nx_sync_wait_many(&dev->vk, wait_count, waits, VK_SYNC_WAIT_PENDING, UINT64_MAX);
+      if (r != VK_SUCCESS)
+         return vk_device_set_lost(&dev->vk, "nxgpu: wait before a job failed");
+   }
+
+   uint32_t fence = p_atomic_read(&nx_last_fence);
+   unsigned n = util_dynarray_num_elements(&submit->ibs, struct nx_ib);
+   if (n > NX_MAX_IB)
+      return vk_device_set_lost(&dev->vk, "nxgpu: a job of %u command buffers", n);
+   if (n) {
+#if defined(__i386__)
+      __asm__ volatile("mfence" ::: "memory");
+#else
+      __asm__ volatile("dsb sy" ::: "memory");
+#endif
+      DWORD e;
+      for (unsigned tries = 0; ; tries++) {
+         e = nx_call(NX_SUBMITN, util_dynarray_begin(&submit->ibs), n * sizeof(struct nx_ib), &fence, sizeof(fence));
+         if (e != ERROR_BUSY || tries == 20)
+            break;
+      }
+      if (e)
+         return vk_device_set_lost(&dev->vk, "nxgpu: job failed: %lu", e);
+      p_atomic_set(&nx_last_fence, fence);
+      p_atomic_set(&queue->fence, fence);
+   }
+
+   for (uint32_t i = 0; i < signal_count; i++) {
+      struct nx_sync *s = container_of(signals[i].sync, struct nx_sync, vk);
+      s->fence = fence;
+      p_atomic_set(&s->set, true);
+   }
+   if (u_trace_submission_data)
+      u_trace_submission_data->gpu_ts_offset = 0;
+   return VK_SUCCESS;
+}
+
+/* ---- device ---- */
+
+static VkResult
+nxgpu_device_init(struct tu_device *dev)
+{
+   dev->fd = -1;
+   nx_call(NX_JOIN, NULL, 0, NULL, 0);       /* an earlier device of this program may have been lost: this one starts afresh */
+   return VK_SUCCESS;
+}
+static void nxgpu_device_finish(struct tu_device *dev) {}
+/* The GPU stamps with the system counter, which is also behind QueryPerformanceCounter; Windows adds a constant to it (QpcBias). */
+static int nxgpu_device_get_gpu_timestamp(struct tu_device *dev, uint64_t *ts)
+{
+   const volatile uint8_t *shared = (const volatile uint8_t *)(uintptr_t)0x7FFE0000;     /* KUSER_SHARED_DATA */
+   LARGE_INTEGER c, f;
+   uint32_t info[13] = {};
+   int64_t ahead = 0;                        /* the GPU's copy of the counter started a little off (about 0.8 ms); from driver 7.18 on it says how much */
+   if (!nx_call(NX_INFO, NULL, 0, info, sizeof(info)) && info[0] >= 0x71200)
+      memcpy(&ahead, &info[11], 8);
+   QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+   if (f.QuadPart != 19200000 || !(shared[0x3C6] & 1) || shared[0x3C7]) return -1;
+   *ts = (uint64_t)(c.QuadPart - *(const volatile int64_t *)(shared + 0x3B8));
+   *ts += ahead;
+   return 0;
+}
+static int nxgpu_device_get_suspend_count(struct tu_device *dev, uint64_t *count) { *count = 0; return 0; }
+
+static VkResult
+nxgpu_device_check_status(struct tu_device *dev)
+{
+   uint32_t info[9] = {};
+   DWORD e = nx_call(NX_INFO, NULL, 0, info, sizeof(info));
+   if (e || info[2] || info[0] < 0x70000)
+      return vk_device_set_lost(&dev->vk, "nxgpu: GPU stopped, reason %u, fault 0x%x at 0x%x%08x (%lu)", info[2], info[6],
+                                info[8], info[7], e);
+   return VK_SUCCESS;
+}
+
+static VkResult
+nxgpu_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base, struct tu_sparse_vma *out_vma, uint64_t *out_iova,
+                      enum tu_sparse_vma_flags flags, uint64_t size, uint64_t client_iova)
+{
+   if (client_iova)
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   struct { uint64_t size; uint32_t zero, pad; } q = { size, (flags & TU_SPARSE_VMA_MAP_ZERO) ? 1u : 0u, 0 };
+   uint64_t va = 0;
+   DWORD e = nx_call(NX_SPRESERVE, &q, sizeof(q), &va, sizeof(va));
+   if (e)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "nxgpu: no room for %llu bytes of addresses: %lu", (unsigned long long)size, e);
+   out_vma->flags = flags;
+   out_vma->msm.iova = va;
+   out_vma->msm.size = size;
+   *out_iova = va;
+   return VK_SUCCESS;
+}
+
+static void
+nxgpu_sparse_vma_finish(struct tu_device *dev, struct tu_sparse_vma *vma)
+{
+   if (vma->msm.iova)
+      nx_call(NX_SPRELEASE, &vma->msm.iova, 8, NULL, 0);    /* the driver keeps it until all jobs so far are done */
+   vma->msm.iova = 0;
+}
+
+static const struct tu_knl nxgpu_knl_funcs = {
+   .name = "nxgpu",
+   .device_init = nxgpu_device_init,
+   .device_finish = nxgpu_device_finish,
+   .device_get_gpu_timestamp = nxgpu_device_get_gpu_timestamp,
+   .device_get_suspend_count = nxgpu_device_get_suspend_count,
+   .device_check_status = nxgpu_device_check_status,
+   .submitqueue_new = nxgpu_submitqueue_new,
+   .submitqueue_close = nxgpu_submitqueue_close,
+   .bo_init = nxgpu_bo_init,
+   .bo_init_dmabuf = nxgpu_bo_init_dmabuf,
+   .bo_export_dmabuf = nxgpu_bo_export_dmabuf,
+   .bo_map = nxgpu_bo_map,
+   .bo_allow_dump = nxgpu_bo_allow_dump,
+   .bo_finish = nxgpu_bo_finish,
+   .submit_create = nxgpu_submit_create,
+   .submit_finish = nxgpu_submit_finish,
+   .submit_add_entries = nxgpu_submit_add_entries,
+   .submit_add_bind = nxgpu_submit_add_bind,
+   .queue_submit = nxgpu_queue_submit,
+   .queue_wait_fence = nxgpu_queue_wait_fence,
+   .sparse_vma_init = nxgpu_sparse_vma_init,
+   .sparse_vma_finish = nxgpu_sparse_vma_finish,
+};
+
+VkResult
+tu_knl_nxgpu_load(struct tu_instance *instance)
+{
+   for (unsigned t = 0; nx_handle == INVALID_HANDLE_VALUE; t++) {
+      nx_handle = CreateFileW(L"\\\\.\\nxgpu", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+      /* Windows' desktop can start before the driver does: wait for it, but only just after a start */
+      if (nx_handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_NOT_FOUND || GetTickCount64() > 60000 || t >= 160)
+         break;
+      Sleep(50);
+   }
+   if (nx_handle == INVALID_HANDLE_VALUE)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;   /* driver not started, or not an administrator */
+
+   uint32_t info[9] = {};
+   nx_call(NX_JOIN, NULL, 0, NULL, 0);
+   DWORD e = nx_call(NX_INFO, NULL, 0, info, sizeof(info));
+   if (e || info[2])
+      return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "nxgpu: GPU is off (reason %u, %lu)", info[2], e);
+
+   struct tu_physical_device *device = (struct tu_physical_device *)
+      vk_zalloc(&instance->vk.alloc, sizeof(*device), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+   if (!device)
+      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   device->instance = instance;
+   device->local_fd = device->master_fd = device->kgsl_dma_fd = -1;
+   snprintf(device->fd_path, sizeof(device->fd_path), "nxgpu");
+   device->dev_id.chip_id = info[1];
+   device->dev_id.gpu_id = 0;                /* found by its chip id */
+   device->gmem_size = debug_get_num_option("TU_GMEM", 12 * 1024 * 1024);
+   device->gmem_base = 0;
+   device->uche_trap_base = 0x1fffffffff000ull;   /* as the driver sets it */
+   device->has_set_iova = false;
+   device->va_start = NX_VA_BASE;
+   device->va_size = 16 * NX_VA_SIZE;           /* only told to programs, as the room for tiled resources */
+   device->submitqueue_priority_count = 1;
+   device->has_cached_coherent_memory = info[0] >= 0x60200 && debug_get_bool_option("NX_CACHED", true);
+   device->has_sparse = device->has_sparse_prr = info[0] >= 0x70E00 && debug_get_bool_option("NX_SPARSE", true);
+   /* What Mesa's settings file (left out of this build) sets for Direct3D on Vulkan */
+   const char *engine = instance->vk.app_info.engine_name ? instance->vk.app_info.engine_name : "";
+   const bool d3d12 = !strncmp(engine, "vkd3d", 5);
+   if (d3d12 || !strncmp(engine, "DXVK", 4)) {
+      instance->drirc.misc.enable_fast_border_color_for_undefined_formats = true;
+      instance->drirc.misc.use_tex_coord_round_nearest_even_mode = true;
+      instance->drirc.misc.emulate_alpha_to_coverage = true;
+      instance->drirc.misc.enable_softfloat32 = d3d12;
+   }
+   device->ubwc_config.highest_bank_bit = 16;
+   device->ubwc_config.bank_swizzle_levels = 6;
+   device->ubwc_config.macrotile_mode = FDL_MACROTILE_8_CHANNEL;
+
+   device->timeline_type = vk_sync_timeline_get_type(&nx_sync_type);
+   device->sync_types[0] = &nx_sync_type;
+   device->sync_types[1] = &device->timeline_type.sync;
+   device->sync_types[2] = NULL;
+
+   device->heap.size = NX_VA_SIZE * 3 / 4;
+   device->heap.used = 0u;
+   device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+   instance->knl = &nxgpu_knl_funcs;
+
+   VkResult result = tu_physical_device_init(device, instance);
+   if (result != VK_SUCCESS) {
+      vk_free(&instance->vk.alloc, device);
+      return result;
+   }
+   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
+   return VK_SUCCESS;
+}

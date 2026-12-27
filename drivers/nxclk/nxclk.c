@@ -12,6 +12,10 @@
 //   clusters drop one level while the TSENS hotspot is above ThermalC10 (900 = 90 C) and rise one while it is below
 //   ThermalC10 - ThermalBandC10 (50), never below ThermalFloor (5). HotC10 (1150 = 115 C) is a last-resort
 //   failsafe (cap level 4) that only matters if the firmware does not act.
+//   Memory (DDR and last-level cache): nobody else asks for speed under Windows, so it stayed at the boot loader's minimum (copy
+//   2.6 GB/s, 350 ns; at full speed 20 GB/s, 110 ns). This driver votes for it by CPU load, in the apps RSC's request slot 0, the
+//   way Android does; the power firmware takes the highest of all votes (the GPU has its own). MemMode 1 = by load (default),
+//   0 = leave it alone, 2 = always MemLevel (default 9 of 0..11). Out: MemCur (level), MemSets, MemErrs.
 // Out: Cur0/Cur1 (level), MHz0/MHz1, Util0/Util1 (percent), SocC10, Throttle, PeakThrottle, Sets, SetErrors,
 //   Ticks, LastStatus.
 #include <ntddk.h>
@@ -62,6 +66,25 @@ static LONG Scmi(ULONG msg, const ULONG *in, ULONG n, ULONG *out1)
     return (LONG)R32(0x1C);
 }
 
+// ---- memory speed -------------------------------------------------------------------------------------------------------------
+// SH0 (last-level cache) and MC0 (memory): commit, valid, average and peak in the units of this phone's cmd-db; same table as the GPU's
+static const ULONG kMem[12] = { 0x60040010, 0x60A2C28B, 0x61BD06F4, 0x644D1134, 0x64F153C5, 0x656DD5B7, 0x66A65A99, 0x68B2A2CA, 0x6A21A886, 0x6BB7AEDE, 0x6D6DB5B6, 0x6F22BC8A };
+static volatile UCHAR *gRsc;                            // 0x16520000: requests of the system side
+#define TCS(o) (*(volatile ULONG *)(gRsc + 0xD00 + (o)))
+static BOOLEAN Vote(ULONG addr, ULONG data)
+{
+    ULONG t;
+    if (TCS(0x24) || TCS(0x2C)) return FALSE;           // somebody is in the middle of a request
+    TCS(0x2C) = 0; TCS(0x08) = 1;
+    TCS(0x34) = 8 | (1 << 8) | (1 << 16); TCS(0x38) = addr; TCS(0x3C) = data; TCS(0x2C) = 1;
+    TCS(0x24) = 0; TCS(0x24) = 1 << 16; TCS(0x24) = (1 << 16) | (1 << 24);
+    KeMemoryBarrier();
+    for (t = 0; t < 1000 && !(TCS(0x40) & (1 << 16)); t++) KeStallExecutionProcessor(2);
+    TCS(0x24) = 1 << 16; TCS(0x24) = 0; TCS(0x2C) = 0; TCS(0x08) = 1;
+    return t < 1000;
+}
+static BOOLEAN MemSet(ULONG l) { return Vote(0x50000, kMem[l]) && Vote(0x50004, kMem[l]); }
+
 static void RegSet(HANDLE h, PCWSTR n, ULONG v)
 {
     UNICODE_STRING s;
@@ -108,7 +131,7 @@ static LONG SocC10(void)
 }
 
 typedef struct {
-    ULONG mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, hot, period;
+    ULONG mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, hot, period, memMode, memLevel;
 } CFG;
 
 static void LoadCfg(HANDLE h, CFG *c)
@@ -121,13 +144,15 @@ static void LoadCfg(HANDLE h, CFG *c)
     c->fixL[0] = RegGetD(h, L"Level0", 11);
     c->fixL[1] = RegGetD(h, L"Level1", 9);
     c->headroom = RegGetD(h, L"Headroom", 125);
-    c->downHoldMs = RegGetD(h, L"DownHoldMs", 200);
+    c->downHoldMs = RegGetD(h, L"DownHoldMs", 64);
     c->eco = RegGetD(h, L"Eco", 0);
     c->target = RegGetD(h, L"ThermalC10", 900);
     c->band = RegGetD(h, L"ThermalBandC10", 50);
     c->floorL = RegGetD(h, L"ThermalFloor", 5);
     c->hot = RegGetD(h, L"HotC10", 1150);
-    c->period = RegGetD(h, L"PeriodMs", 40);
+    c->period = RegGetD(h, L"PeriodMs", 15);
+    c->memMode = RegGetD(h, L"MemMode", 1);
+    c->memLevel = RegGetD(h, L"MemLevel", 9); if (c->memLevel > 11) c->memLevel = 11;
     for (ULONG d = 0; d < 2; d++) {
         if (c->maxL[d] > 15) c->maxL[d] = 15;
         if (c->minL[d] > c->maxL[d]) c->minL[d] = c->maxL[d];
@@ -138,15 +163,27 @@ static void LoadCfg(HANDLE h, CFG *c)
     if (c->headroom < 100) c->headroom = 100;
 }
 
+static ULONG Busy(const PROC_PERF *a, const PROC_PERF *b)
+{
+    LONGLONG tot = (a->KernelTime.QuadPart - b->KernelTime.QuadPart) + (a->UserTime.QuadPart - b->UserTime.QuadPart);   // kernel includes idle
+    LONGLONG busy = tot - (a->IdleTime.QuadPart - b->IdleTime.QuadPart);
+    return tot <= 0 || busy <= 0 ? 0 : busy >= tot ? 100 : (ULONG)(busy * 100 / tot);
+}
+
 static void Worker(PVOID ctx)
 {
-    static PROC_PERF prev[NCPU], cur[NCPU];
+    // Load is judged over the last WIN samples (78 ms; 15 = one clock tick, 16 would wait for two): one sample is a single clock tick for Windows' accounting, so a
+    // thread that works for a moment looked like 100 % and kept both clusters near the top (8 % busy at 4.2 GHz in FurMark).
+    #define WIN 5
+    static PROC_PERF hist[WIN + 1][NCPU], cur[NCPU];
+    ULONG hn = 0, full[2] = { 0, 0 };
     CFG c;
     ULONG lvl[2] = { 16, 16 }, want, d, i, ret, ticks = 0, sets = 0, errs = 0, util[2] = { 0, 0 };
     ULONG downMs[2] = { 0, 0 };
     LONG last = 0, soc = -1000;
     ULONG thr = 0, peakThr = 0;
     BOOLEAN havePrev = FALSE;
+    ULONG mem = 99, memWant, memDown = 0, memSets = 0, memErrs = 0;
     HANDLE h;
     UNREFERENCED_PARAMETER(ctx);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);   // keep governing under full user load
@@ -161,21 +198,19 @@ static void Worker(PVOID ctx)
 
         if (NT_SUCCESS(ZwQuerySystemInformation(8 /* SystemProcessorPerformanceInformation */, cur, sizeof(cur), &ret))) {
             if (havePrev) {
+                PROC_PERF *prev = hist[(hn - 1) % (WIN + 1)], *old = hist[(hn > WIN ? hn - WIN : 0) % (WIN + 1)];
                 for (d = 0; d < 2; d++) {
-                    ULONG best = 0;
+                    ULONG best = 0, now = 0;
                     for (i = kFirst[d]; i < kFirst[d] + kCount[d] && i < ret / sizeof(PROC_PERF); i++) {
-                        LONGLONG tot = (cur[i].KernelTime.QuadPart - prev[i].KernelTime.QuadPart) +
-                                       (cur[i].UserTime.QuadPart - prev[i].UserTime.QuadPart);   // kernel includes idle
-                        LONGLONG idle = cur[i].IdleTime.QuadPart - prev[i].IdleTime.QuadPart;
-                        ULONG u = 0;
-                        if (tot > 0) u = (ULONG)(((tot - idle) * 100) / tot);
-                        if (u > 100) u = 100;
+                        ULONG u = Busy(&cur[i], &old[i]), v = Busy(&cur[i], &prev[i]);
                         if (u > best) best = u;
+                        if (v > now) now = v;
                     }
                     util[d] = best;
+                    full[d] = now >= 95 ? full[d] + 1 : 0;
                 }
             }
-            RtlCopyMemory(prev, cur, sizeof(cur));
+            RtlCopyMemory(hist[hn++ % (WIN + 1)], cur, sizeof(cur));
             havePrev = TRUE;
         }
 
@@ -203,7 +238,9 @@ static void Worker(PVOID ctx)
                 // needed kHz = util * current kHz * headroom
                 ULONGLONG need = (ULONGLONG)kKHz[d][curL] * util[d] * c.headroom / 10000;
                 for (want = 0; want < 15 && kKHz[d][want] < need; want++) ;
-                if (util[d] >= 95) want = 15;   // saturated: go straight to the top (capped below)
+                if (full[d] == 1 && want < 5) want = 5;     // a full clock tick of work: medium
+                if (full[d] >= 2 && want < 11) want = 11;   // busy for 32 ms without a pause: most of the way at once
+                if (util[d] >= 90) want = 15;               // nearly all of it: the top (capped below)
             }
             if (want < c.minL[d]) want = c.minL[d];
             if (want > cap[d]) want = cap[d];
@@ -222,7 +259,17 @@ static void Worker(PVOID ctx)
             }
         }
 
-        if (++ticks % 25 == 0) {
+        // memory: up at once, down after half a second of less
+        if (gRsc && c.memMode) {
+            ULONG u = 0;                                // work: MHz of the busier cluster's busiest core
+            for (d = 0; d < 2; d++) { ULONG w = lvl[d] < 16 ? kKHz[d][lvl[d]] / 1000 * util[d] / 100 : 0; if (w > u) u = w; }
+            memWant = c.memMode == 2 ? c.memLevel : u >= 1200 ? 9 : u >= 500 ? 7 : u >= 200 ? 5 : 1;
+            if (memWant >= mem || mem == 99) memDown = 0;
+            else if ((memDown += c.period) < 500) memWant = mem;
+            if (memWant != mem) { memDown = 0; if (MemSet(memWant)) { mem = memWant; memSets++; } else memErrs++; }
+        }
+
+        if (++ticks % (1000 / c.period) == 0) {
             LoadCfg(h, &c);
             for (d = 0; d < 2; d++) {
                 ULONG l = lvl[d] < 16 ? lvl[d] : 0;
@@ -237,6 +284,7 @@ static void Worker(PVOID ctx)
             RegSet(h, L"SetErrors", errs);
             RegSet(h, L"LastStatus", (ULONG)last);
             RegSet(h, L"Ticks", ticks);
+            RegSet(h, L"MemCur", mem); RegSet(h, L"MemSets", memSets); RegSet(h, L"MemErrs", memErrs);
         }
         wait.QuadPart = -10000LL * c.period;
         if (KeWaitForSingleObject(&gStop, Executive, KernelMode, FALSE, &wait) == STATUS_SUCCESS) break;
@@ -258,6 +306,7 @@ static void Unload(PDRIVER_OBJECT d)
         Scmi(0x7, s0, 2, NULL);
         Scmi(0x7, s1, 2, NULL);
     }
+    if (gRsc) { MemSet(9); MmUnmapIoSpace((PVOID)gRsc, 0x1000); }       // fast until the next one takes over
     if (gShm) MmUnmapIoSpace((PVOID)gShm, 0x1000);
     if (gDb) MmUnmapIoSpace((PVOID)gDb, 0x1000);
     for (ULONG z = 0; z < 4; z++) if (gTm[z]) MmUnmapIoSpace((PVOID)gTm[z], 0x1000);
@@ -283,6 +332,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT d, PUNICODE_STRING reg)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     for (ULONG z = 0; z < 4; z++) { pa.QuadPart = kTmBase[z]; gTm[z] = MmMapIoSpaceEx(pa, 0x1000, PAGE_READONLY | PAGE_NOCACHE); }
+    pa.QuadPart = 0x16520000; gRsc = MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     KeInitializeEvent(&gStop, NotificationEvent, FALSE);
     st = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);
     if (NT_SUCCESS(st)) {

@@ -4,9 +4,9 @@ Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia Re
 with Android. UEFI is chainloaded from the boot partition by the stock ABL (like a Linux kernel); XBL, the primary
 bootloader and every anti-rollback-bearing image stay untouched.
 
-> **Project status: PARKED (2026-12-11).** The port works well enough to use as a small Windows tablet: touch,
-> keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio, USB. But Modern Standby freezes the phone, and there is no
-> GPU, audio, camera or modem. No updates are planned for now.
+> **Project status: active (2026-12-27).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
+> 144 Hz with Direct3D, Vulkan and OpenGL, and the speakers play. Touch, keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio
+> and USB work too. Still missing: sleep (the phone does not wake up again), the headphone jack, microphones, cameras, sensors and the modem.
 >
 > **Warning.** This is research code for one specific phone. It talks to PMIC rails, PCIe PHYs, the SMMU and boot
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
@@ -25,7 +25,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | [install/edl/](install/edl/) | The Firehose XMLs used for the carve / restore (sector numbers are for a 256 GB unit) |
 | [Releases](https://github.com/devnotcc/nx789j-woa/releases) | Prebuilt, test-signed driver packages, the `UsbHost.efi` boot app, the `nxlinkpc` PC tool |
 
-## Status (2026-12-11)
+## Status (2026-12-27)
 
 Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 
@@ -42,10 +42,11 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | CPU frequency | own DVFS governor (`drivers/nxclk`, SCMI perf via CPUCP): 384 MHz–3.53 GHz on cpu0-5, 1.02–4.47 GHz on cpu6-7 (4.47 GHz is a single-core boost; CPUCP holds 4.09 GHz with both prime cores busy), thermal limiting left to Qualcomm's firmware (optional 90 °C eco cap) |
 | CPU idle | ACPI `_LPI` from the device tree's PSCI states (core retention + cluster/system containers, `tools/patches/lpi_asl.py`): Windows idles ~97 % in core retention instead of WFI only; full apps power collapse not reached yet (needs RPMh sleep votes) |
 | PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. 5 GHz RX is still deaf; no chip power saving yet. Since 12-05 the native Windows Wi-Fi UI (network list, connect, signal) works through a WiFiCx front end (`ui/wifi/nxwifi`) on top of `nxpeach` |
-| GPU (Adreno 830) | research only (`gpu/RESEARCH.md`) |
+| GPU (Adreno 830) | own drivers: `drivers/nxgpu` (GPU, up to 1200 MHz) and `drivers/nxdisp` (WDDM display driver: 144 Hz, brightness, Task Manager). **Direct3D 10/11, Vulkan, OpenGL 4.6** for ARM64, x64 and 32-bit programs; Direct3D 8/9 and 12 per game. Uses normal shared RAM, nothing is reserved. See [gpu/README.md](gpu/README.md) |
 | ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
-| Modern Standby | **broken**: after a few minutes with the screen off the phone never wakes (keep standby disabled, see docs/KNOWN-ISSUES.md) |
-| Audio, sensors, display controller, camera, modem | not started |
+| Sleep / Modern Standby | **broken**: with the screen off the phone stops responding (seen within 20 seconds), and needs a forced restart. Keep the screen timeout at *Never*, see docs/KNOWN-ISSUES.md |
+| Speakers | `ui/audio/nxaudio`: sound through the ADSP and both AW882xx amplifiers, with a fixed volume cap. New, tested on one phone only |
+| Headphone jack, microphones, sensors, camera, modem | not working |
 
 `PLAN.md` is the full, dated engineering log (hard rules, findings, every hardware test and its result).
 
@@ -61,7 +62,8 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | `wifi/nxwlan/`, `wifi/nxlink.h` | `nxwlan` NDIS virtual Ethernet miniport ("NX Wi-Fi") and its callback-object link to `nxpeach` mode 10 |
 | `wifi/drv/` | `nxpeach` KMDF driver for the Wi-Fi chip, the UEFI side of its interrupt/DMA setup (`PeachV2m.h`, `PeachSmmu.h`, `stage_*.py`, `build_*.sh`), test runbook `TEST.md`, design notes and the task briefs |
 | `adsp/nxbatt/` | `nxbatt` WDM battery miniport: SMEM partition parsing + item allocation (TCSR mutex), GLINK over SMEM FIFOs with IPCC doorbell (polled), battmgr property queries, battery class |
-| `gpu/RESEARCH.md` | Adreno 830 driver plan |
+| `gpu/`, `drivers/nxgpu/`, `drivers/nxdisp/` | graphics: overview and licences in `gpu/README.md`; `gpu/RESEARCH.md` is the old plan, kept for reference |
+| `ui/audio/` | speaker driver `nxaudio` and its hardware test `nxsnd` |
 | `re/` | small reverse-engineering helpers |
 | `ui/` | newer Windows drivers: `touch/nxtouch`, `keys/nxkeys`, `bt/nxbt`, `usbc` (nxucsi, nxucm), `wifi/nxwifi` (WiFiCx front end for the native Wi-Fi UI) + `wifi/nxpeach`, `power/nxbatt`, `power/nxclk`; each with design notes / test runbooks |
 | `tools/nxlink/` | USB cable link: `phone/nxlink.cs` (service on the phone), `pc/nxlinkpc.cs` (PC side, port forwarder + watchdog) |
@@ -90,7 +92,7 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 
 ## Not included (obtain yourself; not redistributable)
 
-Stock ZTE/nubia/Qualcomm firmware and DXE binaries (`uefi_a`, `abl`, panel XML, Wi-Fi firmware), Windows media,
+Stock ZTE/nubia/Qualcomm firmware and DXE binaries (`uefi_a`, `abl`, panel XML, Wi-Fi, GPU and audio amplifier firmware), Windows media,
 Microsoft binaries/symbols, WDK/SDK packages, EDL programmers, device dumps and logs, the boot splash assets, signing
 keys and certificates. Scripts that reach the phone use the placeholder `PHONE_IP`; set your own address and SSH key.
 
@@ -110,4 +112,5 @@ the Linux kernel's Qualcomm drivers and device trees, and the OnePlus Open Windo
 ## License
 
 Original files: MIT (see [LICENSE](LICENSE)). Files carrying their own SPDX header (BSD-2-Clause-Patent, GPL-2.0-only,
-GPL-2.0) keep that license. See CREDITS.md for third-party origins.
+GPL-2.0) keep that license. **The graphics parts have their own licences (GPL-2.0 for `drivers/nxgpu`, AGPL-3.0 for `gpu/umd`,
+others for the patches): see [gpu/README.md](gpu/README.md).** See CREDITS.md for third-party origins.

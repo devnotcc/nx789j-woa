@@ -1,0 +1,21 @@
+Base: https://github.com/doitsujin/dxvk commit 83247ae03db742faee609d31619a86dcdbfe0a3e
+Apply: git checkout <commit> && git apply <this file>
+
+diff --git a/meson.build b/meson.build
+index 27e7098..2e5c472 100644
+--- a/meson.build
++++ b/meson.build
+@@ -10,10 +10,6 @@ cc = meson.get_compiler('c')
+ dxvk_is_msvc = cpp.get_argument_syntax() == 'msvc'
+ 
+ compiler_args = [
+-  '-msse',
+-  '-msse2',
+-  '-msse3',
+-  '-mfpmath=sse',
+   '-Wimplicit-fallthrough',
+   # gcc
+   '-Wno-missing-field-initializers',
+diff --git a/subprojects/.wraplock b/subprojects/.wraplock
+new file mode 100644
+index 0000000..e69de29

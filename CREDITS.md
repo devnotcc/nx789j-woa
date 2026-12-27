@@ -11,6 +11,15 @@ original license header is kept in the file. Nothing from these projects is reli
 | [Project Mu](https://microsoft.github.io/mu/) / [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) / [EDK2](https://github.com/tianocore/edk2) | UEFI framework and libraries that the boot apps and the UEFI build use | BSD-2-Clause-Patent |
 | Linux kernel ([torvalds/linux](https://github.com/torvalds/linux)) | Register-level reference: `sm8750.dtsi` (PCIe0, SMMU SIDs, iMSI SPIs), `pcie-qcom.c` / `pcie-designware-host.c` (DWC iMSI, BDF-to-SID table), `phy-qcom-qmp-pcie.c`, `spmi-pmic-arb.c` (via EarlyKeys), MHI host (`drivers/bus/mhi`), ath11k/ath12k (`mhi.c`, `pci.c`, and for the station path `wmi.c`, `mac.c`, `dp_tx.c`, `dp_rx.c`, `hal_desc.h`: WMI vdev/peer/key commands, TCL/WBM/REO descriptor layouts), `arm-gic-v3.h`. For the battery: `drivers/soc/qcom/smem.c` (SMEM table/partition/item layout), `drivers/rpmsg/qcom_glink_smem.c` and `qcom_glink_native.c` (GLINK wire protocol), `drivers/mailbox/qcom-ipcc.c`, `drivers/soc/qcom/pmic_glink.c` and `drivers/power/supply/qcom_battmgr.c` (battmgr opcodes and property ids). `adsp/nxbatt` is an independent implementation from these protocol facts. `drivers/nxpeek_ko` is a GPL-2.0 Linux module. | GPL-2.0 |
 
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (commit `85fda3b`) | Turnip (Vulkan) and Zink (OpenGL). Our changes: `gpu/patches/mesa-nx789j.patch` | MIT |
+| [UniXNU](https://github.com/UniXNU/UniXNU) | A8xx fixes for Turnip, part of the Mesa patch | BSD-2-Clause-Patent |
+| [nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) | More Turnip fixes for this phone's GPU, part of the Mesa patch; the start-up order of the GPU on this phone | MPL-2.0 |
+| [virtio-d3d11](https://github.com/anonymix007/virtio-d3d11) | Base of the Direct3D 10/11 part, `gpu/umd` | AGPL-3.0-or-later |
+| [DXVK](https://github.com/doitsujin/dxvk) 3.2.1 | Direct3D 8-11 on Vulkan | zlib |
+| [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) 3.2 | Direct3D 12 on Vulkan | LGPL-2.1 |
+| Qualcomm KGSL (Android graphics kernel driver, published source) | Reference for `drivers/nxgpu`: start-up and stop order, register values, tables | GPL-2.0 |
+| Qualcomm / nubia audio kernel sources (published) | Protocol and register facts for `ui/audio` (GPR, AudioReach graph, AW882xx amplifier). No code copied | GPL-2.0 |
+
 ## Research and references (no code copied)
 
 | Source | What we learned |
@@ -19,7 +28,6 @@ original license header is kept in the file. Nothing from these projects is reli
 | [UniXNU-Pagani_SM8750](https://github.com/349942669lh-art/UniXNU-Pagani_SM8750) (commit `fe36b30`) | Adreno 830 "gen8" facts and the GPU firmware list for SM8750 (GPU research). BSD-2-Clause-Patent. |
 | [Banners-Turnip](https://github.com/The412Banner/Banners-Turnip) (commit `1b9f3e2`) | Mesa Turnip A8xx patches and build state (GPU research). GPL-3.0. |
 | Qualcomm downstream `cnss2` / MHI (Android kernel sources) | RDDM table layout and ramdump flow, Peach WLFW behaviour (TME-L 0x53 continuation). Referenced, not copied. |
-| [Mesa](https://gitlab.freedesktop.org/mesa/mesa) | freedreno/Turnip a8xx support (chip ID 0x44050001) for the GPU plan. |
 | Microsoft documentation and the public symbol server | WDF/KMDF, PCI, DMA and Wi-Fi docs. Public PDBs for `ntoskrnl.exe` and `pci.sys` were used locally to understand the GICv2m MSI, PCIe topology (`_OSC`) and SMMUv2/IORT code paths. No Microsoft binaries or symbols are included. |
 | Arm GIC architecture specification (IHI 0069) and the IORT spec (DEN0049) | MADT GIC MSI frame and IORT layouts. |
 | ZTE / nubia stock firmware for the NX789J | The device's own DXEs, panel data, device tree and a register trace of the stock Wi-Fi bring-up are inputs at build/analysis time. They are **not** redistributed here. |

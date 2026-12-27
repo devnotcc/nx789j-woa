@@ -215,6 +215,9 @@ the stock ACPI tables, so the powered hub works there exactly as on a bare insta
 > script parses. It has **not yet been run on a phone.** If something fails, `firstboot.log` shows which step, and
 > POST-INSTALL has the manual steps.
 
+**Graphics and speakers** are a separate step in both cases, because they need firmware files from your own phone:
+[POST-INSTALL](POST-INSTALL.md) steps 9 and 10. Until then Windows uses its basic display driver. Keep the screen timeout at *Never*.
+
 ## Going back to Android only
 
 See [RESTORE-ANDROID.md](RESTORE-ANDROID.md).

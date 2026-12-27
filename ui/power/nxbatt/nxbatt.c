@@ -11,6 +11,7 @@
 #include <wmilib.h>
 #include <batclass.h>
 #include "../../usbc/nxucsi_if.h"
+#include "../../audio/nxgpr_if.h"
 
 #define NOMINAL_MV 3870   /* gauge reports 1S-equivalent mAh (7050 mAh design) */
 
@@ -29,6 +30,11 @@
 #define LCID           1
 #define N_INTENTS      4
 #define INTENT_SIZE    1024
+#define GPR_NAME       "adsp_apps"        /* audio: GPR packets for nxaudio */
+#define LCID2          2
+#define GPR_INTENT     0x200
+#define GPR_SLOTS      32
+#define GPR_INTENTS    128
 
 #define G_VERSION 0
 #define G_VERSION_ACK 1
@@ -91,6 +97,15 @@ typedef struct {
     PCALLBACK_OBJECT UcsiObj; PVOID UcsiReg; NXUCSI_REQ *volatile UcsiReq; volatile LONG UcsiUp;
     ULONG UcsiWResp, UcsiWRet, UcsiNotifySent, UcsiOps, UcsiFails;
     KEVENT Kick;
+    /* 0.5.0: second channel for nxaudio */
+    PCALLBACK_OBJECT GprObj; PVOID GprReg;
+    FAST_MUTEX GprMx; NXGPR_LINK *GprLink;
+    KSPIN_LOCK GprLock; UCHAR *GprQ; ULONG GprLen[GPR_SLOTS]; volatile ULONG GprPut, GprGet;
+    ULONG Rcid2, Open2, Acked2, IdNext2, IAsked;
+    ULONG R2Id[GPR_INTENTS], R2Size[GPR_INTENTS], R2Busy[GPR_INTENTS], R2n, IRefused;
+    UCHAR Rx2[NXGPR_MAX]; ULONG Rx2Got;
+    volatile LONG GprFast, GprUp; volatile LONGLONG GprUntil;
+    ULONG GprTx, GprRx, GprDrop;
 } NXB;
 
 static PDRIVER_OBJECT gDrv;
@@ -309,6 +324,55 @@ static void OnData(NXB *x, const UCHAR *D, ULONG Len)
 }
 
 /* process everything in the RX FIFO; returns FALSE on a protocol error */
+static BOOLEAN SendOpen2(NXB *x)
+{
+    ULONG m[2];
+    CHAR name[16] = GPR_NAME;
+    m[0] = G_OPEN | (LCID2 << 16); m[1] = sizeof(GPR_NAME);
+    return Tx(x, m, 8, name, sizeof(GPR_NAME));
+}
+static void Intents2(NXB *x, ULONG Count, ULONG Size)
+{
+    ULONG m[2 + 2 * 20], i;
+    m[0] = G_INTENT | (LCID2 << 16); m[1] = Count;
+    for (i = 0; i < Count; i++) { m[2 + 2 * i] = Size; m[3 + 2 * i] = ++x->IdNext2; }
+    Tx(x, m, 8 + 8 * Count, NULL, 0);
+}
+static void GprData(NXB *x)
+{
+    NXGPR_LINK *l;
+    x->GprRx++;
+    ExAcquireFastMutex(&x->GprMx);
+    l = x->GprLink;
+    if (l && l->Rx) l->Rx(l->RxCtx, (const ULONG *)x->Rx2, x->Rx2Got);
+    ExReleaseFastMutex(&x->GprMx);
+}
+/* send what nxaudio queued; GLINK thread only */
+static void GprFlush(NXB *x)
+{
+    while (x->GprUp && x->GprGet != x->GprPut) {
+        ULONG n = x->GprGet % GPR_SLOTS, len = x->GprLen[n], k, best = GPR_INTENTS, off = 0;
+        const UCHAR *d = x->GprQ + n * NXGPR_MAX;
+        for (k = 0; k < x->R2n; k++) if (!x->R2Busy[k] && x->R2Size[k] >= len && (best == GPR_INTENTS || x->R2Size[k] < x->R2Size[best])) best = k;
+        if (best == GPR_INTENTS) {
+            if (x->IRefused) { x->IRefused = 0; x->IAsked = 0; x->GprDrop++; x->GprGet++; continue; }   /* the ADSP has no room for it */
+            if (x->IAsked < len) { if (TxCmd(x, G_RX_INTENT_REQ, LCID2, len)) x->IAsked = len; }
+            return;
+        }
+        if (TxFree(x) < len + 64) return;
+        while (off < len) {
+            ULONG hd[4], chunk = min(len - off, 1024u);
+            hd[0] = (off ? G_TX_DATA_CONT : G_TX_DATA) | (LCID2 << 16); hd[1] = x->R2Id[best]; hd[2] = chunk; hd[3] = len - off - chunk;
+            if (!Tx(x, hd, 16, d + off, chunk)) { x->GprDrop++; break; }
+            off += chunk;
+        }
+        x->R2Busy[best] = 1; x->IAsked = 0;
+        x->GprTx++;
+        KeMemoryBarrier();
+        x->GprGet++;
+    }
+}
+
 static BOOLEAN Pump(NXB *x)
 {
     ULONG guard;
@@ -339,21 +403,26 @@ static BOOLEAN Pump(NXB *x)
             RxAdvance(x, 8 + nl);
             for (k = 0; k < sizeof(CHAN_NAME); k++) if (name[k] != CHAN_NAME[k]) break;
             if (k == sizeof(CHAN_NAME)) { x->Rcid = p1; x->RemoteOpen = 1; TxCmd(x, G_OPEN_ACK, (USHORT)p1, 0); AdvertiseIntents(x, N_INTENTS); }
-            else TxCmd(x, G_OPEN_ACK, (USHORT)p1, 0);   /* ack other channels too, unused */
+            else if (RtlCompareMemory(name, GPR_NAME, sizeof(GPR_NAME)) == sizeof(GPR_NAME)) {
+                x->Rcid2 = p1; x->Open2 = 1; TxCmd(x, G_OPEN_ACK, (USHORT)p1, 0); Intents2(x, 20, GPR_INTENT);
+            } else TxCmd(x, G_OPEN_ACK, (USHORT)p1, 0);   /* ack other channels too, unused */
             break; }
         case G_OPEN_ACK:
             RxAdvance(x, 8);
             if (p1 == LCID) x->OpenAcked = 1;
+            if (p1 == LCID2) x->Acked2 = 1;
             break;
         case G_CLOSE:
             RxAdvance(x, 8);
             TxCmd(x, G_CLOSE_ACK, (USHORT)p1, 0);
             if (p1 == x->Rcid) { x->RemoteOpen = 0; x->OpenAcked = 0; x->RIntents = 0; }
+            if (x->Open2 && p1 == x->Rcid2) { x->Open2 = 0; x->Acked2 = 0; x->R2n = 0; }
             break;
         case G_CLOSE_ACK:
         case G_SIGNALS:
         case G_RX_INTENT_REQ_ACK:
             RxAdvance(x, 8);
+            if (x->Open2 && p1 == x->Rcid2 && !p2) x->IRefused = 1;
             break;
         case G_READ_NOTIF:
             RxAdvance(x, 8);
@@ -368,6 +437,9 @@ static BOOLEAN Pump(NXB *x)
                     x->RIntentSize[x->RIntents] = pair[0]; x->RIntentId[x->RIntents] = pair[1];
                     x->RIntentBusy[x->RIntents] = 0; x->RIntents++;
                 }
+                if (x->Open2 && p1 == x->Rcid2 && x->R2n < GPR_INTENTS) {
+                    x->R2Size[x->R2n] = pair[0]; x->R2Id[x->R2n] = pair[1]; x->R2Busy[x->R2n] = 0; x->R2n++;
+                }
             }
             RxAdvance(x, 8 + 8 * n);
             break; }
@@ -375,6 +447,14 @@ static BOOLEAN Pump(NXB *x)
         case G_RX_DONE_W_REUSE: {
             ULONG k;
             RxAdvance(x, 8);
+            if (x->Open2 && p1 == x->Rcid2) {
+                for (k = 0; k < x->R2n; k++) if (x->R2Id[k] == p2) {
+                    if (cmd == G_RX_DONE_W_REUSE) x->R2Busy[k] = 0;
+                    else { x->R2n--; x->R2Id[k] = x->R2Id[x->R2n]; x->R2Size[k] = x->R2Size[x->R2n]; x->R2Busy[k] = x->R2Busy[x->R2n]; }
+                    break;
+                }
+                break;
+            }
             for (k = 0; k < x->RIntents; k++) if (x->RIntentId[k] == p2) {
                 if (cmd == G_RX_DONE_W_REUSE) x->RIntentBusy[k] = 0;
                 else { x->RIntents--; x->RIntentId[k] = x->RIntentId[x->RIntents]; x->RIntentSize[k] = x->RIntentSize[x->RIntents]; x->RIntentBusy[k] = x->RIntentBusy[x->RIntents]; }
@@ -384,6 +464,12 @@ static BOOLEAN Pump(NXB *x)
         case G_RX_INTENT_REQ: {
             ULONG m2[4];
             RxAdvance(x, 8);
+            if (x->Open2 && p1 == x->Rcid2) {
+                ULONG ok = p2 <= NXGPR_MAX;
+                TxCmd(x, G_RX_INTENT_REQ_ACK, LCID2, ok);
+                if (ok) Intents2(x, 1, max(p2, (ULONG)GPR_INTENT));
+                break;
+            }
             TxCmd(x, G_RX_INTENT_REQ_ACK, LCID, 1);
             m2[0] = G_INTENT | ((ULONG)LCID << 16); m2[1] = 1; m2[2] = p2 > INTENT_SIZE ? p2 : INTENT_SIZE; m2[3] = ++x->LIntentNext;
             Tx(x, m2, 16, NULL, 0);
@@ -395,6 +481,18 @@ static BOOLEAN Pump(NXB *x)
             RxPeek(x, hd, 0, 16);
             chunk = hd[2]; left = hd[3];
             if (chunk > x->RxLen || avail < 16 + chunk) return TRUE;
+            if (x->Open2 && p1 == x->Rcid2) {
+                ULONG cpy = (chunk + 3) & ~3u;
+                if (cmd == G_TX_DATA) x->Rx2Got = 0;
+                if (x->Rx2Got + cpy <= sizeof(x->Rx2)) { RxPeek(x, x->Rx2 + x->Rx2Got, 16, cpy); x->Rx2Got += chunk; }
+                RxAdvance(x, 16 + chunk);
+                if (left == 0) {
+                    GprData(x);
+                    if (x->Features & 1) TxCmd(x, G_RX_DONE_W_REUSE, LCID2, p2);
+                    else { TxCmd(x, G_RX_DONE, LCID2, p2); Intents2(x, 1, GPR_INTENT); }
+                }
+                break;
+            }
             if (cmd == G_TX_DATA) { x->RxGot = 0; x->RxLenTotal = chunk + left; }
             if (x->RxGot + chunk <= sizeof(x->Rx)) {
                 ULONG cpy = (chunk + 3) & ~3u;
@@ -691,13 +789,102 @@ static BCLASS_SET_INFORMATION_CALLBACK BSetInfo;
 static NTSTATUS BSetInfo(PVOID C, ULONG Tag, BATTERY_SET_INFORMATION_LEVEL L, PVOID B) { UNREFERENCED_PARAMETER(C); UNREFERENCED_PARAMETER(Tag); UNREFERENCED_PARAMETER(L); UNREFERENCED_PARAMETER(B); return STATUS_NOT_SUPPORTED; }
 
 /* STATUS_SUCCESS (= STATUS_WAIT_0) only when Stop is set; a UCSI kick just ends the wait early */
-static NTSTATUS Wait(NXB *x, ULONG Ms)
+static NTSTATUS Wait0(NXB *x, ULONG Ms)
 {
     LARGE_INTEGER T;
     PVOID o[2];
     o[0] = &x->Stop; o[1] = &x->Kick;
     T.QuadPart = -(LONGLONG)Ms * 10000;
     return KeWaitForMultipleObjects(2, o, WaitAny, Executive, KernelMode, FALSE, &T, NULL);
+}
+
+static LONGLONG NowMs(void) { ULONG64 q; return (LONGLONG)(KeQueryInterruptTimePrecise(&q) / 10000); }
+/* every wait of the GLINK thread also serves the audio channel; while sound plays it looks every 3 ms */
+static NTSTATUS Wait(NXB *x, ULONG Ms)
+{
+    LONGLONG end = NowMs() + Ms;
+    NTSTATUS st;
+    if (!x->GprUp) return Wait0(x, Ms);
+    GprFlush(x);
+    if (!x->GprFast && NowMs() > x->GprUntil && x->GprGet == x->GprPut) {
+        st = Wait0(x, Ms);
+        if (st != STATUS_SUCCESS) GprFlush(x);
+        return st;
+    }
+    do {
+        st = Wait0(x, min(Ms, 3u));
+        if (st == STATUS_SUCCESS) return st;
+        Pump(x);
+        GprFlush(x);
+    } while (NowMs() < end);
+    return STATUS_TIMEOUT;
+}
+
+/* ---------- audio bridge for nxaudio (0.5.0) ---------- */
+static BOOLEAN GprSend(PVOID X, const void *Pkt, ULONG Len)
+{
+    NXB *x = (NXB *)X;
+    KIRQL q;
+    BOOLEAN ok = FALSE;
+    if (!x->GprUp || !Len || Len > NXGPR_MAX) return FALSE;
+    KeAcquireSpinLock(&x->GprLock, &q);
+    if (x->GprPut - x->GprGet < GPR_SLOTS) {
+        ULONG n = x->GprPut % GPR_SLOTS;
+        RtlCopyMemory(x->GprQ + n * NXGPR_MAX, Pkt, Len);
+        x->GprLen[n] = Len;
+        KeMemoryBarrier();
+        x->GprPut++;
+        x->GprUntil = NowMs() + 1000;
+        ok = TRUE;
+    }
+    KeReleaseSpinLock(&x->GprLock, q);
+    if (ok) KeSetEvent(&x->Kick, 0, FALSE);
+    return ok;
+}
+static void GprFastOn(PVOID X, BOOLEAN On) { NXB *x = (NXB *)X; InterlockedExchange(&x->GprFast, On); KeSetEvent(&x->Kick, 0, FALSE); }
+static VOID GprCbFn(PVOID Ctx, PVOID A1, PVOID A2)
+{
+    NXB *x = (NXB *)Ctx;
+    NXGPR_LINK *l = (NXGPR_LINK *)A2;
+    if (A1 == NXGPR_GET && l && l->Size == sizeof(*l) && x->GprUp) {
+        ExAcquireFastMutex(&x->GprMx);
+        if (!x->GprLink) { l->X = x; l->Send = GprSend; l->Fast = GprFastOn; x->GprLink = l; InterlockedExchange(&l->Up, 1); }
+        ExReleaseFastMutex(&x->GprMx);
+    } else if (A1 == NXGPR_PUT && l) {
+        ExAcquireFastMutex(&x->GprMx);
+        if (x->GprLink == l) { x->GprLink = NULL; InterlockedExchange(&l->Up, 0); InterlockedExchange(&x->GprFast, 0); }
+        ExReleaseFastMutex(&x->GprMx);
+    }
+}
+static BOOLEAN GprOpen(NXB *x)          /* FALSE = stop */
+{
+    UNICODE_STRING n;
+    OBJECT_ATTRIBUTES oa;
+    ULONG i;
+    x->GprQ = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, GPR_SLOTS * NXGPR_MAX, 'rgXN');
+    if (!x->GprQ) return TRUE;
+    SendOpen2(x);
+    for (i = 0; i < 100 && !(x->Acked2 && x->Open2); i++) { Pump(x); if (Wait0(x, 10) == STATUS_SUCCESS) return FALSE; }
+    RegDword(L"GprAcked", x->Acked2); RegDword(L"GprRemoteOpen", x->Open2); RegDword(L"GprIntents", x->R2n);
+    if (!(x->Acked2 && x->Open2)) return TRUE;
+    InterlockedExchange(&x->GprUp, 1);
+    RtlInitUnicodeString(&n, NXGPR_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &n, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ExCreateCallback(&x->GprObj, &oa, TRUE, TRUE))) x->GprReg = ExRegisterCallback(x->GprObj, GprCbFn, x);
+    return TRUE;
+}
+static void GprClose(NXB *x)
+{
+    NXGPR_LINK *l;
+    InterlockedExchange(&x->GprUp, 0);
+    if (x->GprReg) { ExUnregisterCallback(x->GprReg); x->GprReg = NULL; }
+    ExAcquireFastMutex(&x->GprMx);
+    l = x->GprLink; x->GprLink = NULL;
+    if (l) InterlockedExchange(&l->Up, 0);
+    ExReleaseFastMutex(&x->GprMx);
+    if (l && x->GprObj) ExNotifyCallback(x->GprObj, NXGPR_GONE, NULL);
+    if (x->GprObj) { ObDereferenceObject(x->GprObj); x->GprObj = NULL; }
+    if (x->GprQ) { ExFreePoolWithTag(x->GprQ, 'rgXN'); x->GprQ = NULL; }
 }
 
 /* ---------- UCSI bridge for nxucsi (0.4.0) ---------- */
@@ -834,6 +1021,7 @@ static void Session(NXB *x)
     }
     UcsiOpen(x);
     InterlockedExchange(&x->UcsiUp, 1);
+    if (!GprOpen(x)) return;
     for (n = 0;; n++) {
         static const UCHAR Props[] = { 0, 1, 2, 3, 4, 5, 7, 9, 12, 15, 16, 17, 20, 22 };
         static const UCHAR UProps[] = { 0, 1, 3, 4, 5, 6 };
@@ -848,6 +1036,7 @@ static void Session(NXB *x)
             RegDword(L"Rounds", x->Rounds);
             RegDword(L"UcsiNotify", x->UcsiNotify); RegDword(L"UcsiLastNotify", x->UcsiLastNotify);
             RegDword(L"UcsiOps", x->UcsiOps); RegDword(L"UcsiFails", x->UcsiFails);
+            RegDword(L"GprTx", x->GprTx); RegDword(L"GprRx", x->GprRx); RegDword(L"GprDrop", x->GprDrop);
         } else {
             /* fast path every ~0.5 s: USB online + VBUS; on a plug change refresh status/capacity/current and publish now */
             if (!Ask(x, BM_USB_PROP_GET, 0) || !Ask(x, BM_USB_PROP_GET, 1)) return;
@@ -886,7 +1075,7 @@ static VOID Worker(PVOID Ctx)
         RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"nxbatt\\Parameters", q, NULL, NULL);
         RegDword(L"NoFlipSeen", x->NoFlip);
     }
-    if (x->Smem && x->Mutex && x->Ipcc) { Session(x); UcsiClose(x); }
+    if (x->Smem && x->Mutex && x->Ipcc) { Session(x); GprClose(x); UcsiClose(x); }
     else RegPhase(x, "map failed");
 out:
     if (x->Smem) MmUnmapIoSpace((PVOID)x->Smem, SMEM_SIZE);
@@ -1064,6 +1253,7 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Pdo)
     x->Self = d;
     KeInitializeEvent(&x->Stop, NotificationEvent, FALSE);
     KeInitializeEvent(&x->Kick, SynchronizationEvent, FALSE);
+    ExInitializeFastMutex(&x->GprMx); KeInitializeSpinLock(&x->GprLock);
     x->Pdo = Pdo;
     KeInitializeSpinLock(&x->Lock);
     x->Lower = IoAttachDeviceToDeviceStack(d, Pdo);

@@ -1,0 +1,90 @@
+; nxaudio.inf: sound for the NX789J speakers, root-enumerated
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+DriverVer   = 12/27/2026,0.1.1.34984
+CatalogFile = nxaudio.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Mfg% = NX, NTarm64
+
+[NX.NTarm64]
+%Desc% = NxAudio, root\nxaudio
+
+[NxAudio.NTarm64]
+Include   = ks.inf,wdmaudio.inf
+Needs     = KS.Registration,WDMAUDIO.Registration
+CopyFiles = NxAudio.Files
+AddReg    = NxAudio.AddReg
+
+[NxAudio.NTarm64.HW]
+AddReg = NxAudio.HwReg
+
+[NxAudio.HwReg]
+HKR,,DeviceType,0x10001,0x0000001D
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGWGX;;;RC)"
+
+[NxAudio.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,nxaudio.sys
+HKR,Drivers,SubClasses,,"wave,midi,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%Desc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%Desc%
+
+[NxAudio.NTarm64.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%, "Wave", NxAudio.Wave
+AddInterface = %KSCATEGORY_RENDER%, "Wave", NxAudio.Wave
+AddInterface = %KSCATEGORY_REALTIME%, "Wave", NxAudio.Wave
+AddInterface = %KSCATEGORY_AUDIO%, "Topology", NxAudio.Topo
+AddInterface = %KSCATEGORY_TOPOLOGY%, "Topology", NxAudio.Topo
+
+[NxAudio.Wave]
+AddReg = NxAudio.Wave.AddReg
+[NxAudio.Wave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Wave%
+
+[NxAudio.Topo]
+AddReg = NxAudio.Topo.AddReg
+[NxAudio.Topo.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Topo%
+
+[NxAudio.NTarm64.Services]
+AddService = nxaudio, 2, NxAudio.Service
+
+[NxAudio.Service]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxaudio.sys
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxaudio.sys = 1
+
+[DestinationDirs]
+NxAudio.Files = 13
+
+[NxAudio.Files]
+nxaudio.sys
+
+[Strings]
+Mfg  = "NX789J"
+Desc = "NX789J Audio"
+Wave = "NX789J Audio Wave"
+Topo = "NX789J Audio Topology"
+Disk = "nxaudio"
+Proxy.CLSID          = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO     = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER    = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME  = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY  = "{DDA54A40-1E4C-11D1-A050-405705C10000}"

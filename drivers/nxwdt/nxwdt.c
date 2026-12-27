@@ -6,11 +6,15 @@
 //     resets) ends in a bite. A bite lands in ZTE crash-dump mode; the PC watcher (tools/win/dumpwatch.ps1) resets it.
 //  3. TestCrash=1 (re-read every 5 s) -> value deleted + key flushed, then KeBugCheckEx(MANUALLY_INITIATED_CRASH).
 //     TestHang=1 -> value deleted + flushed, then petting stops (simulates a hard hang for the watchdog test).
+//  4. Stopping=1 (set by the nxstop service when Windows tells services to end): a shutdown or restart that is not through
+//     StopMs later (75000, 0 = never) becomes a bugcheck 0x4E585354, so the phone restarts instead of showing "Restarting" for ever.
 // Parameters (Services\nxwdt\Parameters, REG_DWORD): Reset (1), ResetDelayMs (3000), ResetKind (0 = RESET then
 // RESET2, 1 = RESET2 first), Wdt (1), BiteMs (60000, max 65000), PetMs (10000). Out: Pets, WdtSet*, WdtStatus, Ver.
 #include <ntddk.h>
 
-#define NXWDT_VER 0x00010000
+#include "bb.h"                             // 0xD000: 1 us of the last pet, 2 pets, 3 not petted (work item late), 4 us of the last round, 5 step, 6 us the work item ran
+#define NXWDT_VER 0x00010003
+#define BUG_SHUTDOWN_STUCK 0x4E585354       // 'NXST'
 
 static LONGLONG Smc(ULONGLONG fid, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3)
 {
@@ -34,7 +38,10 @@ static LONGLONG Smc(ULONGLONG fid, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3)
 #define PSCI_SYSTEM_RESET2 0xC4000012
 
 static KBUGCHECK_CALLBACK_RECORD gBcRec;
-static ULONG gReset = 1, gResetDelayMs = 3000, gResetKind = 0, gWdt = 1, gBiteMs = 60000, gPetMs = 10000;
+static PDEVICE_OBJECT gDevFirst, gDevLast;
+static KEVENT gWake;
+static ULONG gLastMs = 15000;
+static ULONG gReset = 1, gResetDelayMs = 3000, gResetKind = 0, gWdt = 1, gBiteMs = 60000, gPetMs = 10000, gStopMs = 75000;
 static volatile LONG gStop, gHang, gWorkDone = 1;
 static WORK_QUEUE_ITEM gWork;
 static PKTHREAD gThread;
@@ -118,38 +125,70 @@ static VOID WorkRoutine(PVOID Ctx)
 {
     UNREFERENCED_PARAMETER(Ctx);
     InterlockedExchange(&gWorkDone, 1);
+    BbSet(6, BbUs());
+}
+
+// Windows tells drivers twice that it goes down: before and after the file systems are written out. After the second time only
+// the devices are switched off, and one that never answers (the USB function driver with the cable in) used to hold the phone
+// for five minutes. LastMs later the phone restarts anyway; nothing on the disk is open by then.
+static volatile LONGLONG gStopAt, gLastAt;
+static NTSTATUS Down(PDEVICE_OBJECT Dev, PIRP Irp)
+{
+    LONGLONG now = (LONGLONG)KeQueryUnbiasedInterruptTime();
+    if (IoGetCurrentIrpStackLocation(Irp)->MajorFunction == IRP_MJ_SHUTDOWN) {
+        if (Dev == gDevFirst && gStopMs && !gStopAt) gStopAt = now + (LONGLONG)gStopMs * 10000;
+        if (Dev == gDevLast && gLastMs) gLastAt = now + (LONGLONG)gLastMs * 10000;
+        KeSetEvent(&gWake, 0, FALSE);
+    }
+    Irp->IoStatus.Status = STATUS_SUCCESS; Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
 }
 
 static VOID PetThread(PVOID Ctx)
 {
     UNREFERENCED_PARAMETER(Ctx);
-    ULONG pets = 0, n = 0;
+    ULONG pets = 0, n = 0, late = 0;
     LARGE_INTEGER d;
     d.QuadPart = -(LONGLONG)5000 * 10000; // 5 s
     while (!gStop) {
-        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        KeWaitForSingleObject(&gWake, Executive, KernelMode, FALSE, &d);
         if (gStop)
             break;
-        HANDLE h = OpenParams();
+        if (gLastAt) {                          // no registry any more: only wait, then restart
+            LARGE_INTEGER s;
+            s.QuadPart = -5000000;
+            if (gWdt) Smc(GH_WDT_PING, 0, 0, 0);
+            while ((LONGLONG)KeQueryUnbiasedInterruptTime() < gLastAt) KeDelayExecutionThread(KernelMode, FALSE, &s);
+            DoReset();
+        }
+        BbSet(4, BbUs()); BbSet(5, 1);
+        HANDLE h = gStopAt ? NULL : OpenParams();
+        BbSet(5, 2);
         if (h) {
             if (TakeFlag(h, L"TestHang")) {
                 InterlockedExchange(&gHang, 1); // stop petting: watchdog must bite within BiteMs
             }
+            if (!gStopAt && gStopMs && TakeFlag(h, L"Stopping"))
+                gStopAt = (LONGLONG)KeQueryUnbiasedInterruptTime() + (LONGLONG)gStopMs * 10000;
             if (TakeFlag(h, L"TestCrash")) {
                 ZwClose(h);
                 KeBugCheckEx(MANUALLY_INITIATED_CRASH, 0x4E58, 0, 0, 0);
             }
         }
+        if (gStopAt && (LONGLONG)KeQueryUnbiasedInterruptTime() > gStopAt)
+            KeBugCheckEx(BUG_SHUTDOWN_STUCK, gStopMs, 0, 0, 0);
         // pet every PetMs, only if the previous heartbeat work item ran (system worker pool alive)
         n += 5000;
         if (gWdt && !gHang && n >= gPetMs) {
             n = 0;
             if (InterlockedExchange(&gWorkDone, 0)) {
                 Smc(GH_WDT_PING, 0, 0, 0);
-                pets++;
+                pets++; BbSet(1, BbUs()); BbSet(2, pets);
                 ExInitializeWorkItem(&gWork, WorkRoutine, NULL);
                 ExQueueWorkItem(&gWork, DelayedWorkQueue);
-            }
+            } else { late++; BbSet(3, late); }
+            BbSet(5, 3);
             if (h && (pets & 7) == 1) {
                 RegSet(h, L"Pets", pets);
                 RegSet(h, L"WdtStatus", (ULONG)Smc(GH_WDT_STATUS, 0, 0, 0));
@@ -157,6 +196,7 @@ static VOID PetThread(PVOID Ctx)
         }
         if (h)
             ZwClose(h);
+        BbSet(5, 4);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -166,12 +206,16 @@ static VOID Unload(PDRIVER_OBJECT D)
     UNREFERENCED_PARAMETER(D);
     InterlockedExchange(&gStop, 1);
     if (gThread) {
+        KeSetEvent(&gWake, 0, FALSE);
         KeWaitForSingleObject(gThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(gThread);
     }
+    if (gDevFirst) { IoUnregisterShutdownNotification(gDevFirst); IoDeleteDevice(gDevFirst); }
+    if (gDevLast) { IoUnregisterShutdownNotification(gDevLast); IoDeleteDevice(gDevLast); }
     if (gWdt)
         Smc(GH_WDT_CONTROL, 2, 0, 0);
     KeDeregisterBugCheckCallback(&gBcRec);
+    BbClose(0x1000);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT D, PUNICODE_STRING Reg)
@@ -181,6 +225,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT D, PUNICODE_STRING Reg)
     gRegPath.MaximumLength = sizeof(gRegBuf) - 32;
     RtlCopyUnicodeString(&gRegPath, Reg);
     D->DriverUnload = Unload;
+    KeInitializeEvent(&gWake, SynchronizationEvent, FALSE);
+    BbOpen(0xD000, 0x1000, 0x3342584E);
+    BbSet(7, BbUs());
+    D->MajorFunction[IRP_MJ_SHUTDOWN] = Down;
+    if (NT_SUCCESS(IoCreateDevice(D, 0, NULL, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &gDevFirst))
+        && !NT_SUCCESS(IoRegisterShutdownNotification(gDevFirst))) { IoDeleteDevice(gDevFirst); gDevFirst = NULL; }
+    if (NT_SUCCESS(IoCreateDevice(D, 0, NULL, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &gDevLast))
+        && !NT_SUCCESS(IoRegisterLastChanceShutdownNotification(gDevLast))) { IoDeleteDevice(gDevLast); gDevLast = NULL; }
 
     h = OpenParams();
     if (h) {
@@ -190,6 +242,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT D, PUNICODE_STRING Reg)
         RegGet(h, L"Wdt", &gWdt);
         RegGet(h, L"BiteMs", &gBiteMs);
         RegGet(h, L"PetMs", &gPetMs);
+        RegGet(h, L"StopMs", &gStopMs);
+        RegGet(h, L"LastMs", &gLastMs);        // 0: do not force a restart after the disks are written out
+        if (gLastMs && gLastMs < 8000)
+            gLastMs = 8000;
+        if (gStopMs && gStopMs < 30000)
+            gStopMs = 30000;
+        TakeFlag(h, L"Stopping");              // left from the last shutdown
         if (gResetDelayMs > 30000)
             gResetDelayMs = 30000;
         if (gBiteMs < 20000)

@@ -1,4 +1,4 @@
-# What works: status at park time (2026-12-11)
+# What works (2026-12-27)
 
 Hardware: RedMagic 10S Pro (same hardware as the 10 Pro), NX789J, Snapdragon 8 Elite (SM8750), Gunyah hypervisor, 12 GB / 256 GB.
 Windows 11 ARM64 build 26300, booted natively from the phone's internal UFS (dual-boot with Android).
@@ -19,8 +19,12 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 
 | Feature | State | Notes |
 |---|---|---|
-| Display | 🟡 | GOP framebuffer (Basic Display Adapter), 1216×2688 portrait, no brightness control, no GPU acceleration. |
-| GPU (Adreno 830) | ❌ | Research only (`gpu/RESEARCH.md`). |
+| Display | ✅ | `nxdisp`: 1216×2688 at 144 Hz, lower resolutions, landscape, brightness slider. Brightness goes down by itself when the phone is hot. |
+| GPU (Adreno 830) | ✅ | `nxgpu`: 160-1200 MHz by load, shares normal RAM, recovers from hung programs, slows down at 90 °C. The release limits it to 900 MHz unless you ask for more, because not every chip is made for 1200. |
+| Direct3D 10/11, OpenGL 4.6, Vulkan | ✅ | For ARM64, x64 and 32-bit programs, system-wide. |
+| Direct3D 8/9 and 12 | 🟡 | Per game: drag the game's .exe onto the desktop shortcut. Direct3D 12: feature level 12_0; 546 of 585 vkd3d-proton tests pass. |
+| Real games | 🟡 | FurMark (1080p, 31-35 fps from cool) and Superposition (1080p Medium, 3025 points) have run. **No real game has been tested yet.** |
+| Memory speed | ✅ | `nxclk` now raises the RAM speed with load: copying 2.6 → 20 GB/s. |
 | CPU, all 8 cores | ✅ | |
 | CPU frequency scaling | ✅ | `nxclk` governor: 384 MHz–3.53 GHz (cores 0-5), 1.02–4.47 GHz (cores 6-7). Follows the Windows power mode. Qualcomm firmware handles thermal limits. |
 | CPU deep idle | 🟡 | ACPI `_LPI` core retention (~97 % residency). Full apps power collapse is not reached. |
@@ -57,14 +61,15 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | Charging | ✅ | USB-PD fast charging (18 V, ~40 W measured): the UEFI boot app starts the ADSP, which runs the charger firmware. |
 | Battery % and status | ✅ | `nxbatt`: percentage, charging state, rate, voltage, temperature, health, cycle count, estimated runtime. Taskbar icon works. |
 | Screen-on idle power | 🟡 | ~1.3 W whole phone (screen on, Wi-Fi associated). |
-| Modern Standby / sleep | ❌ | **Open bug.** After a few minutes with the screen off, the phone never wakes up and needs a forced restart. Short screen off/on is fine. Disable standby; see [KNOWN-ISSUES](KNOWN-ISSUES.md). |
+| Modern Standby / sleep | ❌ | **Open bug.** With the screen off the phone stops responding; on 12-27 within 20 seconds. It then needs a forced restart. Set the screen timeout to *Never*; see [KNOWN-ISSUES](KNOWN-ISSUES.md). |
 | Hibernate | ❌ | Not tested. |
 
 ## Multimedia and sensors
 
 | Feature | State | Notes |
 |---|---|---|
-| Speakers, earpiece, microphones, 3.5 mm jack | ❌ | No audio endpoint on the phone itself. Bluetooth A2DP and USB audio devices work. |
+| Speakers | 🟡 | `nxaudio`: 48 kHz stereo, limited volume. No drop-outs in an 18 s test under full 3D load. Very new. |
+| Earpiece, microphones, 3.5 mm jack | ❌ | Bluetooth A2DP and USB audio devices work. |
 | Cameras | ❌ | |
 | Sensors (accelerometer, gyroscope, light, proximity) | ❌ | No auto-rotate. Rotate manually in Display settings. |
 | Vibration | ❌ | |
@@ -75,12 +80,15 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 |---|---|---|
 | nxpeach (Wi-Fi chip: PCIe/MHI/QMI/WMI) | 0.22.3.1 | `PCI\VEN_17CB&DEV_110E` |
 | nxwifi (WiFiCx front end) | 0.1.7.0 | `root\nxwifi` |
-| nxbatt (ADSP battmgr battery + UCSI bridge) | 0.4.2.0 | `root\nxbatt` |
+| nxbatt (ADSP battmgr battery + UCSI bridge + audio link) | 0.5.1.0 | `root\nxbatt` |
 | nxtouch (GT9916 touch) | 0.32.3.0 | `ACPI\NXTS0001` |
 | nxkeys (power/volume keys) | 0.1.2.0 | `root\nxkeys` |
 | nxbt (Bluetooth UART transport) | 0.1.39.0 | `root\nxbt` |
 | nxucm (USB-C connector manager) | 0.1.4.0 | `ACPI\NXUC0001` |
-| nxclk (CPU DVFS), nxtemp (fan/temps), nxwdt (crash/hang recovery) | — | kernel services (no INF) |
+| nxgpu (GPU) | 7.23 | kernel service (no INF) |
+| nxdisp (display, Direct3D, OpenGL) | 2.361 | `ACPI\NXGP0001` |
+| nxaudio (speakers) | 0.1.1 | `root\nxaudio` |
+| nxclk (CPU + RAM speed), nxtemp (fan/temps), nxwdt 1.2 (crash/hang recovery) | — | kernel services (no INF) |
 | UsbHost.efi (UEFI boot app: USB, PCIe0, ADSP start, ACPI patches) | 2026-12-05 | `\EFI\nx\` on the ESP |
 
 Full engineering detail: [`PLAN.md`](../PLAN.md) (dated log) and the per-driver `RESULTS.md` / `TEST.md` under `ui/`.

@@ -1,7 +1,8 @@
 # Post-install: drivers and helper tasks (on the phone, under Windows)
 
 > **If you built the image with `build_win_vhdx.ps1 -Package`, all of this already happened automatically** (see
-> INSTALL step 7). This page is the manual path, and the reference for what `firstboot.ps1` does.
+> INSTALL step 7), **except graphics and speakers (steps 9 and 10)**, which you always add by hand. This page is the manual path, and
+> the reference for what `firstboot.ps1` does.
 >
 > The steps below are the ones used on the development phone, in the order that works. They were run one by one over
 > SSH during development. **They have never been run as a single fresh-install pass**, so read each script before you
@@ -24,8 +25,10 @@ a USB stick, or the network once Wi-Fi is up.
    certutil -addstore TrustedPublisher C:\nx\cert\NX789J-Test.cer
    ```
    The BCD made by `build_win_vhdx.ps1` already has test-signing on (`bcdedit /set testsigning on`).
-4. **Disable standby** (open bug, the phone never wakes):
+4. **Keep the screen on and disable standby** (open bug, the phone never wakes):
    ```powershell
+   powercfg /change monitor-timeout-ac 0
+   powercfg /change monitor-timeout-dc 0
    powercfg /change standby-timeout-ac 0
    powercfg /change standby-timeout-dc 0
    ```
@@ -134,6 +137,42 @@ Parameters key adds a 90 °C step limiter. By default, thermal limiting is left 
   `tools/nxlink/pc/install-elevated.ps1` so it can recover dropped links. Then `ssh -p 2222 nx@127.0.0.1` reaches the
   phone. The PC side needs no driver (WinUSB through MS OS descriptors).
 - **Wi-Fi:** plain SSH to the phone's IP (`PHONE_IP` in the scripts), or Tailscale.
+
+## 9. Graphics (Adreno 830)
+
+New, and so far only run on the development phone. Do steps 1 and 8 first, so that a bad start can be repaired from a PC.
+
+1. Copy the four GPU firmware files from **your own** phone's Android (`/vendor/firmware/`) to `C:\peach-stage1\gpufw\`:
+   `gen80000_gmu.bin`, `gen80000_sqe.fw`, `gen80000_aqe.fw`, `gen80000_zap.mbn`. From a PC with root on the phone:
+   ```powershell
+   adb shell "su -c 'cp /vendor/firmware/gen80000_* /sdcard/'"
+   adb pull /sdcard/gen80000_gmu.bin
+   ```
+   and the same `adb pull` for the other three. The driver only knows the versions from the development phone's stock firmware and refuses others.
+2. Unzip `nx789j-woa-graphics-*.zip` to `C:\nx\graphics`, then:
+   ```powershell
+   C:\nx\tools\win\phone\graphics_install.ps1
+   ```
+   It locks the interrupt routing, installs `nxgpu`, Vulkan and `nxdisp`, and limits the GPU to 900 MHz. `-FullSpeed` allows
+   1200 MHz. Use that only on a 10S Pro; the 10 Pro is made for 1100 MHz (set `MaxSpeed` to 14 under `Services\nxgpu` by hand).
+3. Restart. You should get the normal desktop, "Adreno 830 (NX789J)" in Device Manager and a GPU page in Task Manager.
+4. For a Direct3D 8, 9 or 12 game, drag its .exe onto the desktop shortcut "Direct3D for a game". Drag it there again to undo.
+   Anti-cheat software may object to the extra files.
+
+If the picture does not come, wait. After two failed starts the driver turns itself off and Windows uses its basic one. To remove
+everything: `graphics_install.ps1 -Remove`.
+
+## 10. Speakers
+
+Needs `nxbatt` 0.5.1 or newer (step 4), because the sound goes through its link to the ADSP.
+
+1. Copy `/vendor/firmware/aw882xx_acf.bin` from **your own** phone to `C:\peach-stage1\audiofw\`. It has the amplifiers' settings.
+2. Install, then restart:
+   ```powershell
+   C:\nx\tools\win\phone\audio_install.ps1
+   ```
+3. Start with the Windows volume low. The driver has its own upper limit (`Att`, in 1/8 dB below full, 112 = -14 dB). Louder settings
+   have not been tested for long and could damage the speakers.
 
 ## Checking it worked
 

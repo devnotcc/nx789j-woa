@@ -1,0 +1,38 @@
+; nxdisp - NX789J Adreno 830 display driver (test signed)
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%P%
+CatalogFile=nxdisp.cat
+DriverVer=12/26/2026,1.0.0.0
+PnpLockdown=1
+[DestinationDirs]
+DefaultDestDir=13
+[SourceDisksNames]
+1=%D%
+[SourceDisksFiles]
+nxdisp.sys=1
+[Manufacturer]
+%P%=M,NTarm64.10.0...22000
+[M.NTarm64.10.0...22000]
+%D%=I,ACPI\NXGP0001
+[I]
+FeatureScore=F9
+CopyFiles=F
+AddReg=R
+[F]
+nxdisp.sys
+[R]
+HKR,,VgaCompatible,0x00010001,0
+[I.Services]
+AddService=nxdisp,2,S
+[S]
+DisplayName=%D%
+ServiceType=1
+StartType=3
+ErrorControl=0
+ServiceBinary=%13%\nxdisp.sys
+[Strings]
+P="NX789J"
+D="Adreno 830 (NX789J)"
