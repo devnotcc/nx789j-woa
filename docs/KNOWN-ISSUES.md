@@ -2,15 +2,6 @@
 
 ## Open
 
-**Sleep / screen off: the freeze is fixed, waking with the power button is not confirmed yet.**
-Until 2026-12-27 the phone froze for good with the screen off. Cause: Windows put the whole chip into its deepest idle state, and no
-timer woke it from that. The ACPI table in `install/acpi` now switches off the idle states for whole clusters and the whole chip
-(`tools/patches/lpi_off.py`); each core still has its own. In the test the phone stayed alive in standby and still answered after 8 minutes.
-- This needs the table from 2026-12-27 or newer (POST-INSTALL step 2). With an older one, keep the screen timeout at *Never*.
-- In standby Windows pauses programs. Remote access then takes several seconds to answer. That is normal.
-- It costs about 0.1 W at idle.
-- If the phone does not wake: hold Power for 10-15 seconds until it restarts, and please open an issue.
-
 **Graphics: phone resets or a torn picture on a new install.**
 Windows moves interrupts between cores, and the hypervisor cannot take that. `tools/win/phone/graphics_install.ps1` locks the routing
 (`lockirq.ps1`). If you install by hand, do not skip it.
@@ -73,6 +64,14 @@ automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with PO
 `firstboot.ps1`, not offline.
 
 ## Fixed (for reference)
+
+**Freeze with the screen off (fixed 2026-12-27).** Windows put the whole chip into its deepest idle state, and no timer woke it from that.
+The ACPI table in `install/acpi` now switches off the idle states for whole clusters and the whole chip (`tools/patches/lpi_off.py`);
+each core still has its own. Tested: 12 minutes in standby, then woken with the power button, with sound, touch, Wi-Fi and graphics
+working afterwards. Longer standby has not been tested yet.
+- Needs the table from 2026-12-27 or newer (POST-INSTALL step 2). With an older one, keep the screen timeout at *Never*.
+- In standby Windows pauses programs, so remote access takes several seconds to answer. That is normal.
+- Battery drain in standby has not been measured. The change costs about 0.1 W at idle.
 
 **The ACPI table was stored in the wrong format (fixed 2026-12-27).** `acpiov.ps1`, and so the automatic install, left out a 16-byte
 header that Windows expects. Without the table there is no touch and no USB-C role switching. Use the current script.

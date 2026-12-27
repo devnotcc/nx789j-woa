@@ -216,7 +216,7 @@ the stock ACPI tables, so the powered hub works there exactly as on a bare insta
 > POST-INSTALL has the manual steps.
 
 **Graphics and speakers** are a separate step in both cases, because they need firmware files from your own phone:
-[POST-INSTALL](POST-INSTALL.md) steps 9 and 10. Until then Windows uses its basic display driver. Keep the screen timeout at *Never*.
+[POST-INSTALL](POST-INSTALL.md) steps 9 and 10. Until then Windows uses its basic display driver.
 
 ## Going back to Android only
 
