@@ -28,8 +28,8 @@ switches. Six rounds of experiments are documented in `ui/wifi5g/`.
   another reboot).
 
 **USB hubs.**
-Fixed 2026-12-28 with `nxucm` 0.1.8 plus USB power saving off (POST-INSTALL step 4). Not checked: a restart with exactly this
-driver version, how much battery standby uses with the USB controller awake, and other hubs than one (05E3:0610 / 05E3:0626).
+Fixed 2026-12-28 with `nxucm` 0.1.8 plus USB power saving off (POST-INSTALL step 4). Tested through a
+restart. Not checked: how much battery standby uses with the USB controller awake, and other hubs than one (05E3:0610 / 05E3:0626).
 If a hub does not show up, unplug it and plug it in again once.
 
 **USB link drops.**
