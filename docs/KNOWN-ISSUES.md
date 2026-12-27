@@ -2,13 +2,6 @@
 
 ## Open
 
-**The screen seems to freeze when you press the power button.**
-Fixed: the first upload of release 2026.12.27 left the panel on in standby, so it kept showing the last picture and touch did nothing.
-Download the graphics zip again (display driver 2.361.2242 or newer).
-
-**Touch needs 3-5 seconds after waking.** `nxtouch` learned the untouched state of the panel anew after every wake, at its slow idle rate.
-Version 0.33 keeps what it knew and checks it against the first frames; still being tested.
-
 **Graphics: phone resets or a torn picture on a new install.**
 Windows moves interrupts between cores, and the hypervisor cannot take that. `tools/win/phone/graphics_install.ps1` locks the routing
 (`lockirq.ps1`). If you install by hand, do not skip it.
@@ -76,6 +69,8 @@ automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with PO
 The ACPI table in `install/acpi` now switches off the idle states for whole clusters and the whole chip (`tools/patches/lpi_off.py`);
 each core still has its own. Tested: 12 minutes in standby, then woken with the power button, with sound, touch, Wi-Fi and graphics
 working afterwards. Longer standby has not been tested yet.
+- Screen keeps its last picture in standby, or touch needs 3-5 seconds after waking: you have the first upload of release 2026.12.27.
+  Download both zips again (display driver 2.361.2242, touch driver 0.33.0.0 or newer).
 - Needs the table from 2026-12-27 or newer (POST-INSTALL step 2). With an older one, keep the screen timeout at *Never*.
 - In standby Windows pauses programs, so remote access takes several seconds to answer. That is normal.
 - Battery drain in standby has not been measured. The change costs about 0.1 W at idle.
