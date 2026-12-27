@@ -22,6 +22,7 @@ def w(a):
     for m in mods:
         if m[0]<=a<m[0]+m[1]: return '%s+%x'%(m[2],a-m[0])
 c=d['ContextOffset']; x=u('31Q',c+8); sp,pc=u('2Q',c+0x100)
+print('bugcheck values in modules:',[w(v) for v in u('4Q',0x40)])
 print('modules',len(mods),'pc',w(pc),hex(pc),'lr',w(x[30]),'sp',hex(sp)); print('x0-7',[hex(v) for v in x[:8]])
 e=d['ExceptionOffset']; print('exception %x at %s'%(u('I',e)[0],w(u('Q',e+16)[0])))
 s=d['CallStackOffset']; out=[]

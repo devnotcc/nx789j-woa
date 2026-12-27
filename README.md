@@ -6,7 +6,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 
 > **Project status: active (2026-12-27).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
 > 144 Hz with Direct3D, Vulkan and OpenGL, and the speakers play. Touch, keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio
-> and USB work too. Still missing: sleep (the phone does not wake up again), the headphone jack, microphones, cameras, sensors and the modem.
+> and USB work too. Sleep no longer freezes it, but waking is still being tested. Still missing: the headphone jack, microphones, cameras, sensors and the modem.
 >
 > **Warning.** This is research code for one specific phone. It talks to PMIC rails, PCIe PHYs, the SMMU and boot
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
@@ -44,7 +44,7 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. 5 GHz RX is still deaf; no chip power saving yet. Since 12-05 the native Windows Wi-Fi UI (network list, connect, signal) works through a WiFiCx front end (`ui/wifi/nxwifi`) on top of `nxpeach` |
 | GPU (Adreno 830) | own drivers: `drivers/nxgpu` (GPU, up to 1200 MHz) and `drivers/nxdisp` (WDDM display driver: 144 Hz, brightness, Task Manager). **Direct3D 10/11, Vulkan, OpenGL 4.6** for ARM64, x64 and 32-bit programs; Direct3D 8/9 and 12 per game. Uses normal shared RAM, nothing is reserved. See [gpu/README.md](gpu/README.md) |
 | ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
-| Sleep / Modern Standby | **broken**: with the screen off the phone stops responding (seen within 20 seconds), and needs a forced restart. Keep the screen timeout at *Never*, see docs/KNOWN-ISSUES.md |
+| Sleep / Modern Standby | the freeze is fixed with the ACPI table of 12-27 (`install/acpi`); waking with the power button is not confirmed yet, see docs/KNOWN-ISSUES.md |
 | Speakers | `ui/audio/nxaudio`: sound through the ADSP and both AW882xx amplifiers, with a fixed volume cap. New, tested on one phone only |
 | Headphone jack, microphones, sensors, camera, modem | not working |
 

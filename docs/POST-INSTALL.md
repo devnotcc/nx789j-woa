@@ -25,7 +25,7 @@ a USB stick, or the network once Wi-Fi is up.
    certutil -addstore TrustedPublisher C:\nx\cert\NX789J-Test.cer
    ```
    The BCD made by `build_win_vhdx.ps1` already has test-signing on (`bcdedit /set testsigning on`).
-4. **Keep the screen on and disable standby** (open bug, the phone never wakes):
+4. **Keep the screen on and disable standby** until step 2 is done (without that ACPI table the phone freezes with the screen off):
    ```powershell
    powercfg /change monitor-timeout-ac 0
    powercfg /change monitor-timeout-dc 0

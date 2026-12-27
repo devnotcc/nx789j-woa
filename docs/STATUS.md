@@ -61,7 +61,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | Charging | ✅ | USB-PD fast charging (18 V, ~40 W measured): the UEFI boot app starts the ADSP, which runs the charger firmware. |
 | Battery % and status | ✅ | `nxbatt`: percentage, charging state, rate, voltage, temperature, health, cycle count, estimated runtime. Taskbar icon works. |
 | Screen-on idle power | 🟡 | ~1.3 W whole phone (screen on, Wi-Fi associated). |
-| Modern Standby / sleep | ❌ | **Open bug.** With the screen off the phone stops responding; on 12-27 within 20 seconds. It then needs a forced restart. Set the screen timeout to *Never*; see [KNOWN-ISSUES](KNOWN-ISSUES.md). |
+| Modern Standby / sleep | 🟡 | The freeze is fixed with the ACPI table of 12-27: the phone stays alive in standby. Waking it with the power button is not confirmed yet; see [KNOWN-ISSUES](KNOWN-ISSUES.md). |
 | Hibernate | ❌ | Not tested. |
 
 ## Multimedia and sensors

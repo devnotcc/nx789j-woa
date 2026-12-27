@@ -6,7 +6,7 @@ D=$R/nx789j-woa-drivers-$V; S=$R/nx789j-woa-graphics-$V; mkdir -p $D $S/{nxdisp,
 cp -r $O/* $D/; rm $D/README.txt
 cp drivers/nxwdt/nxwdt.sys drivers/nxclk/nxclk.sys drivers/nxtemp/nxtemp.sys $D/services/
 cp ui/power/nxbatt/package/nxbatt.{sys,inf,cat} $D/drivers/nxbatt/; mkdir $D/drivers/nxaudio; cp ui/audio/nxaudio/package/nxaudio.{sys,inf,cat} $D/drivers/nxaudio/
-cp $PUB/DISCLAIMER.md $D/; cp $PUB/DISCLAIMER.md $PUB/gpu/README.md $S/
+cp $PUB/install/acpi/dsdt_nx789j.aml $D/boot/; cp $PUB/DISCLAIMER.md $D/; cp $PUB/DISCLAIMER.md $PUB/gpu/README.md $S/
 cp drivers/nxgpu/good/nxgpu-7.23.sys $S/nxgpu.sys; cp tools/win/phone/lockirq.ps1 $S/; cp drivers/nxdisp/package/* $S/nxdisp/
 P=drivers/nxdisp/package; cp $P/nxvk.dll $P/nxvk64.dll $P/nxvk32.dll gpu/out/nxicd.dll gpu/out/x86/nxicd32.dll gpu/install/install.ps1 $S/vulkan/
 cp gpu/install/game.ps1 $S/games/; cp gpu/out/x86/d3d8.dll gpu/out/x86/d3d9.dll $S/games/x86/; cp gpu/out/x64/d3d9.dll $S/games/x64/; cp gpu/out/dxvk/d3d9.dll $S/games/arm64/

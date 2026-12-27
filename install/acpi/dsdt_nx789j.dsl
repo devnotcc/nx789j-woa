@@ -52,7 +52,7 @@ DefinitionBlock ("", "DSDT", 2, "NUBIA ", "NP05J   ", 0x00008750)
                 {
                     0x27A6, 
                     0x1C20, 
-                    One, 
+                    Zero, 
                     Zero, 
                     Zero, 
                     Zero, 
@@ -105,7 +105,7 @@ DefinitionBlock ("", "DSDT", 2, "NUBIA ", "NP05J   ", 0x00008750)
                     {
                         0x23B8, 
                         0x1025, 
-                        One, 
+                        Zero, 
                         Zero, 
                         Zero, 
                         One, 
@@ -717,7 +717,7 @@ DefinitionBlock ("", "DSDT", 2, "NUBIA ", "NP05J   ", 0x00008750)
                     {
                         0x23B8, 
                         0x1025, 
-                        One, 
+                        Zero, 
                         Zero, 
                         Zero, 
                         One, 
