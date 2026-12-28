@@ -5742,7 +5742,7 @@ index 76cec46..4f48890 100644
        sampleCounts |= VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
  
 diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
-index fa2ca90..efb1f22 100644
+index fa2ca90..3fc92c9 100644
 --- a/src/freedreno/vulkan/tu_image.cc
 +++ b/src/freedreno/vulkan/tu_image.cc
 @@ -122,6 +122,32 @@ tu_format_for_aspect(enum pipe_format format, VkImageAspectFlags aspect_mask)
@@ -5923,7 +5923,15 @@ index fa2ca90..efb1f22 100644
     return VK_SUCCESS;
  }
  TU_GENX(tu_image_init);
-@@ -1169,8 +1284,14 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
+@@ -1098,6 +1213,7 @@ tu_image_bind(struct tu_device *device,
+             return result;
+       }
+ 
++      mem->bo->never_unmap = true; /* nxgpu: keeps the image's own pointer valid */
+       image->map = (char *) mem->bo->map + offset;
+    } else {
+       image->map = NULL;
+@@ -1169,8 +1285,14 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
           VkMemoryDedicatedRequirements *req =
              (VkMemoryDedicatedRequirements *) ext;
@@ -5956,7 +5964,7 @@ index fe6678e..6668966 100644
  VK_DEFINE_NONDISP_HANDLE_CASTS(tu_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
  
 diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
-index ab27798..e3ee081 100644
+index ab27798..cbe9ab3 100644
 --- a/src/freedreno/vulkan/tu_knl.cc
 +++ b/src/freedreno/vulkan/tu_knl.cc
 @@ -16,7 +16,9 @@
@@ -5989,15 +5997,28 @@ index ab27798..e3ee081 100644
  VkResult
  tu_bo_init_dmabuf(struct tu_device *dev,
                    struct tu_bo **bo,
-@@ -151,6 +166,7 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+@@ -143,6 +158,10 @@ tu_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+    return dev->instance->knl->bo_map(dev, bo, placed_addr);
+ }
+ 
++#ifdef _WIN32
++extern "C" void nx_unmap(uint64_t iova);
++#endif
++
+ VkResult
+ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+ {
+@@ -151,6 +170,9 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
  
     TU_RMV(bo_unmap, dev, bo);
  
-+#ifndef _WIN32 /* nxgpu: every BO is never_unmap */
++#ifdef _WIN32
++   nx_unmap(bo->iova);
++#else
     if (reserve) {
        void *map = mmap(bo->map, bo->size, PROT_NONE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-@@ -160,6 +176,7 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+@@ -160,6 +182,7 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
     } else {
        munmap(bo->map, bo->size);
     }
@@ -6005,7 +6026,7 @@ index ab27798..e3ee081 100644
  
     bo->map = NULL;
  
-@@ -362,6 +379,16 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
+@@ -362,6 +385,16 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
        mesa_logi("Found compatible device '%s'.", path);
  
     return result;
@@ -6022,7 +6043,7 @@ index ab27798..e3ee081 100644
  #else
     return VK_ERROR_INCOMPATIBLE_DRIVER;
  #endif
-@@ -375,6 +402,9 @@ tu_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -375,6 +408,9 @@ tu_physical_device_try_create(struct vk_instance *vk_instance,
                                struct _drmDevice *drm_device,
                                struct vk_physical_device **out)
  {
@@ -6032,7 +6053,7 @@ index ab27798..e3ee081 100644
     struct tu_instance *instance =
        container_of(vk_instance, struct tu_instance, vk);
  
-@@ -490,4 +520,5 @@ out:
+@@ -490,4 +526,5 @@ out:
     drmFreeVersion(version);
  
     return result;
@@ -6087,10 +6108,10 @@ index 4c2bf6a..933fc71 100644
  VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
 diff --git a/src/freedreno/vulkan/tu_knl_nxgpu.cc b/src/freedreno/vulkan/tu_knl_nxgpu.cc
 new file mode 100755
-index 0000000..6034ba8
+index 0000000..c0d5ae7
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_nxgpu.cc
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,561 @@
 +/*
 + * Turnip on the nxgpu Windows driver of the RedMagic 10 Pro / 10S Pro (SM8750, Adreno 830): plain device I/O controls, no WDDM.
 + * Every buffer is mapped for the CPU (write-combined, or cached and snooped by the GPU) and the GPU by the driver when it is made; the driver picks both addresses.
@@ -6118,7 +6139,7 @@ index 0000000..6034ba8
 +#include <winioctl.h>
 +
 +#define NX_IO(n) CTL_CODE(0x8A30, 0x800 + (n), METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
-+enum { NX_INFO = 0, NX_ALLOC = 1, NX_FREE = 2, NX_WAIT = 4, NX_SUBMITN = 5, NX_EXPORT = 6, NX_IMPORT = 7, NX_JOIN = 8, NX_SPRESERVE = 9, NX_SPRELEASE = 10, NX_SPBIND = 11 };
++enum { NX_INFO = 0, NX_ALLOC = 1, NX_FREE = 2, NX_WAIT = 4, NX_SUBMITN = 5, NX_EXPORT = 6, NX_IMPORT = 7, NX_JOIN = 8, NX_SPRESERVE = 9, NX_SPRELEASE = 10, NX_SPBIND = 11, NX_MAP = 12 };
 +#define NX_VA_BASE 0x100000000ull      /* driver 7: 4 GB of our own */
 +#define NX_VA_SIZE 0x100000000ull
 +#define NX_MAX_IB 256
@@ -6217,8 +6238,22 @@ index 0000000..6034ba8
 +   uint64_t import = nx_next_name;
 +   nx_next_name = 0;
 +   uint32_t req[2] = { (uint32_t)size, (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1u : 0u };
++   if (sizeof(void *) == 4)
++      req[1] |= 2;      /* 32-bit programs run out of addresses: only what is looked at gets some (older drivers map anyway) */
 +   uint64_t r[2] = {};
++   uint32_t info[9] = {};
 +   DWORD e = size > UINT32_MAX ? ERROR_INVALID_PARAMETER : import ? 0 : nx_call(NX_ALLOC, req, sizeof(req), r, sizeof(r));
++   /* Memory is short: let Windows move this program's idle memory to disk and wait a moment for it. Better a pause than a crash. */
++   static DWORD nx_short;  /* when waiting last did not help: once is enough, or a game stands still for minutes */
++   int tries = nx_short && GetTickCount() - nx_short < 10000 ? 1 : 20;
++   for (int i = 0; i < tries && e && !import && size <= UINT32_MAX && nx_call(NX_INFO, NULL, 0, info, sizeof(info)) == 0 && !info[2]; i++) {
++      if (i == 0)
++         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
++      Sleep(i < 5 ? 40 : 150);
++      e = nx_call(NX_ALLOC, req, sizeof(req), r, sizeof(r));
++      if (e && i == 19)
++         nx_short = GetTickCount() | 1;
++   }
 +   if (import && !e) {
 +      struct { uint64_t va, map; uint32_t size, cached; } m = {};
 +      e = nx_call(NX_IMPORT, &import, 8, &m, sizeof(m));
@@ -6244,7 +6279,7 @@ index 0000000..6034ba8
 +      .map = (void *)(uintptr_t)r[1],
 +      .name = name,
 +      .refcnt = 1,
-+      .never_unmap = true,
++      .never_unmap = r[1] != 0,
 +      .base = base,
 +   };
 +   tu_dump_bo_init(dev, bo);
@@ -6264,7 +6299,21 @@ index 0000000..6034ba8
 +static VkResult
 +nxgpu_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
 +{
-+   return bo->map && !placed_addr ? VK_SUCCESS : vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++   struct { uint64_t va; uint32_t on, pad; } req = { bo->iova, 1, 0 };
++   uint64_t at = 0;
++   if (placed_addr || nx_call(NX_MAP, &req, 12, &at, sizeof(at)) || !at)
++      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++   bo->map = (void *)(uintptr_t)at;
++   return VK_SUCCESS;
++}
++
++/* from tu_bo_unmap() */
++extern "C" void nx_unmap(uint64_t iova);
++extern "C" void nx_unmap(uint64_t iova)
++{
++   struct { uint64_t va; uint32_t on, pad; } req = { iova, 0, 0 };
++   uint64_t at;
++   nx_call(NX_MAP, &req, 12, &at, sizeof(at));
 +}
 +
 +static void nxgpu_bo_allow_dump(struct tu_device *dev, struct tu_bo *bo) {}
@@ -6611,7 +6660,7 @@ index 0000000..6034ba8
 +   device->sync_types[1] = &device->timeline_type.sync;
 +   device->sync_types[2] = NULL;
 +
-+   device->heap.size = NX_VA_SIZE * 3 / 4;
++   device->heap.size = NX_VA_SIZE / 16 * 15;  /* the rest is lost between buffers; CS:GO needs over 3 GB when it changes its settings */
 +   device->heap.used = 0u;
 +   device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 +   instance->knl = &nxgpu_knl_funcs;

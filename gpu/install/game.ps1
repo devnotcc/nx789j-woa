@@ -21,15 +21,17 @@ try {
     $kind=switch([BitConverter]::ToUInt16($b,$pe+4)){ 0x14C{'x86'} 0x8664{'x64'} 0xAA64{'arm64'} default{ throw 'This kind of processor is not known here.' } }
     $files=Get-ChildItem -LiteralPath "$src\$kind" -Filter *.dll; $list=Join-Path $dir 'nxgpu-files.txt'
     if (Test-Path -LiteralPath $list) {
-        foreach($l in Get-Content -LiteralPath $list) { $t=Join-Path $dir $l; if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t }; if (Test-Path -LiteralPath "$t.before-nxgpu") { Rename-Item -LiteralPath "$t.before-nxgpu" $l } }
+        foreach($l in Get-Content -LiteralPath $list) { $t=Join-Path $dir $l; if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t }; if (Test-Path -LiteralPath "$t.before-nxgpu") { Rename-Item -LiteralPath "$t.before-nxgpu" (Split-Path $l -Leaf) } }
         Remove-Item -LiteralPath $list; "OFF: $(Split-Path $Exe -Leaf) uses Windows' own Direct3D again."
     } else {
         $is12=$false
         foreach($p in @($Exe)+@(Get-ChildItem -LiteralPath $dir -Filter *.dll | ? { $_.Name -notmatch '^(d3d|dxgi)' } | % { $_.FullName })) { if (Find-Name12 $p) { $is12=$true; break } }
         if ($is12) { $files=@($files)+@(Get-ChildItem -LiteralPath "$src\$kind\d3d12" -Filter *.dll) }
-        foreach($x in $files) { $t=Join-Path $dir $x.Name; if (Test-Path -LiteralPath $t) { Rename-Item -LiteralPath $t "$($x.Name).before-nxgpu" }; Copy-Item -LiteralPath $x.FullName $t }
-        $files.Name | Set-Content -LiteralPath $list -Encoding UTF8
-        "ON: $(Split-Path $Exe -Leaf) ($kind) now uses: $($files.Name -join ', '). Drag it here again to undo."
+        # Source engine games (CS:GO, Half-Life 2, Portal, ...) load Direct3D from their bin folder, not from beside the .exe
+        $subs=@(''); foreach($d in 'bin','bin\win64') { if (Test-Path -LiteralPath "$dir\$d\shaderapidx9.dll") { $subs+="$d\" } }
+        $names=foreach($s in $subs) { foreach($x in $files) { $t=Join-Path $dir "$s$($x.Name)"; if (Test-Path -LiteralPath $t) { Rename-Item -LiteralPath $t "$($x.Name).before-nxgpu" }; Copy-Item -LiteralPath $x.FullName $t; "$s$($x.Name)" } }
+        $names | Set-Content -LiteralPath $list -Encoding UTF8
+        "ON: $(Split-Path $Exe -Leaf) ($kind) now uses: $($names -join ', '). Drag it here again to undo."
     }
 } catch [UnauthorizedAccessException] { "Windows does not let me write into $dir. Start this file as administrator, or move the game to another folder."; $bad=1 } catch { "$_"; $bad=1 }
 if (!$Quiet) { $null=Read-Host 'Enter closes this window' }

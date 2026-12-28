@@ -165,8 +165,19 @@ New, and so far only run on the development phone. Do steps 1 and 8 first, so th
    It locks the interrupt routing, installs `nxgpu`, Vulkan and `nxdisp`, and limits the GPU to 900 MHz. `-FullSpeed` allows
    1200 MHz. Use that only on a 10S Pro; the 10 Pro is made for 1100 MHz (set `MaxSpeed` to 14 under `Services\nxgpu` by hand).
 3. Restart. You should get the normal desktop, "Adreno 830 (NX789J)" in Device Manager and a GPU page in Task Manager.
-4. For a Direct3D 8, 9 or 12 game, drag its .exe onto the desktop shortcut "Direct3D for a game". Drag it there again to undo.
-   Anti-cheat software may object to the extra files.
+4. Direct3D 9, 10 and 11 games need nothing. For a Direct3D 8 or 12 game, drag its .exe onto the desktop shortcut "Direct3D for a
+   game". Drag it there again to undo. Anti-cheat software may object to the extra files. If a Direct3D 9 game makes trouble, the
+   shortcut works for it too and gives it its own copy of DXVK.
+
+   Counter-Strike: Global Offensive (legacy) needs this in its Steam launch options:
+   ```
+   -insecure -force_vendor_id 0x1002 -force_device_id 0x73df
+   ```
+   These are the game's own switches. It only loads graphics drivers with a certificate it knows, and this driver is test-signed;
+   `-insecure` allows it and turns off anti-cheat and play on protected servers. It also only accepts graphics chips from makers it
+   knows; the other two switches name one. Other Source engine games may need them as well.
+5. For big games set the Windows page file to 4-8 GB (System > About > Advanced system settings > Performance). With the small default
+   one, games at high settings ran out of memory.
 
 If the picture does not come, wait. After two failed starts the driver turns itself off and Windows uses its basic one. To remove
 everything: `graphics_install.ps1 -Remove`.

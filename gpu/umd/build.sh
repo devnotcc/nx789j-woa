@@ -10,8 +10,8 @@ grep -E "error:|undefined|Error |No rule" ../nxd3d.log | sort | uniq -c | sort -
 # One file for ARM64 and x64 programs (ARM64X): the same sources once more as ARM64EC, then both linked together
 [ $r = 0 ] || exit 1
 timeout ${T:-560} make -k -j ${J:-10} PREFIX=arm64ec-w64-mingw32 BUILD_DIR=build-ec > ../nxd3d-ec.log 2>&1 || { grep -E "error:|undefined" ../nxd3d-ec.log | head; exit 1; }
-O="adapter.o device.o dxgi.o resource.o nxvk.o dxvk.o dxvk-d3d11.a dxvk-dxgi.a dxvk.a triton.a"; mkdir -p build-x
+O="adapter.o device.o dxgi.o resource.o nxvk.o dxvk.o nine.o dxvk-d3d9.a dxvk-d3d11.a dxvk-dxgi.a dxvk.a triton.a"; mkdir -p build-x
 aarch64-w64-mingw32-clang++ -marm64x -shared -o build-x/nxd3d.dll $(printf 'build/%s ' $O) $(printf 'build-ec/%s ' $O) nxd3d.def -static -static-libgcc -static-libstdc++ \
-  -Wl,--gc-sections -lversion -lgdi32 || exit 1
+  -Wl,--gc-sections -lversion -lgdi32 -lsetupapi || exit 1
 aarch64-w64-mingw32-strip --strip-debug --strip-unneeded -o $G/out/nxd3d.dll build-x/nxd3d.dll
 llvm-readobj -h $G/out/nxd3d.dll | grep "Machine"; ls -la $G/out/nxd3d.dll

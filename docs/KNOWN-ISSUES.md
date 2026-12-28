@@ -1,4 +1,4 @@
-# Known issues (2026-12-27)
+# Known issues (2026-12-29)
 
 ## Open
 
@@ -13,12 +13,17 @@ Windows moves interrupts between cores, and the hypervisor cannot take that. `to
 - Superposition's launcher crashes on GPUs it does not know; the benchmark itself runs.
 - Keep an eye on the battery in long 3D tests. The phone froze once with the battery at 1 %.
 
+**The GPU stops for about 0.4 seconds now and then under full load.**
+Seen in Counter-Strike: Global Offensive at maximum settings, about once in 15 minutes with nxgpu 7.33. The driver notices, starts the GPU
+again and repeats the job, so the game goes on. Before 7.32 it happened every 1-3 minutes and ended the game. The cause of the rest is not known.
+
 **The battery gets warm under 3D load.**
-44-45 °C was measured in FurMark. The GPU then slows down.
+48-49 °C was measured after 15 minutes at maximum settings while charging. The GPU slows down in the same steps as under Android (from 46 °C).
 
 **One crash in the storage driver (bugcheck 0x133).** Seen once, cause unknown.
 
-**Wi-Fi is off for one start after a crash.** Restart once more.
+**Wi-Fi is off after a crash.** The phone now notices this about 10 seconds after the start, says so and restarts once by itself (`autoarm.ps1`
+of 2026-12-28). Wi-Fi is back after about 3 minutes in all. With the older script, restart once more by hand.
 
 **Wi-Fi 5 GHz deaf.**
 Scans only ever see 2.4 GHz networks. The firmware's 5 GHz phy never gets its calibration loaded for scan channel
@@ -71,7 +76,23 @@ automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with PO
 **Speakers: possible tiny gaps.** In 13 minutes of video, 17 of 78,719 pieces of sound (10 ms each) were refilled late (nxaudio 0.1.1).
 Nobody has reported hearing it. The count is written to `C:\Windows\Temp\nxaudio.log` when the sound stops.
 
+**Some windowed Direct3D 10/11 programs do not start.** Programs that use the old copying swap chain (one buffer) in a window lose the
+device at their first picture. Full screen and the newer kind work.
+
 ## Fixed (for reference)
+
+**Lower resolutions had black bars (fixed 2026-12-28).** The driver did not pass on that Windows wanted the picture stretched. It now
+fills the screen. To keep the shape instead, set `KeepShape` (DWORD) to 1 under `Services\nxdisp\Parameters`.
+
+**Two quick restarts switched the graphics driver off (fixed 2026-12-28).** It counted them as failed starts. An orderly restart no longer counts.
+
+**Direct3D 9 only worked game by game (fixed 2026-12-29).** Windows' own Direct3D 9 now uses the graphics chip in 32-bit and 64-bit
+programs. "Your graphics hardware does not support all features" in Counter-Strike: see the launch options in
+[POST-INSTALL](POST-INSTALL.md).
+
+**Counter-Strike: Global Offensive did not start, crashed in a match and dropped to 1-2 fps (fixed 2026-12-28).** `game.ps1` now also
+serves games that load Direct3D from their `bin` folder. DXVK wrote past the end of small textures that live in the game's own memory.
+32-bit games ran out of addresses because every graphics buffer took some. Getting graphics memory could take 3 seconds.
 
 **Speakers muffled and quiet (fixed 2026-12-27, nxaudio 0.2.0).** The first version sent uncorrected sound to both speakers.
 

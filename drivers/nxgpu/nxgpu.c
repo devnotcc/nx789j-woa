@@ -26,7 +26,7 @@
 #include "nxgpu_core.h"
 #include "bb.h"
 
-#define NXGPU_VER 0x00071700
+#define NXGPU_VER 0x00072200
 
 typedef struct { ULONG base, size; UCHAR from, wfrom; volatile UCHAR *va; } WIN;
 // The only physical pages this driver can reach: mapped from stage "from", writable from stage "wfrom" (99 = never).
@@ -44,6 +44,8 @@ static WIN gWin[] = {
     { 0x03D0F000, 0x1000, 6, 6, NULL },     // GBIF: the GPU block's bus interface
     { 0x03D50000, 0x3000, 6, 99, NULL },    // RSCC: the GMU's RPMh channel (status only)
     { 0x03D7F000, 0x1000, 8, 8, NULL },     // GMU: power counters (how busy the 3D core is)
+    { 0x00406000, 0x1000, 7, 7, NULL },     // doorbells between the chip's processors
+    { 0x0C300000, 0x1000, 7, 7, NULL },     // mailbox of the power processor (AOP)
     { 0x0C22A000, 0x1000, 7, 99, NULL },    // TSENS block 2: the GPU's temperature sensors
     { 0x03D00000, 0x3000, 8, 99, NULL },    // 3D core status, read only while the GMU grants it power
     { 0x03D00000, 0x40000, 9, 9, NULL },    // 3D core registers, touched only through Cr/Cw below
@@ -855,7 +857,7 @@ static ULONG GmuStart(void)
     Log(RSCC_STATUS0); Log(RSCC_SEQ_BUSY); Log(AO_CX_BUSY); Log(GBIF_HALT); Log(GBIF_HALT_ACK);
 
     if (!Mark(71)) return 71;               // secure world: GPU always-on and temperature registers (needs CX on)
-    sc = Scm(0x42002801ULL, 1, B(0) | B(3), 0, &ans);
+    sc = Scm(0x42002801ULL, 1, B(0) | B(1) | B(3), 0, &ans);
     SetDw(L"Scm", (ULONG)sc);
     if (sc) return 71;
 
@@ -1003,17 +1005,77 @@ static BOOLEAN HfiSend(ULONG id, const ULONG *msg, ULONG words)     // msg[0] is
     return got && err == 0;
 }
 
+// ---- ACD: the chip slows its clock for a moment when the voltage dips. Without it the 3D core stopped for good now and then in games (from 967 MHz up or
+// while the clock went up and down). The power processor is told once per start, the GMU at every power up. Values: this phone's device tree.
+#define AOP          0x0C300000
+#define AOP_UP       0x0000FFFF
+static BOOLEAN gBclBad;
+static ULONG gAcd = 2;                      // 2 = not asked yet, 1 = on, 0 = off
+
+static BOOLEAN AopWait(ULONG off, ULONG want)
+{
+    __dsb(_ARM64_BARRIER_SY);
+    Wr(0x0040600C, 0);                      // to client 0 (AOP), signal 0
+    return WaitBits(AOP + off, 0xFFFFFFFF, want, 200000);
+}
+
+static ULONG AopTell(const char *text)      // 0 = taken
+{
+    ULONG buf[16] = { 0 }, at, size;
+    if (Rd(AOP) != 0x4D41494C || Rd(AOP + 4) != 1) return 1;
+    size = Rd(AOP + 0x34); at = Rd(AOP + 0x38);
+    if (size < sizeof(buf) + 4 || (at & 3) || at < 0x3C || at + size > 0x400) return 2;
+    if (Rd(AOP + 0x24) != AOP_UP || Rd(AOP + 0x28) != AOP_UP || Rd(AOP + 0x2C) != AOP_UP || Rd(AOP + 0x30) != AOP_UP) {    // nobody has opened it
+        Wr(AOP + 0x10, Rd(AOP + 0x0C));
+        Wr(AOP + 0x24, AOP_UP);
+        if (!AopWait(0x28, AOP_UP)) return 3;
+        Wr(AOP + 0x2C, AOP_UP);
+        if (!AopWait(0x14, AOP_UP)) return 4;
+        Wr(AOP + 0x18, AOP_UP);
+        if (!AopWait(0x30, AOP_UP)) return 5;
+    }
+    if (Rd(AOP + at)) return 6;             // somebody else's message is under way
+    for (ULONG i = 0; text[i] && i < sizeof(buf) - 1; i++) ((char *)buf)[i] = text[i];
+    for (ULONG i = 0; i < ARRAYSIZE(buf); i++) Wr(AOP + at + 4 + 4 * i, buf[i]);
+    Wr(AOP + at, sizeof(buf));
+    Rd(AOP + at);
+    if (!AopWait(at, 0)) { Wr(AOP + at, 0); return 7; }
+    return 0;
+}
+
+static void AcdAsk(void)
+{
+    ULONG r;
+    if (gAcd != 2) return;
+    gAcd = 0;
+    if (!GetDw(L"Acd", 1)) { SetDw(L"AcdState", 100); return; }
+    if (GetDw(L"AcdTry", 0)) { SetDw(L"AcdState", 101); return; }   // the phone went down while this ran last time
+    SetDw(L"AcdTry", 1);
+    if (!NT_SUCCESS(ZwFlushKey(gKey))) return;
+    r = AopTell("{class: gpu, res: acd, val: 1}");
+    SetDw(L"AcdState", r);
+    SetDw(L"AcdTry", 0);
+    gAcd = r == 0;
+}
+
 static ULONG GmuTables(void)
 {
+    static const ULONG acdOn[4] = { 0, 12, 1, 0 };
+    static const ULONG bclOn[4] = { 0, 11, 1, 1 };          // battery current limiter: the chip slows down by itself when the battery sags
+    static const ULONG kAcd[69] = { 0, 1, 0xFFF0, 1, 12,           // version, speeds that have a value (4..15), 1 word each, how many
+        0xC8285FFD, 0xC02E5FFD, 0xC02E5FFD, 0xA82E5FFD, 0x882C5FFD, 0xA82A5FFD, 0x882A5FFD, 0x882A5FFD, 0x882A5FFD, 0xA8295FFD, 0x88295FFD, 0x88295FFD };
     static const ULONG zero[2] = { 0, 0 };
     LONG c = GpuTemp(8);
     SetDw(L"TempStart", (ULONG)c);
     if (c >= TEMP_START) return 110;
+    AcdAsk();
     if (!Mark(111)) return 111;
     gHfiUp = TRUE;
     if (!HfiSend(15, kPerf, ARRAYSIZE(kPerf))) return 111;
     if (!Mark(112)) return 112;
     if (!HfiSend(3, kBw, ARRAYSIZE(kBw))) return 112;
+    if (gAcd == 1 && (!HfiSend(11, acdOn, 4) || !HfiSend(7, kAcd, ARRAYSIZE(kAcd)))) { gAcd = 0; SetDw(L"AcdState", 102); return 112; }  // next time without
+    if (!gBclBad && GetDw(L"Bcl", 1) && !HfiSend(11, bclOn, 4)) { gBclBad = TRUE; SetDw(L"AcdState", 103); return 112; }
     if (!Mark(113)) return 113;
     if (!HfiSend(14, zero, 2)) return 113;
     if (!Mark(114)) return 114;
@@ -1041,7 +1103,7 @@ static ULONG CorePower(void)
     if (!ms) return 121;
     if (!(Rd(GX_GDSCR) & B(31)) || (Rd(GMU_PWR_STATUS) & 3)) return 122;
     Wr(CX_BUSY_MASK, 0xFF000000);
-    Wr(PWRC_SEL0, (Rd(PWRC_SEL0) & ~0xFFu) | 0x20);
+    Wr(PWRC_SEL0, 0x19171320);              // how busy; the limiter's three steps (25, 58, 75 % slower)
     Wr(PWRC_ENABLE, 1);
     if (!Mark(123)) return 123;             // first access to the 3D core itself
     Log(RBBM_STATUS); Log(RBBM_INT_STATUS); Log(CP_RB_BASE);
@@ -1217,6 +1279,29 @@ static void Protect(void)
 }
 
 static ULONGLONG gPrrPa;                    // the "empty" page for tiled resources: 0 = none
+// What the list from the iOS port lacks next to Qualcomm's own driver for this GPU (compared value by value on 28 Dec, after hangs with only the
+// command reader and the cache busy). Registry Stock: bit 0 the cache's registers, bit 1 clock gating; default 3 = both.
+static void StockRest(void)
+{
+    ULONG on = GetDw(L"Stock", 3), t = 0, now[4];
+    if (on & 1) {
+        Cw(0x00E01, 0x000A0000);            // UCHE_MODE_CNTL: the list has 80000
+        Cw(0x00E04, 0x00080000);            // UCHE_CACHE_WAYS
+        Cw(0x0AE6D, 0x0001FF00);            // SP_READ_SEL
+    }
+    if (on & 2) {                           // always last before the command processor runs
+        Cw(0x0010B, 0x00000702);            // RBBM_CGC_0_PC: this family's clocks stay on for 8 cycles instead of 5
+        Wr(GPUR(0x23B09), 0x00020000); Wr(GPUR(0x23B0A), 0x00010111); Wr(GPUR(0x23B0B), 0x00005555);     // GMUAO_CGC mode, delay, hysteresis
+        Cw(0x0009A, 1);                     // RBBM_CLOCK_CNTL_GLOBAL
+        Cw(0x0009B, 1);                     // RBBM_CGC_GLOBAL_LOAD_CMD
+        Cw(0x0009C, 1);                     // RBBM_CGC_P2S_TRIG_CMD
+        for (t = 1; t < 50 && !(Cr(0x0009F) & 1); t++) KeStallExecutionProcessor(2);
+        if (t < 50) Cw(0x0009A, 0);
+    }
+    now[0] = Cr(0x00E01); now[1] = Cr(0x00E04); now[2] = Cr(0x0010B); now[3] = Cr(0x0009F) | t << 16;
+    Set(L"StockNow", REG_BINARY, now, sizeof(now));
+}
+
 static ULONG CoreStart(void)
 {
     ULONG a;
@@ -1267,6 +1352,7 @@ static ULONG CoreStart(void)
     CLog(0x00816); CLog(0x00800); CLog(0x00802); CLog(0x00012);
     if (Cr(0x00816) != 0x01100000 || Cr(0x00800) != 0x01000000) return 142;
     Protect();
+    StockRest();
     if (gCoreLost) return 142;
 
     if (!Mark(143)) return 143;             // command processor runs

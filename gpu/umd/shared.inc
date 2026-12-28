@@ -143,6 +143,7 @@ static HRESULT nx_create_plain(VIRTIO_WDDM_Device *device, VIRTIO_WDDM_Resource 
         tag.offset = l.offset; tag.pitch = l.rowPitch; tag.size = (uint64_t)tag.pitch * tag.height;
     }
     if (primary) {
+        res->shown = tag.name;                                  // nx_off() asks by this name: tearing, and how a smaller mode fills the panel
         tag.source = a->pPrimaryDesc->VidPnSourceId;
         tag.turn = a->pPrimaryDesc->ModeDesc.Rotation;
         if (nx_small_mode(a) && desc->Width == NX_SLOT_W && desc->Height == NX_SLOT_H) { tag.mode_w = a->pPrimaryDesc->ModeDesc.Width; tag.mode_h = a->pPrimaryDesc->ModeDesc.Height; }

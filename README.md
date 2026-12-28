@@ -4,9 +4,9 @@ Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia Re
 with Android. UEFI is chainloaded from the boot partition by the stock ABL (like a Linux kernel); XBL, the primary
 bootloader and every anti-rollback-bearing image stay untouched.
 
-> **Project status: active (2026-12-27).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
+> **Project status: active (2026-12-29).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
 > 144 Hz with Direct3D, Vulkan and OpenGL, and the speakers play. Touch, keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio
-> and USB work too. Sleep and waking with the power button work. Still missing: the headphone jack, microphones, cameras, sensors and the modem.
+> and USB work too. Sleep and waking with the power button work. Counter-Strike: Global Offensive is the first real game tested. Still missing: the headphone jack, microphones, cameras, sensors and the modem.
 >
 > **Warning.** This is research code for one specific phone. It talks to PMIC rails, PCIe PHYs, the SMMU and boot
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
@@ -25,7 +25,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | [install/edl/](install/edl/) | The Firehose XMLs used for the carve / restore (sector numbers are for a 256 GB unit) |
 | [Releases](https://github.com/devnotcc/nx789j-woa/releases) | Prebuilt, test-signed driver packages, the `UsbHost.efi` boot app, the `nxlinkpc` PC tool |
 
-## Status (2026-12-27)
+## Status (2026-12-29)
 
 Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 
@@ -42,7 +42,7 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | CPU frequency | own DVFS governor (`drivers/nxclk`, SCMI perf via CPUCP): 384 MHz–3.53 GHz on cpu0-5, 1.02–4.47 GHz on cpu6-7 (4.47 GHz is a single-core boost; CPUCP holds 4.09 GHz with both prime cores busy), thermal limiting left to Qualcomm's firmware (optional 90 °C eco cap) |
 | CPU idle | ACPI `_LPI` from the device tree's PSCI states (core retention + cluster/system containers, `tools/patches/lpi_asl.py`): Windows idles ~97 % in core retention instead of WFI only; full apps power collapse not reached yet (needs RPMh sleep votes) |
 | PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. 5 GHz RX is still deaf; no chip power saving yet. Since 12-05 the native Windows Wi-Fi UI (network list, connect, signal) works through a WiFiCx front end (`ui/wifi/nxwifi`) on top of `nxpeach` |
-| GPU (Adreno 830) | own drivers: `drivers/nxgpu` (GPU, up to 1200 MHz) and `drivers/nxdisp` (WDDM display driver: 144 Hz, brightness, Task Manager). **Direct3D 10/11, Vulkan, OpenGL 4.6** for ARM64, x64 and 32-bit programs; Direct3D 8/9 and 12 per game. Uses normal shared RAM, nothing is reserved. See [gpu/README.md](gpu/README.md) |
+| GPU (Adreno 830) | own drivers: `drivers/nxgpu` (GPU, up to 1200 MHz) and `drivers/nxdisp` (WDDM display driver: 144 Hz, brightness, Task Manager). **Direct3D 9/10/11, Vulkan, OpenGL 4.6** for ARM64, x64 and 32-bit programs; Direct3D 8 and 12 per game. Uses normal shared RAM, nothing is reserved. See [gpu/README.md](gpu/README.md) |
 | ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
 | Sleep / Modern Standby | works since 12-27: power button off and on; hours of standby and battery drain not measured |
 | Speakers | `ui/audio/nxaudio`: sound through the ADSP and both AW882xx amplifiers, tuned separately for the earpiece and the bottom speaker, with a volume limit. New, tested on one phone only |

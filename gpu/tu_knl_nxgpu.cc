@@ -25,7 +25,7 @@
 #include <winioctl.h>
 
 #define NX_IO(n) CTL_CODE(0x8A30, 0x800 + (n), METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
-enum { NX_INFO = 0, NX_ALLOC = 1, NX_FREE = 2, NX_WAIT = 4, NX_SUBMITN = 5, NX_EXPORT = 6, NX_IMPORT = 7, NX_JOIN = 8, NX_SPRESERVE = 9, NX_SPRELEASE = 10, NX_SPBIND = 11 };
+enum { NX_INFO = 0, NX_ALLOC = 1, NX_FREE = 2, NX_WAIT = 4, NX_SUBMITN = 5, NX_EXPORT = 6, NX_IMPORT = 7, NX_JOIN = 8, NX_SPRESERVE = 9, NX_SPRELEASE = 10, NX_SPBIND = 11, NX_MAP = 12 };
 #define NX_VA_BASE 0x100000000ull      /* driver 7: 4 GB of our own */
 #define NX_VA_SIZE 0x100000000ull
 #define NX_MAX_IB 256
@@ -124,8 +124,22 @@ nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo *
    uint64_t import = nx_next_name;
    nx_next_name = 0;
    uint32_t req[2] = { (uint32_t)size, (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1u : 0u };
+   if (sizeof(void *) == 4)
+      req[1] |= 2;      /* 32-bit programs run out of addresses: only what is looked at gets some (older drivers map anyway) */
    uint64_t r[2] = {};
+   uint32_t info[9] = {};
    DWORD e = size > UINT32_MAX ? ERROR_INVALID_PARAMETER : import ? 0 : nx_call(NX_ALLOC, req, sizeof(req), r, sizeof(r));
+   /* Memory is short: let Windows move this program's idle memory to disk and wait a moment for it. Better a pause than a crash. */
+   static DWORD nx_short;  /* when waiting last did not help: once is enough, or a game stands still for minutes */
+   int tries = nx_short && GetTickCount() - nx_short < 10000 ? 1 : 20;
+   for (int i = 0; i < tries && e && !import && size <= UINT32_MAX && nx_call(NX_INFO, NULL, 0, info, sizeof(info)) == 0 && !info[2]; i++) {
+      if (i == 0)
+         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+      Sleep(i < 5 ? 40 : 150);
+      e = nx_call(NX_ALLOC, req, sizeof(req), r, sizeof(r));
+      if (e && i == 19)
+         nx_short = GetTickCount() | 1;
+   }
    if (import && !e) {
       struct { uint64_t va, map; uint32_t size, cached; } m = {};
       e = nx_call(NX_IMPORT, &import, 8, &m, sizeof(m));
@@ -151,7 +165,7 @@ nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo *
       .map = (void *)(uintptr_t)r[1],
       .name = name,
       .refcnt = 1,
-      .never_unmap = true,
+      .never_unmap = r[1] != 0,
       .base = base,
    };
    tu_dump_bo_init(dev, bo);
@@ -171,7 +185,21 @@ static int nxgpu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo) { ret
 static VkResult
 nxgpu_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
 {
-   return bo->map && !placed_addr ? VK_SUCCESS : vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+   struct { uint64_t va; uint32_t on, pad; } req = { bo->iova, 1, 0 };
+   uint64_t at = 0;
+   if (placed_addr || nx_call(NX_MAP, &req, 12, &at, sizeof(at)) || !at)
+      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+   bo->map = (void *)(uintptr_t)at;
+   return VK_SUCCESS;
+}
+
+/* from tu_bo_unmap() */
+extern "C" void nx_unmap(uint64_t iova);
+extern "C" void nx_unmap(uint64_t iova)
+{
+   struct { uint64_t va; uint32_t on, pad; } req = { iova, 0, 0 };
+   uint64_t at;
+   nx_call(NX_MAP, &req, 12, &at, sizeof(at));
 }
 
 static void nxgpu_bo_allow_dump(struct tu_device *dev, struct tu_bo *bo) {}
@@ -518,7 +546,7 @@ tu_knl_nxgpu_load(struct tu_instance *instance)
    device->sync_types[1] = &device->timeline_type.sync;
    device->sync_types[2] = NULL;
 
-   device->heap.size = NX_VA_SIZE * 3 / 4;
+   device->heap.size = NX_VA_SIZE / 16 * 15;  /* the rest is lost between buffers; CS:GO needs over 3 GB when it changes its settings */
    device->heap.used = 0u;
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
    instance->knl = &nxgpu_knl_funcs;

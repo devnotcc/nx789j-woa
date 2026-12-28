@@ -173,7 +173,7 @@ static void HelperMain(PVOID x)
         ScrStats();
         if (!(++beat % 8)) BlHeat();
         if (gUp && gMode >= 2 && !gScrOk) {                     // testing: a dump tells more than a stuck phone
-            if (ScrFlips()) { gScrOk = 1; Log("first picture"); }
+            if (ScrFlips()) { gScrOk = 1; RegSet(L"Seen", 1); Log("first picture"); }
             else if (++gScrWait > 160 && RegGet(L"Dev", 0)) KeBugCheckEx(0xE2, 0x4E584450, gScrWait, 0, 0);
         }
         LogFlush();
@@ -515,9 +515,26 @@ static NTSTATUS Enqueue(const void *p, ULONG bytes, ULONG fence, BOOLEAN preempt
 static NTSTATUS AddDevice(const PDEVICE_OBJECT pdo, PVOID *ctx) { gPdo = pdo; *ctx = &gPdo; return STATUS_SUCCESS; }
 static NTSTATUS RemoveDevice(const PVOID ctx) { UNREFERENCED_PARAMETER(ctx); return STATUS_SUCCESS; }
 
+// When Windows last shut down in good order (it writes the time itself). The low part is enough to see that it changed.
+static ULONG LastShutdown(void)
+{
+    UCHAR b[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 16];
+    KEY_VALUE_PARTIAL_INFORMATION *v = (void *)b;
+    UNICODE_STRING k = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Windows"), n = RTL_CONSTANT_STRING(L"ShutdownTime");
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h;
+    ULONG got, r = 0;
+    InitializeObjectAttributes(&oa, &k, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, KEY_READ, &oa))) return 0;
+    if (NT_SUCCESS(ZwQueryValueKey(h, &n, KeyValuePartialInformation, v, sizeof(b), &got)) && v->DataLength == 8) RtlCopyMemory(&r, v->Data, 4);
+    ZwClose(h);
+    return r;
+}
 static NTSTATUS StartDevice(const PVOID ctx, PDXGK_START_INFO si, PDXGKRNL_INTERFACE dx, PULONG sources, PULONG children)
 {
-    ULONG tries = RegGet(L"Tries", 0);
+    ULONG tries = RegGet(L"Tries", 0), down = LastShutdown();
+    // A start that showed a picture and ended with an orderly restart was a good one, however short it was
+    if (tries && down && down != RegGet(L"Down", 0) && RegGet(L"Seen", 0)) { Log("%u short starts, the last one ended in good order", tries); tries = 0; }
     UNREFERENCED_PARAMETER(ctx); UNREFERENCED_PARAMETER(si);
     gMode = RegGet(L"Mode", 0);
     gDx = *dx;
@@ -526,6 +543,8 @@ static NTSTATUS StartDevice(const PVOID ctx, PDXGK_START_INFO si, PDXGKRNL_INTER
     }
     if (!gMode || tries >= 2) { Log("not starting: mode %u, %u unhealthy starts", gMode, tries); return STATUS_DEVICE_CONFIGURATION_ERROR; }
     RegSet(L"Tries", tries + 1);
+    RegSet(L"Down", down);
+    RegSet(L"Seen", 0);
     RegSet(L"Ver", NXDISP_VER);
     gQIn = gQOut = 0;
     KeClearEvent(&gQStop);

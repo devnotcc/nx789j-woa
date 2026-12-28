@@ -18,12 +18,16 @@
 #define IO_SPRESERVE     IO(9)
 #define IO_SPRELEASE     IO(10)
 #define IO_SPBIND        IO(11)
+#define IO_MAP           IO(12)
 #define IB_MAX           256
 
 typedef struct { ULONGLONG va; ULONG words, zero; } IB;
 
-#define V_BASE           0x100000000ULL     // 4 GB of GPU addresses per client in 64 KB steps
-#define V_STEPS          65536
+#define V_BASE           0x100000000ULL     // 8 GB of GPU addresses per client in 64 KB steps: up to 1 MB in the last 2 GB, larger ones from the front.
+                                            // Mixed in 4 GB, CS:GO's 2100 small buffers left no hole for a 5 MB texture with 1.6 GB free
+#define V_GB             8
+#define V_STEPS          (V_GB * 16384)
+#define V_SMALL          (V_STEPS - 32768)
 #define ALLOC_MAX        (1024u << 20)
 #define TOTAL_MAX        (5ULL << 30)       // all clients together; the phone has 12 GB
 #define IDLE_MS          5000
@@ -43,7 +47,7 @@ typedef struct _CLIENT {
     ULONG asid, gen, hint;
     BOOLEAN ending;
     ULONGLONG rootpa;
-    ULONGLONG *root, *l2[4], **l3;          // 2048 level 3 tables, made when needed
+    ULONGLONG *root, *l2[V_GB], **l3;       // V_GB * 512 level 3 tables, made when needed
     UCHAR *used;
     struct _RANGE *ranges;                  // tiled resources, see sparse.inc
     struct _CHUNK **chunk;
@@ -69,6 +73,7 @@ static BOOLEAN gSlotUsed[NX_SLOTS];
 static ULONGLONG gSince;                    // for finding hangs: the last time a job finished or there was none
 
 static BOOLEAN Down(ULONG stage);
+static ULONG gHangLog;
 static void Run(ULONG stage);
 static void ResetState(void);
 
@@ -159,6 +164,9 @@ static BOOLEAN PtFill(CLIENT *c, ULONGLONG va, const PFN_NUMBER *pfn, ULONG n, U
 }
 
 static void RingSwTrouble(void), RingSwOpen(void);
+// A job that hangs gets one more try: rarely (once in some minutes of CS:GO) the chip stops for good between visibility queries, with nothing wrong in
+// the job. Only a second hang of the same job is the program's fault.
+static ULONG gTried, gRedone;
 // After a stop: who did it loses the device, the jobs of the others stay. d: last finished job, asid: whose tables were in use
 static void Blame(ULONG why, ULONG d, ULONG asid)
 {
@@ -170,6 +178,7 @@ static void Blame(ULONG why, ULONG d, ULONG asid)
     if (why == DEAD_FAULT) for (g = gClients; g && g->asid != asid; g = g->next) ;
     if (why == DEAD_FAULT || why == DEAD_HANG)
         for (f = d + 1; !g && (LONG)(gTop - f) >= 0; f++) g = gJob[f & 255].c;
+    if (why == DEAD_HANG && g && gTried != d + 1) { gTried = d + 1; SetDw(L"Redone", ++gRedone); g = NULL; }
     if (g) g->gen = gGen - 1;
     SetDw(L"Blamed", g ? g->asid : 0);
     for (f = d + 1; (LONG)(gTop - f) >= 0; f++) {
@@ -179,12 +188,14 @@ static void Blame(ULONG why, ULONG d, ULONG asid)
 }
 static void DropAll(void) { if (gPend) { gPend = FALSE; gGen++; } }      // no second run possible: everybody has lost the device
 
+static void HangSave(void);
 // Something is wrong: everything off at once. Called with the lock held.
 static void Kill(ULONG why)
 {
     ULONG d, asid;
     if (gDown) return;
     d = Done(); asid = Rd(S_CB(0, CB_TTBR0 + 4)) >> 16;
+    if (why == DEAD_HANG) HangSave();
     BbSet(5, why); BbSet(6, 1); BbSet(12, BbUs()); BbSet(8, Done());
     gFaultAddr[0] = Rd(S_CB(0, CB_FSR)); gFaultAddr[1] = Rd(S_CB(0, CB_FAR)); gFaultAddr[2] = Rd(S_CB(0, CB_FAR + 4));
     if (why == DEAD_FAULT || why == DEAD_HANG) gCoreHung = TRUE;
@@ -214,7 +225,7 @@ static void Kill(ULONG why)
 static void Reap(void);
 static ULONG HangMs(void);
 
-static ULONG gMinBus, gBusNow, gLoad, gMinSpeed = 1, gMaxSpeed = ARRAYSIZE(kMHz) - 1, gTempNow, gCap = ARRAYSIZE(kMHz) - 1;
+static ULONG gMinBus, gBusNow, gLoad, gMinSpeed = 1, gMaxSpeed = ARRAYSIZE(kMHz) - 1, gTempNow, gCap = ARRAYSIZE(kMHz) - 1, gBattCap = ARRAYSIZE(kMHz) - 1;
 static LONG gHeatSet = 900, gHeat = 900;    // 0.1 C the chip may reach before it gets slower; the phone's own software waits until 110 C
 
 static ULONG HangMs(void) { return kMHz[gSpeed] < 600 ? HANG_MS + 1000 : HANG_MS; }     // for one job; a hot phone is slower
@@ -256,6 +267,7 @@ static void Govern(LONG temp)
     }
     if (want < gMinSpeed) want = gMinSpeed;
     if (want > gCap) want = gCap;
+    if (want > gBattCap) want = gBattCap;
     if (want < 1) want = 1;
     SetSpeed(want);
 }
@@ -276,6 +288,7 @@ static BOOLEAN PowerUp(void)
     gMinSpeed = GetDw(L"MinSpeed", 1); gMaxSpeed = GetDw(L"MaxSpeed", ARRAYSIZE(kMHz) - 1);
     gHeatSet = (LONG)GetDw(L"HeatLimit", 900); if (gHeatSet < 500 || gHeatSet > 950) gHeatSet = 900;
     gFaultStop = GetDw(L"FaultStop", 0) != 0;
+    gHangLog = GetDw(L"HangLog", 0);
     gWide = GetDw(L"Wide", 1);
     gBusNow = START_BUS;
     gMinBus = GetDw(L"MinBus", 0); if (gMinBus > 11) gMinBus = 11;
@@ -325,6 +338,26 @@ static BOOLEAN BadFault(void)
     return FALSE;
 }
 
+// The same job for 300 ms, command reader and memory cache busy, no drawing or computing, and neither command reader moves: it never will again.
+// Lock held, GPU on, every 20 ms.
+static BOOLEAN Stuck(ULONG d)
+{
+    static ULONG was[8], job;
+    static ULONGLONG since;
+    ULONG n[8], ap;
+    if (d == gFence || NowMs() - gSince < 60 || gTried == d + 1) { job = 0; return FALSE; }
+    n[0] = Rd(GPUR(0x12)); n[1] = Rd(GPUR(0x806));
+    if ((n[0] & 0x1BC0) || (n[0] & 0x404) != 0x404) { job = 0; return FALSE; }      // HLSQ, VSC, VPC, PC, CMP, DCMP; UCHE, CP
+    ap = Rd(GPUR(0x81C));
+    for (ULONG p = 0; p < 2; p++) {
+        Wr(GPUR(0x81C), (p + 1) << 12);
+        n[2 + 3 * p] = Rd(GPUR(0x902)); n[3 + 3 * p] = Rd(GPUR(0x906)); n[4 + 3 * p] = Rd(GPUR(0x904));
+    }
+    Wr(GPUR(0x81C), ap);
+    if (job != d + 1 || RtlCompareMemory(n, was, sizeof(n)) != sizeof(n)) { job = d + 1; since = NowMs(); RtlCopyMemory(was, n, sizeof(n)); return FALSE; }
+    return NowMs() - since >= 300;
+}
+
 static ULONG gBigN, gPageN, gSlowN;                 // memory: pieces used, pages set aside, slow searches
 static void Stats(void);
 static void Batt(void);
@@ -347,7 +380,7 @@ static VOID Watch(PVOID ctx)
             else if (!(Rd(GX_GDSCR) & B(31))) Kill(DEAD_POWER);
             else if (BadFault()) Kill(DEAD_FAULT);
             else if ((Rd(GMU_INIT_RESULT) & 0xE00) || (Rd(S_CB(GMU_CTX, CB_FSR)) & FSR_ALL)) Kill(DEAD_GMU);
-            else if (NowMs() - gSince > HangMs()) Kill(DEAD_HANG);
+            else if (NowMs() - gSince > HangMs() || Stuck(d)) Kill(DEAD_HANG);
             else if (gOnDemand && d == gFence && NowMs() - gLastJob > IDLE_MS) Kill(DEAD_STOPPED);
             else Govern(temp);
         }
@@ -410,12 +443,104 @@ static PMDL PagesAny(BOOLEAN ranged, SIZE_T size, MEMORY_CACHING_TYPE ct, ULONG 
     return m;
 }
 #define PIECE 512u                          // pages
-static PMDL PagesGet(ULONGLONG size, MEMORY_CACHING_TYPE ct)
+// Finding memory can take Windows 20 ms and, for 256 MB, a second; a game stands still meanwhile. So a thread of its own keeps some ready while programs
+// ask for memory: the sizes games ask for again and again, and 2 MB pieces for everything larger. Given back 20 s after the last request, or
+// when Windows is short of memory. What is freed goes back to Windows from there too.
+static const struct { ULONG size; BOOLEAN cached; ULONG want; } kStock[] = { { 0x4000, FALSE, 40 }, { 0x20000, FALSE, 40 }, { 0x8000, FALSE, 16 }, { 0x2000, FALSE, 8 }, { 0x10000, FALSE, 8 },
+    { PIECE << 12, FALSE, 40 }, { 0x1000000, TRUE, 2 } };
+static PMDL gStock[ARRAYSIZE(kStock)][40];
+static ULONG gStockN[ARRAYSIZE(kStock)], gHits, gLate, gNewUs, gNewMost, gShortN, gVaN;
+static FAST_MUTEX gStockLock;
+static KEVENT gStockEvt;
+static PVOID gStockThread;
+static MEM *gOld;                           // freed, on the way back to Windows; under GpuLock
+static ULONGLONG gLastNew, gShortAt;         // gShortAt: a request could not be met; everything kept aside goes back to Windows then
+
+// About 1.1 GB of Windows' memory is not for the GPU (PaOk). What is given back comes first next time, so every search met the same pages again and
+// spent most of its time on them. So they stay aside while programs ask for memory: up to 512 MB, and only while Windows has plenty (Stock).
+#define PARK_MAX 0x20000u                   // pages
+static PMDL gPark, gParkOut;                // aside; to be given back by the Stock thread. Under gStockLock
+static ULONG gParkN, gParkMost;
+static BOOLEAN gParkOk;
+static void Park(PMDL m)
+{
+    ULONG n = MmGetMdlByteCount(m) >> 12;
+    if (!gStockThread) { MmFreePagesFromMdl(m); ExFreePool(m); return; }
+    ExAcquireFastMutex(&gStockLock);
+    if (gParkOk && gParkN + n <= PARK_MAX) { m->Next = gPark; gPark = m; gParkN += n; if (gParkN > gParkMost) gParkMost = gParkN; }
+    else { m->Next = gParkOut; gParkOut = m; }
+    ExReleaseFastMutex(&gStockLock);
+}
+static void ParkFree(BOOLEAN all)
+{
+    PMDL a, b = NULL, n;
+    ExAcquireFastMutex(&gStockLock);
+    a = gParkOut; gParkOut = NULL;
+    if (all) { b = gPark; gPark = NULL; gParkN = 0; }
+    ExReleaseFastMutex(&gStockLock);
+    for (; a; a = n) { n = a->Next; a->Next = NULL; MmFreePagesFromMdl(a); ExFreePool(a); }
+    for (; b; b = n) { n = b->Next; b->Next = NULL; MmFreePagesFromMdl(b); ExFreePool(b); }
+}
+NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG, PVOID, ULONG, PULONG);
+static ULONG FreeMb(void)                   // memory Windows can hand out
+{
+    static ULONG b[256];                    // SYSTEM_PERFORMANCE_INFORMATION; AvailablePages is at 44. Only the Stock thread comes here
+    ULONG n = 0;
+    ZwQuerySystemInformation(2, b, sizeof(b), &n);
+    return n >= 48 ? b[11] >> 8 : 0;
+}
+
+static PMDL StockTake(ULONGLONG size, BOOLEAN cached)
+{
+    PMDL m = NULL;
+    for (ULONG i = 0; i < ARRAYSIZE(kStock); i++) {
+        if (kStock[i].size != size || kStock[i].cached != cached) continue;
+        ExAcquireFastMutex(&gStockLock);
+        if (gStockN[i]) m = gStock[i][--gStockN[i]];
+        ExReleaseFastMutex(&gStockLock);
+        if (m) { gHits++; KeSetEvent(&gStockEvt, 0, FALSE); } else gLate++;
+        break;
+    }
+    return m;
+}
+// Pages come as they are, since many of them go straight back; only what is kept is wiped, here. Nothing of it may be left in a CPU cache unless cached.
+static BOOLEAN PagesWipe(PMDL m, ULONGLONG size, BOOLEAN cached)
+{
+    PVOID k = MmMapLockedPagesSpecifyCache(m, KernelMode, cached ? MmCached : MmWriteCombined, NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+    if (!k) return FALSE;
+    if (!cached) CleanInvalidate(k, (SIZE_T)size);
+    RtlZeroMemory(k, (SIZE_T)size);
+    __dsb(_ARM64_BARRIER_SY);
+    MmUnmapLockedPages(k, m);
+    return TRUE;
+}
+static PMDL PagesGet(ULONGLONG size, MEMORY_CACHING_TYPE ct, BOOLEAN *clean)    // clean: may come from the stock; tells whether all of it did
 {
     ULONG n = (ULONG)(size >> 12), at = 0, left = n, hole = 0, miss = 0, aside = 0;
     PMDL all = NULL, held = NULL, m;
     PPFN_NUMBER p = NULL, q;
+    BOOLEAN stock = clean != NULL;
+    if (clean) {
+        *clean = TRUE;
+        if ((m = StockTake(size, ct == MmCached))) return m;
+    }
     while (left) {
+        if (stock && ct != MmCached && size > PIECE << 12 && at + PIECE <= n) {
+            if (!(m = StockTake(PIECE << 12, FALSE))) { stock = FALSE; continue; }
+            if (!all) {
+                all = IoAllocateMdl(NULL, (ULONG)size, FALSE, FALSE, NULL);
+                if (!all) { PagesFree(m); goto fail; }
+                all->Next = NULL; all->MdlFlags |= MDL_PAGES_LOCKED;
+                p = MmGetMdlPfnArray(all);
+                RtlZeroMemory(p, n * sizeof(*p));
+            }
+            RtlCopyMemory(p + at, MmGetMdlPfnArray(m), PIECE * sizeof(*p));
+            at += PIECE; left -= PIECE;
+            if (m->Next) { PMDL kids = m->Next; IoFreeMdl(m); m = kids; }      // a list of our own: only its pieces count
+            { PMDL e = m; while (e->Next) e = e->Next; e->Next = all->Next; all->Next = m; }
+            continue;
+        }
+        if (clean) *clean = FALSE;
         BOOLEAN tail = at >= n, ranged = aside > 0x20000;               // 512 MB of others seen: ask for the range after all
         ULONG want = tail ? min(left, PIECE) : min(n - at, PIECE), have, good = 0;
         if (miss > 3 && !ranged) {                                      // a large area we can not use: get past it quicker
@@ -423,7 +548,7 @@ static PMDL PagesGet(ULONGLONG size, MEMORY_CACHING_TYPE ct)
             m = PagesAny(FALSE, (SIZE_T)b << 12, MmCached, MM_DONT_ZERO_ALLOCATION | MM_ALLOCATE_PREFER_CONTIGUOUS);
             if (!m) aside = 0x20001; else { aside += MmGetMdlByteCount(m) >> 12; m->Next = held; held = m; }
         }
-        m = PagesAny(ranged, (SIZE_T)want << 12, ct, ranged ? 0 : MM_ALLOCATE_PREFER_CONTIGUOUS);
+        m = PagesAny(ranged, (SIZE_T)want << 12, ct, MM_DONT_ZERO_ALLOCATION | (ranged ? 0 : MM_ALLOCATE_PREFER_CONTIGUOUS));
         if (!m) { if (ranged) goto fail; aside = 0x20001; continue; }
         if (ranged) gSlowN++;
         q = MmGetMdlPfnArray(m); have = MmGetMdlByteCount(m) >> 12;
@@ -451,7 +576,7 @@ static PMDL PagesGet(ULONGLONG size, MEMORY_CACHING_TYPE ct)
         gBigN++; miss = 0;
     }
 done:
-    while ((m = held) != NULL) { held = m->Next; m->Next = NULL; MmFreePagesFromMdl(m); ExFreePool(m); }
+    while ((m = held) != NULL) { held = m->Next; m->Next = NULL; Park(m); }
     return all;
 fail:
     if (all) { if (all->Next) PagesFree(all); else IoFreeMdl(all); all = NULL; }
@@ -472,8 +597,80 @@ static void MemPut(MEM *m)                  // lock held
         return;
     }
     if (m->leak) return;                    // the GPU was shown these pages and never proven to be off: never reuse them
-    PagesFree(m->mdl);
-    ExFreePoolWithTag(m, 'gPxN');
+    if (!gStockThread) { PagesFree(m->mdl); ExFreePoolWithTag(m, 'gPxN'); return; }
+    m->next = gOld; gOld = m;               // giving a lot of memory back takes long too: not while everybody waits for the lock
+    KeSetEvent(&gStockEvt, 0, FALSE);
+}
+
+static void OldFree(void)                   // lock not held
+{
+    MEM *m, *n;
+    GpuLock(); m = gOld; gOld = NULL; GpuUnlock();
+    for (; m; m = n) { n = m->next; PagesFree(m->mdl); ExFreePoolWithTag(m, 'gPxN'); }
+}
+static void StockFree(void)
+{
+    for (ULONG i = 0; i < ARRAYSIZE(kStock); i++) for (;;) {
+        PMDL m = NULL;
+        ExAcquireFastMutex(&gStockLock);
+        if (gStockN[i]) m = gStock[i][--gStockN[i]];
+        ExReleaseFastMutex(&gStockLock);
+        if (!m) break;
+        PagesFree(m);
+    }
+}
+#include "hang.inc"
+
+static VOID Stock(PVOID ctx)
+{
+    UNICODE_STRING nm;
+    HANDLE h = NULL;
+    PKEVENT low;
+    PVOID w[2] = { &gStopEvt, &gStockEvt };
+    LARGE_INTEGER t;
+    UNREFERENCED_PARAMETER(ctx);
+    RtlInitUnicodeString(&nm, L"\\KernelObjects\\LowMemoryCondition");
+    low = IoCreateNotificationEvent(&nm, &h);
+    t.QuadPart = -10000000;                 // 1 s
+    while (KeWaitForMultipleObjects(2, w, WaitAny, Executive, KernelMode, FALSE, &t, NULL) != STATUS_WAIT_0) {
+        BOOLEAN more = TRUE, idle;
+        ULONG mb;
+        OldFree();
+        HangWrite();
+        Who();
+        mb = FreeMb();
+        idle = !gLastNew || NowMs() - gLastNew > 20000 || (gShortAt && NowMs() - gShortAt < 5000) || (low && KeReadStateEvent(low));
+        gParkOk = !idle && mb > (gParkOk ? 640u : 1024u);
+        ParkFree(!gParkOk);
+        if (idle) { StockFree(); continue; }
+        while (more && !KeReadStateEvent(&gStopEvt)) {
+            more = FALSE;
+            for (ULONG i = 0; i < ARRAYSIZE(kStock); i++) {
+                MEMORY_CACHING_TYPE ct = kStock[i].cached ? MmCached : MmWriteCombined;
+                PMDL m;
+                BOOLEAN ok = TRUE;
+                PPFN_NUMBER p;
+                if (gStockN[i] >= kStock[i].want) continue;        // only this thread adds
+                m = PagesGet(kStock[i].size, ct, NULL);
+                if (!m) continue;
+                p = MmGetMdlPfnArray(m);
+                if (MmGetMdlByteCount(m) != kStock[i].size) ok = FALSE;
+                for (ULONG k = 0; ok && k < kStock[i].size >> 12; k++) ok = PaOk((ULONGLONG)p[k] << 12);
+                if (!ok || !PagesWipe(m, kStock[i].size, kStock[i].cached)) { PagesFree(m); continue; }
+                ExAcquireFastMutex(&gStockLock);
+                gStock[i][gStockN[i]++] = m;
+                ExReleaseFastMutex(&gStockLock);
+                more = TRUE;
+            }
+            if (low && KeReadStateEvent(low)) more = FALSE;
+            if (gOld) OldFree();
+        }
+        ParkFree(FALSE);
+    }
+    gParkOk = FALSE;
+    OldFree(); StockFree(); ParkFree(TRUE);
+    if (h) ZwClose(h);
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static void Detach(BUF *b)                  // the program's own view goes at once
@@ -529,9 +726,11 @@ static MEM *MemNew(ULONGLONG size, BOOLEAN cached)      // one reference for the
 {
     MEMORY_CACHING_TYPE ct = cached ? MmCached : MmWriteCombined;
     PPFN_NUMBER pfn;
-    PVOID k;
+    BOOLEAN clean;
+    ULONG us = BbUs();
     MEM *m;
     if (!size || size > ALLOC_MAX) return NULL;
+    gLastNew = NowMs();
     if (size >= 512u << 10) size = (size + 0xFFFF) & ~0xFFFFULL;
     if (size > ALLOC_MAX) size = ALLOC_MAX;
     size = (size + 0xFFF) & ~0xFFFULL;
@@ -543,21 +742,20 @@ static MEM *MemNew(ULONGLONG size, BOOLEAN cached)      // one reference for the
     if (gTotal + size > TOTAL_MAX) { GpuUnlock(); ExFreePoolWithTag(m, 'gPxN'); return NULL; }
     gTotal += size;
     GpuUnlock();
-    m->mdl = PagesGet(size, ct);            // zeroed by Windows
+    m->mdl = PagesGet(size, ct, &clean);
+    if (!m->mdl) { OldFree(); m->mdl = PagesGet(size, ct, &clean); }
     if (!m->mdl || MmGetMdlByteCount(m->mdl) != size) goto fail;
     pfn = MmGetMdlPfnArray(m->mdl);
     for (ULONG i = 0; i < size >> 12; i++) if (!PaOk((ULONGLONG)pfn[i] << 12)) goto fail;
-    if (!cached) {                          // nothing of it may be left in a CPU cache
-        k = MmMapLockedPagesSpecifyCache(m->mdl, KernelMode, ct, NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
-        if (!k) goto fail;
-        CleanInvalidate(k, (ULONG)size);
-        MmUnmapLockedPages(k, m->mdl);
-    }
+    if (!clean && !PagesWipe(m->mdl, size, cached)) goto fail;
+    us = BbUs() - us; gNewUs += us; if (us > gNewMost) gNewMost = us;
     GpuLock();
     m->next = gMems; gMems = m;
     GpuUnlock();
     return m;
 fail:
+    gShortAt = NowMs(); gShortN++;
+    if (gStockThread) KeSetEvent(&gStockEvt, 0, FALSE);
     if (m->mdl) PagesFree(m->mdl);
     ExFreePoolWithTag(m, 'gPxN');
     GpuLock(); gTotal -= size; GpuUnlock();
@@ -701,7 +899,19 @@ static MEM *MemFind(ULONGLONG name)         // adds a reference; lock not held
     return m;
 }
 
-static NTSTATUS BufNew(CLIENT *c, MEM *m, ULONGLONG out[2])     // takes over the caller's reference
+// The view a program has of its memory. Lock held, in the program's own process.
+static PVOID UserMap(MEM *m)
+{
+    PVOID p;
+    __try {
+        p = MmMapLockedPagesSpecifyCache(m->mdl, UserMode, m->cached ? MmCached : MmWriteCombined, NULL, FALSE,
+                                         NormalPagePriority | MdlMappingNoExecute);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { p = NULL; }
+    return p;
+}
+
+// Without a view (map = FALSE) memory takes none of the program's addresses: 32-bit programs only have 4 GB of them.
+static NTSTATUS BufNew(CLIENT *c, MEM *m, ULONGLONG out[2], BOOLEAN map)    // takes over the caller's reference
 {
     BOOLEAN cached;
     ULONGLONG attr;
@@ -716,25 +926,23 @@ static NTSTATUS BufNew(CLIENT *c, MEM *m, ULONGLONG out[2])     // takes over th
     cached = m->cached;
     attr = (1ULL << 6) | (1ULL << 10) | (1ULL << 11) | 3 | (cached ? (1ULL << 2) | (3ULL << 8) : (2ULL << 8));
     pfn = MmGetMdlPfnArray(m->mdl);
-    __try {
-        b->user = MmMapLockedPagesSpecifyCache(m->mdl, UserMode, cached ? MmCached : MmWriteCombined, NULL, FALSE,
-                                               NormalPagePriority | MdlMappingNoExecute);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { b->user = NULL; }
-    if (!b->user) { GpuUnlock(); goto fail; }
+    b->user = map ? UserMap(m) : NULL;
+    if (map && !b->user) { GpuUnlock(); goto fail; }
     b->proc = PsGetCurrentProcess();
     ObReferenceObject(b->proc);
     for (pass = 0; pass < 3; pass++) {
         if (pass == 2) { Quiet(); Reap(); }
-        for (run = 0, at = pass ? 0 : c->hint; at < V_STEPS && run < n; at++) run = c->used[at] ? 0 : run + 1;
+        for (run = 0, at = n > 17 ? 0 : pass ? V_SMALL : max(c->hint, V_SMALL); at < (n > 17 ? V_SMALL : V_STEPS) && run < n; at++) run = c->used[at] ? 0 : run + 1;
         if (run >= n) break;
     }
-    if (run < n) goto fail_locked;
+    if (run < n) for (run = 0, at = 0; at < V_STEPS && run < n; at++) run = c->used[at] ? 0 : run + 1;     // its own part is full: anywhere
+    if (run < n) { gVaN++; goto fail_locked; }
     at -= n;
     b->va = V_BASE + ((ULONGLONG)at << 16);
     if (!PtFill(c, b->va, pfn, size >> 12, attr)) goto fail_locked;
     __dsb(_ARM64_BARRIER_SY);
     for (ULONG i = 0; i < n; i++) c->used[at + i] = 1;
-    c->hint = at + n;
+    if (n <= 17) c->hint = at + n;
     b->next = c->bufs; c->bufs = b;
     out[0] = b->va; out[1] = (ULONGLONG)b->user;
     GpuUnlock();
@@ -813,11 +1021,11 @@ static CLIENT *ClientNew(void)
     ULONGLONG pa;
     ULONG a;
     if (!c) return NULL;
-    c->l3 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 2048 * sizeof(*c->l3), 'gPxN');
+    c->l3 = ExAllocatePool2(POOL_FLAG_NON_PAGED, V_GB * 512 * sizeof(*c->l3), 'gPxN');
     c->used = ExAllocatePool2(POOL_FLAG_NON_PAGED, V_STEPS, 'gPxN');
     c->root = TablePage(&c->rootpa);
     if (!c->l3 || !c->used || !c->root) goto fail;
-    for (ULONG i = 0; i < 4; i++) {
+    for (ULONG i = 0; i < V_GB; i++) {
         if (!(c->l2[i] = TablePage(&pa))) goto fail;
         c->root[(V_BASE >> 30) + i] = pa | 3;
     }
@@ -832,7 +1040,7 @@ static CLIENT *ClientNew(void)
     GpuUnlock();
     if (a < 256) return c;
 fail:
-    for (ULONG i = 0; i < 4; i++) if (c->l2[i]) MmFreeContiguousMemory(c->l2[i]);
+    for (ULONG i = 0; i < V_GB; i++) if (c->l2[i]) MmFreeContiguousMemory(c->l2[i]);
     if (c->root) MmFreeContiguousMemory(c->root);
     if (c->l3) ExFreePoolWithTag(c->l3, 'gPxN');
     if (c->used) ExFreePoolWithTag(c->used, 'gPxN');
@@ -853,8 +1061,8 @@ static void ClientEnd(CLIENT *c)            // lock held; the struct itself goes
     if (!gDown && !TlbFlush(c->asid)) Kill(DEAD_HANG);
     for (pp = &gClients; *pp; pp = &(*pp)->next) if (*pp == c) { *pp = c->next; break; }
     if (gReachable) return;                 // the GPU may still walk these tables: never reuse them
-    for (ULONG i = 0; i < 2048; i++) if (c->l3[i]) MmFreeContiguousMemory(c->l3[i]);
-    for (ULONG i = 0; i < 4; i++) MmFreeContiguousMemory(c->l2[i]);
+    for (ULONG i = 0; i < V_GB * 512; i++) if (c->l3[i]) MmFreeContiguousMemory(c->l3[i]);
+    for (ULONG i = 0; i < V_GB; i++) MmFreeContiguousMemory(c->l2[i]);
     for (ULONG i = 0; i < 64; i++) if (c->sl2[i]) MmFreeContiguousMemory(c->sl2[i]);
     if (c->chunk) ExFreePoolWithTag(c->chunk, 'gPxN');
     if (c->sused) ExFreePoolWithTag(c->sused, 'gPxN');
@@ -864,24 +1072,31 @@ static void ClientEnd(CLIENT *c)            // lock held; the struct itself goes
     gAsids[c->asid] = 0;
 }
 
-// Every 2 s, no lock: a warm battery (nxtemp's reading; it stops charging from about 45 C) lets the chip get less hot
+// Every 2 s, no lock: a warm battery (nxtemp's reading; it stops charging from about 45 C) limits the speed
 static void Batt(void)
 {
-    static ULONG k;
-    ULONG b = 0;
+    // RedMagic's own steps (thermal-engine.conf, SKIN_GPU_MONITOR: 46/48/50/52 C, back 2 C below). Its sensor is under the back cover; we only have the battery's.
+    static const ULONG kAt[4] = { 460, 480, 500, 520 }, kTo[4] = { 832, 607, 525, 389 };
+    static ULONG k, lvl;
+    ULONG b = 0, c;
     RTL_QUERY_REGISTRY_TABLE q[2] = { 0 };
     if (k++ % 100) return;
     q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
     q[0].Name = L"BattC10"; q[0].EntryContext = &b;
     q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
     if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"nxtemp", q, NULL, NULL)) || b > 1000) b = 0;
-    gHeat = gHeatSet - (b <= 430 ? 0 : b >= 480 ? 300 : (LONG)(b - 430) * 6);     // evenly, so that games do not jump between speeds
+    while (lvl < 4 && b >= kAt[lvl]) lvl++;
+    while (lvl && b < kAt[lvl - 1] - 20) lvl--;
+    c = ARRAYSIZE(kMHz) - 1;
+    if (lvl) while (c > 1 && kMHz[c] > kTo[lvl - 1]) c--;
+    if (b >= 550) c = 1;
+    gBattCap = c;
 }
 
 static void Stats(void)                     // once a second while there is work, for the people who tune this
 {
     static ULONG k, was;
-    ULONG v[11] = { gJobs, gRingN, gCpuN, gSwitchUs, gLockUs, gDown ? 0 : kMHz[gSpeed], gLoad, gTempNow, gBigN, gPageN, gSlowN };
+    ULONG v[21] = { gJobs, gRingN, gCpuN, gSwitchUs, gLockUs, gDown ? 0 : kMHz[gSpeed], gLoad, gTempNow, gBigN, gPageN, gSlowN, gHits, gLate, gNewUs, gNewMost, gParkN, gParkMost, gParkOk, (ULONG)(gTotal >> 20), gShortN, gVaN };
     if (++k % 50 || gJobs == was) return;
     was = gJobs;
     Set(L"Stats", REG_BINARY, v, sizeof(v));
@@ -1056,14 +1271,14 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT dev, PIRP irp)
         }
         GpuUnlock();
         break;
-    case IO_ALLOC: {                        // in: size, 1 = cached (may be left out). out: GPU address, our address (64 bits each)
+    case IO_ALLOC: {                        // in: size, 1 = cached | 2 = no view yet, see IO_MAP (may be left out). out: GPU address, our address (64 bits each)
         ULONGLONG r[2] = { 0, 0 };
         if (in < 4 || out < 16) { st = STATUS_BUFFER_TOO_SMALL; break; }
         // also for who lost the GPU: Mesa writes on through a buffer it did not get, and crashes; its next job is refused anyway
         st = gDown && !gOnDemand ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
         if (NT_SUCCESS(st)) {
             MEM *m = MemNew(w[0], in >= 8 && (w[1] & 1));
-            st = m ? BufNew(c, m, r) : STATUS_INSUFFICIENT_RESOURCES;
+            st = m ? BufNew(c, m, r, !(in >= 8 && (w[1] & 2))) : STATUS_INSUFFICIENT_RESOURCES;
         }
         if (NT_SUCCESS(st)) { RtlCopyMemory(w, r, 16); n = 16; }
         break;
@@ -1077,6 +1292,22 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT dev, PIRP irp)
         for (pp = &c->bufs; *pp; pp = &(*pp)->next) if ((*pp)->va == va) { b = *pp; *pp = b->next; break; }
         if (b) BufFree(b); else st = STATUS_NOT_FOUND;
         GpuUnlock();
+        break;
+    }
+    case IO_MAP: {                          // in: GPU address (64 bits), 1 = view on, 0 = off. out: our address (64 bits)
+        ULONGLONG va, at;
+        BUF *b;
+        if (in < 12 || out < 8) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        RtlCopyMemory(&va, w, 8);
+        GpuLock();
+        for (b = c->bufs; b && b->va != va; b = b->next) ;
+        if (!b) st = STATUS_NOT_FOUND;
+        else if (b->proc != PsGetCurrentProcess()) st = STATUS_INVALID_DEVICE_REQUEST;
+        else if ((w[2] & 1) && !b->user) { b->user = UserMap(b->mem); if (!b->user) st = STATUS_NO_MEMORY; }
+        else if (!(w[2] & 1) && b->user) { MmUnmapLockedPages(b->user, b->mem->mdl); b->user = NULL; }
+        at = b ? (ULONGLONG)b->user : 0;
+        GpuUnlock();
+        if (NT_SUCCESS(st)) { RtlCopyMemory(w, &at, 8); n = 8; }
         break;
     }
     case IO_EXPORT: {                       // in: GPU address (64 bits). out: name (64 bits)
@@ -1102,7 +1333,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT dev, PIRP irp)
         m = name == NX_SLOT_NAME ? MemSlot() : MemFind(name);
         if (!m) { st = STATUS_NOT_FOUND; break; }
         size = m->size; cached = m->cached;
-        st = BufNew(c, m, r);
+        st = BufNew(c, m, r, TRUE);
         if (NT_SUCCESS(st)) { RtlCopyMemory(w, r, 16); w[4] = size; w[5] = cached; n = 24; }
         break;
     }
@@ -1240,6 +1471,8 @@ static BOOLEAN DeviceUp(PDRIVER_OBJECT D)
     D->MajorFunction[IRP_MJ_CREATE] = D->MajorFunction[IRP_MJ_CLEANUP] = D->MajorFunction[IRP_MJ_CLOSE] =
         D->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = D->MajorFunction[IRP_MJ_DEVICE_CONTROL] = D->MajorFunction[IRP_MJ_SHUTDOWN] = Dispatch;
     KeInitializeEvent(&gStopEvt, NotificationEvent, FALSE);
+    KeInitializeEvent(&gStockEvt, SynchronizationEvent, FALSE);
+    ExInitializeFastMutex(&gStockLock);
     if (!NT_SUCCESS(PsCreateSystemThread(&h, SYNCHRONIZE, NULL, NULL, NULL, Watch, NULL))) {
         IoUnregisterShutdownNotification(gDev);
         IoDeleteSymbolicLink(&l);
@@ -1247,6 +1480,10 @@ static BOOLEAN DeviceUp(PDRIVER_OBJECT D)
     }
     ObReferenceObjectByHandle(h, SYNCHRONIZE, *PsThreadType, KernelMode, &gThread, NULL);
     ZwClose(h);
+    if (NT_SUCCESS(PsCreateSystemThread(&h, SYNCHRONIZE, NULL, NULL, NULL, Stock, NULL))) {
+        ObReferenceObjectByHandle(h, SYNCHRONIZE, *PsThreadType, KernelMode, &gStockThread, NULL);
+        ZwClose(h);
+    }
     return TRUE;
 fail:
     IoDeleteDevice(gDev);
@@ -1261,6 +1498,7 @@ static void DeviceDown(void)
     KeSetEvent(&gStopEvt, 0, FALSE);
     KeWaitForSingleObject(gThread, Executive, KernelMode, FALSE, NULL);
     ObDereferenceObject(gThread);
+    if (gStockThread) { KeWaitForSingleObject(gStockThread, Executive, KernelMode, FALSE, NULL); ObDereferenceObject(gStockThread); gStockThread = NULL; }
     RtlInitUnicodeString(&l, L"\\DosDevices\\nxgpu");
     IoUnregisterShutdownNotification(gDev);
     IoDeleteSymbolicLink(&l);

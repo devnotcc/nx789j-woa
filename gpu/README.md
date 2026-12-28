@@ -8,7 +8,7 @@ How the parts fit together:
 | `nxdisp.sys` | Display driver (WDDM) with the screen, 144 Hz, brightness, Task Manager numbers. Uses nxgpu for the drawing. | `drivers/nxdisp` |
 | `nxvk*.dll` | Vulkan: Mesa's Turnip with a small layer for nxgpu (`tu_knl_nxgpu.cc`) | patch in `gpu/patches` |
 | `nxgl*.dll` | OpenGL 4.6: Mesa's Zink on top of our Vulkan | patch in `gpu/patches` |
-| `nxd3d*.dll` | Direct3D 10/11: virtio-d3d11 (DXVK inside) changed to use nxgpu | `gpu/umd`, full source in the release |
+| `nxd3d*.dll` | Direct3D 10/11: virtio-d3d11 (DXVK inside) changed to use nxgpu. Direct3D 9: our own layer between Windows' runtime and DXVK's Direct3D 9 | `gpu/umd`, `gpu/d9`, full source in the release |
 | `d3d8`, `d3d9`, `d3d12` and others | DXVK and vkd3d-proton, copied next to one game at a time by `gpu/install/game.ps1` | patches in `gpu/patches` |
 
 Everything uses ordinary Windows memory when it is needed. No RAM is reserved for the GPU.
@@ -29,7 +29,7 @@ Each patch in `gpu/patches` names the exact upstream commit it belongs to.
 
 | Path | Licence |
 |---|---|
-| `gpu/umd`, and the built `nxd3d.dll` / `nxd3d32.dll` | AGPL-3.0-or-later, because they are based on [virtio-d3d11](https://github.com/anonymix007/virtio-d3d11) (`gpu/umd/LICENSE.AGPL-3.0.txt`) |
+| `gpu/umd`, `gpu/d9`, and the built `nxd3d.dll` / `nxd3d32.dll` | AGPL-3.0-or-later, because they are based on [virtio-d3d11](https://github.com/anonymix007/virtio-d3d11) (`gpu/umd/LICENSE.AGPL-3.0.txt`) |
 | `gpu/patches/mesa-nx789j.patch`, `nxvk*.dll`, `nxgl*.dll` | Mesa: MIT. Contains A8xx fixes from [UniXNU](https://github.com/UniXNU/UniXNU) (BSD-2-Clause-Patent, notice in `gpu/patches`) and from [nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) (MPL-2.0; the source of those parts is this patch) |
 | `gpu/patches/dxvk-nx789j.patch` | zlib, as DXVK |
 | `gpu/patches/vkd3d-proton-nx789j.patch`, the `d3d12*.dll` files | LGPL-2.1, as vkd3d-proton |

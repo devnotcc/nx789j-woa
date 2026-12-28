@@ -16,6 +16,172 @@ index 27e7098..2e5c472 100644
    '-Wimplicit-fallthrough',
    # gcc
    '-Wno-missing-field-initializers',
+diff --git a/src/d3d9/d3d9_common_texture.cpp b/src/d3d9/d3d9_common_texture.cpp
+index bfaaa22..b977dc0 100644
+--- a/src/d3d9/d3d9_common_texture.cpp
++++ b/src/d3d9/d3d9_common_texture.cpp
+@@ -374,7 +374,7 @@ namespace dxvk {
+       if (m_importedPointer) {
+         // We only ever have one subresource with imported pointers
+         uint32_t unpaddedSize = GetSubresourceSize(0u);
+-        std::memcpy(m_buffer->mapPtr(0u), m_importedPointer, unpaddedSize);
++        CopyImportedRows(true);
+ 
+         if (m_totalSize > unpaddedSize)
+           std::memset(m_buffer->mapPtr(unpaddedSize), 0u, m_totalSize - unpaddedSize);
+@@ -867,8 +867,32 @@ namespace dxvk {
+     if (likely(m_importedPointer == nullptr || m_buffer == nullptr))
+       return;
+ 
++    CopyImportedRows(false);
++  }
++
++
++  void D3D9CommonTexture::CopyImportedRows(bool ToBuffer) {
+     // We only ever have one subresource with imported pointers
+-    uint32_t unpaddedSize = GetSubresourceSize(0u);
+-    memcpy(m_importedPointer, m_buffer->mapPtr(0u), unpaddedSize);
++    const DxvkFormatInfo* formatInfo = m_mapping.Format != VK_FORMAT_UNDEFINED
++      ? lookupFormatInfo(m_mapping.Format)
++      : m_device->UnsupportedFormatInfo(m_desc.Format);
++
++    const bool multiPlane = formatInfo->flags.test(DxvkFormatFlag::MultiPlane);
++    const uint32_t elementSize = multiPlane ? formatInfo->planes[0].elementSize : formatInfo->elementSize;
++    const uint32_t blockWidth = multiPlane ? formatInfo->planes[0].blockSize.width : formatInfo->blockSize.width;
++
++    const uint32_t rowSize = elementSize * ((m_desc.Width + blockWidth - 1u) / blockWidth);
++    const uint32_t bufferPitch = align(rowSize, 4u);
++    const uint32_t rowCount = GetSubresourceSize(0u) / bufferPitch;
++
++    auto app = reinterpret_cast<uint8_t*>(m_importedPointer);
++    auto buf = reinterpret_cast<uint8_t*>(m_buffer->mapPtr(0u));
++
++    for (uint32_t i = 0; i < rowCount; i++) {
++      if (ToBuffer)
++        std::memcpy(buf + i * bufferPitch, app + i * rowSize, rowSize);
++      else
++        std::memcpy(app + i * rowSize, buf + i * bufferPitch, rowSize);
++    }
+   }
+ }
+diff --git a/src/d3d9/d3d9_common_texture.h b/src/d3d9/d3d9_common_texture.h
+index 6f6b592..0ad383d 100644
+--- a/src/d3d9/d3d9_common_texture.h
++++ b/src/d3d9/d3d9_common_texture.h
+@@ -525,6 +525,19 @@ namespace dxvk {
+ 
+     void CopyBufferToImportedPointer();
+ 
++    /**
++     * \brief Row alignment of the memory the application sees
++     *
++     * Memory provided by the application is tightly packed,
++     * our own memory uses rows aligned to 4 bytes.
++     */
++    uint32_t GetPitchAlignment() const { return m_importedPointer ? 1u : 4u; }
++
++    /**
++     * \brief Copies rows between the imported pointer and the 4 byte aligned buffer
++     */
++    void CopyImportedRows(bool ToBuffer);
++
+   private:
+ 
+     D3D9DeviceEx*                 m_device;
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 6de0072..243941c 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -5159,14 +5159,14 @@ namespace dxvk {
+       pLockedBox->SlicePitch = pLockedBox->RowPitch * std::max(desc.Height >> MipLevel, 1u);
+     }
+     else if (likely(!formatInfo->flags.test(DxvkFormatFlag::MultiPlane))) {
+-      pLockedBox->RowPitch   = align(formatInfo->elementSize * blockCount.width, 4);
++      pLockedBox->RowPitch   = align(formatInfo->elementSize * blockCount.width, pResource->GetPitchAlignment());
+       pLockedBox->SlicePitch = pLockedBox->RowPitch * blockCount.height;
+     } else {
+       auto plane = &formatInfo->planes[0];
+       uint32_t planeElementSize = plane->elementSize;
+       VkExtent3D planeBlockSize = { plane->blockSize.width, plane->blockSize.height, 1u };
+       VkExtent3D blockCount  = util::computeBlockCount(levelExtent, planeBlockSize);
+-      pLockedBox->RowPitch   = align(planeElementSize * blockCount.width, 4);
++      pLockedBox->RowPitch   = align(planeElementSize * blockCount.width, pResource->GetPitchAlignment());
+       pLockedBox->SlicePitch = pLockedBox->RowPitch * blockCount.height;
+     }
+ 
+@@ -5367,7 +5367,7 @@ namespace dxvk {
+ 
+       VkOffset3D srcOffsetBlockCount = util::computeBlockOffset(alignedSrcOffset, formatInfo->blockSize);
+       VkExtent3D srcTexLevelExtentBlockCount = util::computeBlockCount(srcTexLevelExtent, formatInfo->blockSize);
+-      VkDeviceSize pitch = align(srcTexLevelExtentBlockCount.width * formatInfo->elementSize, 4);
++      VkDeviceSize pitch = align(srcTexLevelExtentBlockCount.width * formatInfo->elementSize, pSrcTexture->GetPitchAlignment());
+       VkDeviceSize copySrcOffset = srcOffsetBlockCount.z * srcTexLevelExtentBlockCount.height * pitch
+           + srcOffsetBlockCount.y * pitch
+           + srcOffsetBlockCount.x * formatInfo->elementSize;
+@@ -5428,7 +5428,7 @@ namespace dxvk {
+ 
+       // the converter can not handle the 4 aligned pitch so we always repack into a staging buffer
+       D3D9BufferSlice slice = AllocStagingBuffer(pSrcTexture->GetSubresourceSize(SrcSubresource));
+-      VkDeviceSize pitch = align(srcBlockCount.width * formatElementSize, 4);
++      VkDeviceSize pitch = align(srcBlockCount.width * formatElementSize, pSrcTexture->GetPitchAlignment());
+ 
+       const DxvkFormatInfo* convertedFormatInfo = lookupFormatInfo(convertFormat.Format);
+       VkImageSubresourceLayers convertedDstLayers = { convertedFormatInfo->aspectMask, dstSubresource.mipLevel, dstSubresource.arrayLayer, 1 };
+diff --git a/src/d3d9/d3d9_initializer.cpp b/src/d3d9/d3d9_initializer.cpp
+index a998035..a5623e5 100644
+--- a/src/d3d9/d3d9_initializer.cpp
++++ b/src/d3d9/d3d9_initializer.cpp
+@@ -117,7 +117,10 @@ namespace dxvk {
+     // If the buffer is mapped, we can write data directly
+     // to the mapped memory region instead of doing it on
+     // the GPU. Same goes for zero-initialization.
+-    if (pInitialData) {
++    if (pInitialData && mapPtr == pInitialData) {
++      // The texture uses the application's memory directly, the data is already there
++      return;
++    } else if (pInitialData) {
+       // Initial data is only supported for textures with 1 subresource
+       VkExtent3D mipExtent = pTexture->GetExtentMip(0);
+       const DxvkFormatInfo* formatInfo = lookupFormatInfo(pTexture->GetFormatMapping().Format);
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 31c1164..7dab513 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1846,8 +1846,7 @@ namespace dxvk {
+     // resources.
+     VkDeviceSize maxUnusedMemory = pool.maxChunkSize;
+ 
+-    if (&pool == &type.mappedPool)
+-      maxUnusedMemory *= 4u;
++    maxUnusedMemory *= 4u;
+ 
+     // Factor current memory allocation into the decision to free chunks
+     VkDeviceSize heapBudget = type.heap->memoryBudget;
+@@ -1930,6 +1929,15 @@ namespace dxvk {
+       VkResult vr = vk->vkMapMemory(vk->device(),
+         memory.memory, 0, memory.size, 0, &memory.mapPtr);
+ 
++      // nx mem: out of addresses. Unused chunks still have some, so give all of those back and try again.
++      if (vr != VK_SUCCESS) {
++        for (uint32_t i = 0; i < m_memTypeCount; i++)
++          freeEmptyChunksInPool(m_memTypes[i], m_memTypes[i].mappedPool, m_memTypes[i].heap->memoryBudget + 1u, high_resolution_clock::time_point());
++
++        vr = vk->vkMapMemory(vk->device(), memory.memory, 0, memory.size, 0, &memory.mapPtr);
++        Logger::warn(str::format("DXVK: no addresses left to map ", memory.size >> 10, " kB; after freeing unused memory: ", vr));
++      }
++
+       if (vr != VK_SUCCESS) {
+         throw DxvkError(str::format("Failed to map Vulkan memory: ", vr,
+           "\n  size: ", memory.size, " bytes"));
+@@ -2080,6 +2088,8 @@ namespace dxvk {
+     // the smaller size by allowing more unused memory on these heaps.
+     if (mappable)
+       size /= env::is32BitHostPlatform() ? 16u : 4u;
++    else
++      size /= 8u; // nx mem: 32 MB, the driver keeps that much ready
+ 
+     // Ensure that we can at least do 7  allocations to fill
+     // the heap. Might be useful on systems with small BAR.
 diff --git a/subprojects/.wraplock b/subprojects/.wraplock
 new file mode 100644
 index 0000000..e69de29

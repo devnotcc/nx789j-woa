@@ -761,8 +761,10 @@ static NTSTATUS APIENTRY Commit(const HANDLE h, const DXGKARG_COMMITVIDPN *A)
         const D3DKMDT_VIDPN_PRESENT_PATH *p;
         if (NT_SUCCESS(v->pfnGetTopology(A->hFunctionalVidPn, &top, &t)) && t->pfnAcquireFirstPathInfo(top, &p) == STATUS_SUCCESS) {
             gTurn = p->ContentTransformation.Rotation;
-            gFit = p->ContentTransformation.Scaling == D3DKMDT_VPPS_STRETCHED ? NX_FIT_STRETCH : p->ContentTransformation.Scaling == D3DKMDT_VPPS_CENTERED ? NX_FIT_CENTER : NX_FIT_ASPECT;
-            Log("direction %u scaling %u", gTurn, p->ContentTransformation.Scaling);
+            // Windows asks for "keep the shape" by itself whenever nobody chose; most phone games want the whole panel. KeepShape=1: black bars.
+            gFit = p->ContentTransformation.Scaling == D3DKMDT_VPPS_CENTERED ? NX_FIT_CENTER
+                 : p->ContentTransformation.Scaling == D3DKMDT_VPPS_STRETCHED || !RegGet(L"KeepShape", 0) ? NX_FIT_STRETCH : NX_FIT_ASPECT;
+            Log("direction %u scaling %u fit %u", gTurn, p->ContentTransformation.Scaling, gFit);
             t->pfnReleasePathInfo(top, p);
         }
     }

@@ -18,6 +18,25 @@ if (Test-Path C:\peach-stage1\adsp.enabled) {
   mountvol S: /d | Out-Null
   $adsp = 'yes'
 }
+# Was the Wi-Fi chip switched on for this start at all? The boot app does that only when it finds pcie-once, and every start uses
+# that file up, also one that never reached Windows (battery empty, crash, power button). Then nothing was tried in this start, so
+# there is nothing to wait for: write the files again now and restart by itself, once; autoarm.again stays until a link came up.
+$again = 'C:\peach-stage1\autoarm.again'
+function Chip { [bool](Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object InstanceId -like 'PCI\VEN_17CB&DEV_110E*') }
+$c = Chip
+for ($i = 0; $i -lt 5 -and !$c; $i++) { Start-Sleep 2; $c = Chip }
+if (!$c -and !(Test-Path C:\peach-stage1\mode10.force)) {
+  Set-ItemProperty $k ImsiMode 11 -Type DWord
+  Set-ItemProperty $k WlanArm 2 -Type DWord
+  Set-ItemProperty $k BhiArm 1 -Type DWord
+  & C:\peach-stage1\v2m_boot.ps1 -NoReboot | Out-Null
+  if (Test-Path $again) { L "the Wi-Fi chip is off again after a restart; armed for the next start, no restart by itself (adsp $adsp)"; exit }
+  Set-Content $again 1
+  L "the Wi-Fi chip is off in this start (its files were used up); armed again, restarting once (adsp $adsp)"
+  Write-VolumeCache C
+  shutdown /r /t 5 /c "Wi-Fi was not started. The phone restarts once to switch it on."
+  exit
+}
 # monotonic: the boot-time clock sync jumps Get-Date by hours (phone RTC is UTC)
 $sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
 while ($sw.Elapsed.TotalMinutes -lt 4) {
@@ -28,7 +47,7 @@ while ($sw.Elapsed.TotalMinutes -lt 4) {
 $phase = (Get-ItemProperty $k -ErrorAction SilentlyContinue).ConnectPhase
 $ff = 'C:\peach-stage1\autoarm.fails'
 $fails = 0; if (Test-Path $ff) { $fails = [int](Get-Content $ff) }
-if ($up) { Set-Content $ff 0 } else {
+if ($up) { Set-Content $ff 0; if (Test-Path $again) { Remove-Item -LiteralPath $again } } else {
   if ($fails -ge 3) { L "link not up this boot (phase=$phase), $fails failed boots in a row, not re-arming Wi-Fi (adsp $adsp)"; exit }
   $fails++; Set-Content $ff $fails
   L "link not up this boot (phase=$phase), re-arming anyway (failed boot $fails of 3)"
