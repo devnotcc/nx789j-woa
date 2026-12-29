@@ -10,6 +10,8 @@ IRQ_STATUS, IRQ_CLEAR, CONTROL, CMD_ENABLE = TCS + 4, TCS + 8, TCS + 0x24, TCS +
 MSGID, ADDR, DATA, STATUS, RESP = TCS + 0x34, TCS + 0x38, TCS + 0x3C, TCS + 0x40, TCS + 0x44
 
 def one(addr, data=None):
+    if 0x40000 <= addr < 0x50000 and addr & 0xF not in (0, 4, 8):
+        raise ValueError('regulators only have +0, +4 and +8: any other offset is never answered and blocks all requests until a restart')
     write = data is not None
     msg = 8 | (1 << 8) | ((1 << 16) if write else 0)
     ops = [(0, CMD_ENABLE, 0), (0, CONTROL, 0),

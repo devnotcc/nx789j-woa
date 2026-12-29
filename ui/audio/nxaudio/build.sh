@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WSL: build.sh <nxsnd|nxaudio>
+# WSL: build.sh <nxsnd|nxmic|nxaudio>
 set -euo pipefail
 R=/mnt/c/zte/woa-redmagic; mkdir -p $R/drivers/$1
 cd $R/ui/audio/$1

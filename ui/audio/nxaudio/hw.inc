@@ -150,11 +150,13 @@ static ULONG gTok, gRspOp, gRspLen, gRspBuf[16];
 static volatile ULONG gWaitTok;
 static ULONG gCmd[512];
 static void (*gOnDone)(ULONG token, ULONG status);
+static void (*gOnRead)(ULONG token, ULONG status, ULONG bytes);  // a piece of recorded sound came back
 static void GprRx(PVOID ctx, const ULONG *p, ULONG len)
 {
     UNREFERENCED_PARAMETER(ctx);
     if (len < 24) return;
     if (p[5] == 0x05001004 || p[5] == 0x05001000) { if (gOnDone) gOnDone(p[4], len >= 40 ? p[9] : ~0u); return; }
+    if (p[5] == 0x05001005) { if (gOnRead) gOnRead(p[4], len >= 28 ? p[6] : ~0u, len >= 44 ? p[10] : 0); return; }
     if (gWaitTok && p[4] == gWaitTok) {
         gRspOp = p[5]; gRspLen = min(len - 24, (ULONG)sizeof(gRspBuf));
         RtlCopyMemory(gRspBuf, p + 6, gRspLen);
@@ -228,14 +230,26 @@ static ULONG PrmCore(ULONG id, BOOLEAN on)
     q = Param(q, IID_PRM, 0x08001032, 4); q[0] = id;
     return Cmd("lpass core");
 }
-static ULONG PrmClk(ULONG hz)                                   // primary I2S bit clock; 0 = off
+static LONG gCoreN, gFastN;                                     // speakers and microphone share these
+static ULONG CoreVote(BOOLEAN on)
+{
+    if (on) return gCoreN++ ? 0 : PrmCore(1, TRUE);
+    return gCoreN > 0 && --gCoreN == 0 ? PrmCore(1, FALSE) : 0;
+}
+static void FastVote(BOOLEAN on)
+{
+    if (on) { if (!gFastN++ && gLink.Up) gLink.Fast(gLink.X, TRUE); }
+    else if (gFastN > 0 && --gFastN == 0 && gLink.Up) gLink.Fast(gLink.X, FALSE);
+}
+static ULONG PrmClkId(ULONG id, ULONG hz)                       // 0 = off
 {
     ULONG *q = PktStart(gCmd, IID_PRM, hz ? 0x0100100F : 0x01001010, hz ? 36 : 24, TRUE);
     q = Param(q, IID_PRM, 0x0800102C, hz ? 20 : 8);
-    q[0] = 1; q[1] = 0x100;
+    q[0] = 1; q[1] = id;
     if (hz) { q[2] = hz; q[3] = 1; q[4] = 0; }
-    return Cmd("bit clock");
+    return Cmd("clock");
 }
+static ULONG PrmClk(ULONG hz) { return PrmClkId(0x100, hz); }   // primary I2S bit clock
 
 /* ---------- the graph: RAM -> decoder -> converter -> I2S ---------- */
 #define SG 0x4100
@@ -259,41 +273,43 @@ static ULONG gSdLine = 2;                                       // I2S data line
 static ULONG gInter = 3, gCapA = 0x0B001001, gCapB = 0x0B001001, gStack = 8192, gPosA = 1, gPosB = 4, gInA = 0, gOutB = 0, gPerf = 1;      // to try variants without a new build
 static ULONG gMod[4] = { 0x07001000, 0x07001005, 0x07001003, 0x0700100A };
 static ULONG gNA = 3, gNB = 1;                                  // modules in the first and in the second container
-static ULONG GraphOpen(void)
+// a second, separate graph (recording) is described the same way
+typedef struct { ULONG sg, contA, contB, iid, nA, nB, capA, capB, posA, posB, dir, scen, mod[4]; } GRAPH;
+static ULONG GraphOpenG(const GRAPH *g)
 {
-    ULONG *q = PktStart(gCmd, IID_APM, 0x01001000, 1024, TRUE), *b = q, *p, n, all = gNA + gNB;
+    ULONG *q = PktStart(gCmd, IID_APM, 0x01001000, 1024, TRUE), *b = q, *p, n, all = g->nA + g->nB;
     // sub-graph
     p = q; q += 4; *q++ = 1;
-    *q++ = SG; *q++ = 3;
+    *q++ = g->sg; *q++ = 3;
     *q++ = 0x0800100E; *q++ = 4; *q++ = gPerf;                  // 1 low power, 2 low latency
-    *q++ = 0x0800100F; *q++ = 4; *q++ = 2;                      // playback
-    *q++ = 0x08001010; *q++ = 4; *q++ = 1;                      // audio playback
+    *q++ = 0x0800100F; *q++ = 4; *q++ = g->dir;                 // 1 record, 2 playback
+    *q++ = 0x08001010; *q++ = 4; *q++ = g->scen;                // 1 audio playback, 2 audio record
     while ((q - b) & 1) q++;
     Param(p, IID_APM, 0x08001001, (ULONG)(q - p - 4) * 4);
     // containers
-    p = q; q += 4; *q++ = (gNA != 0) + (gNB != 0);
-    if (gNA) q = PutCont(q, CONT_A, gCapA, gPosA, gStack);
-    if (gNB) q = PutCont(q, CONT_B, gCapB, gPosB, gStack);
+    p = q; q += 4; *q++ = (g->nA != 0) + (g->nB != 0);
+    if (g->nA) q = PutCont(q, g->contA, g->capA, g->posA, gStack);
+    if (g->nB) q = PutCont(q, g->contB, g->capB, g->posB, gStack);
     while ((q - b) & 1) q++;
     Param(p, IID_APM, 0x08001000, (ULONG)(q - p - 4) * 4);
     // modules
-    p = q; q += 4; *q++ = (gNA != 0) + (gNB != 0);
+    p = q; q += 4; *q++ = (g->nA != 0) + (g->nB != 0);
     for (n = 0; n < all; n++) {
-        if (n == 0 && gNA) { *q++ = SG; *q++ = CONT_A; *q++ = gNA; }
-        if (n == gNA) { *q++ = SG; *q++ = CONT_B; *q++ = gNB; }
-        *q++ = gMod[n]; *q++ = M_SHM + n;
+        if (n == 0 && g->nA) { *q++ = g->sg; *q++ = g->contA; *q++ = g->nA; }
+        if (n == g->nA) { *q++ = g->sg; *q++ = g->contB; *q++ = g->nB; }
+        *q++ = g->mod[n]; *q++ = g->iid + n;
     }
     while ((q - b) & 1) q++;
     Param(p, IID_APM, 0x08001002, (ULONG)(q - p - 4) * 4);
     // ports
     p = q; q += 4; *q++ = all;
-    for (n = 0; n < all; n++) { *q++ = M_SHM + n; *q++ = 1; *q++ = 0x08001015; *q++ = 8; *q++ = n ? 1 : gInA; *q++ = n < all - 1 ? 1 : gOutB; }
+    for (n = 0; n < all; n++) { *q++ = g->iid + n; *q++ = 1; *q++ = 0x08001015; *q++ = 8; *q++ = n ? 1 : gInA; *q++ = n < all - 1 ? 1 : gOutB; }
     while ((q - b) & 1) q++;
     Param(p, IID_APM, 0x08001003, (ULONG)(q - p - 4) * 4);
     // connections: out port 1 -> in port 2
     if (all > 1) {
         p = q; q += 4; *q++ = all - 1;
-        for (n = 0; n < all - 1; n++) { *q++ = M_SHM + n; *q++ = 1; *q++ = M_SHM + n + 1; *q++ = 2; }
+        for (n = 0; n < all - 1; n++) { *q++ = g->iid + n; *q++ = 1; *q++ = g->iid + n + 1; *q++ = 2; }
         while ((q - b) & 1) q++;
         Param(p, IID_APM, 0x08001004, (ULONG)(q - p - 4) * 4);
     }
@@ -301,13 +317,19 @@ static ULONG GraphOpen(void)
     gCmd[9] = n; gCmd[0] = (6 << 4) | ((40 + n) << 8);
     return Cmd("open graph");
 }
-static ULONG GraphOp(ULONG op, const char *what)                // 1 prepare, 2 start, 3 stop, 4 close, 5 flush
+static ULONG GraphOpen(void)
+{
+    GRAPH g = { SG, CONT_A, CONT_B, M_SHM, gNA, gNB, gCapA, gCapB, gPosA, gPosB, 2, 1, { gMod[0], gMod[1], gMod[2], gMod[3] } };
+    return GraphOpenG(&g);
+}
+static ULONG GraphOpS(ULONG sg, ULONG op, const char *what)                // 1 prepare, 2 start, 3 stop, 4 close, 5 flush
 {
     ULONG *q = PktStart(gCmd, IID_APM, 0x01001000 + op, 24, TRUE);
     q = Param(q, IID_APM, 0x08001005, 8);
-    q[0] = 1; q[1] = SG;
+    q[0] = 1; q[1] = sg;
     return Cmd(what);
 }
+static ULONG GraphOp(ULONG op, const char *what) { return GraphOpS(SG, op, what); }
 static ULONG SetPcm(ULONG iid, ULONG bits, ULONG inter)
 {
     ULONG *q = PktStart(gCmd, IID_APM, 0x01001006, 48, TRUE);
@@ -341,22 +363,24 @@ static ULONG GraphFormats(ULONG inBits)
     return Cmd("i2s format");
 }
 static ULONG gMapH;                                             // the ADSP's handle for our buffer
-static ULONG ShmMap(ULONGLONG pa, ULONG size)
+static ULONG ShmMapH(ULONG *h, ULONGLONG pa, ULONG size)
 {
     ULONG *q = PktStart(gCmd, IID_APM, 0x0100100C, 20, FALSE), st;
     q[0] = 3 | (1 << 16); q[1] = 0;
     q[2] = (ULONG)pa; q[3] = (SID_A & 0xF) | (ULONG)(pa >> 32); q[4] = (size + 0xFFF) & ~0xFFFu;
     st = Cmd("map memory");
-    if (!st && gRspOp == 0x02001001) gMapH = gRspBuf[0]; else if (!st) st = 0xFFFF0004;
+    if (!st && gRspOp == 0x02001001) *h = gRspBuf[0]; else if (!st) st = 0xFFFF0004;
     return st;
 }
-static ULONG ShmUnmap(void)
+static ULONG ShmMap(ULONGLONG pa, ULONG size) { return ShmMapH(&gMapH, pa, size); }
+static ULONG ShmUnmapH(ULONG *h)
 {
     ULONG *q = PktStart(gCmd, IID_APM, 0x0100100D, 4, FALSE), st;
-    q[0] = gMapH; gMapH = 0;
+    q[0] = *h; *h = 0;
     st = Cmd("unmap memory");
     return st;
 }
+static ULONG ShmUnmap(void) { return ShmUnmapH(&gMapH); }
 static BOOLEAN ShmPlay(ULONGLONG pa, ULONG size, ULONG token)   // queue one piece; any IRQL <= DISPATCH
 {
     ULONG k[17];

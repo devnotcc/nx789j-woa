@@ -1,10 +1,10 @@
-; nxaudio.inf: sound for the NX789J speakers, root-enumerated
+; nxaudio.inf: sound for the NX789J speakers and microphone, root-enumerated
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = MEDIA
 ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
-DriverVer   = 12/27/2026,0.2.0.38256
+DriverVer   = 12/27/2026,0.3.1.42926
 CatalogFile = nxaudio.cat
 PnpLockdown = 1
 
@@ -42,6 +42,23 @@ AddInterface = %KSCATEGORY_RENDER%, "Wave", NxAudio.Wave
 AddInterface = %KSCATEGORY_REALTIME%, "Wave", NxAudio.Wave
 AddInterface = %KSCATEGORY_AUDIO%, "Topology", NxAudio.Topo
 AddInterface = %KSCATEGORY_TOPOLOGY%, "Topology", NxAudio.Topo
+AddInterface = %KSCATEGORY_AUDIO%, "MicWave", NxAudio.MicWave
+AddInterface = %KSCATEGORY_CAPTURE%, "MicWave", NxAudio.MicWave
+AddInterface = %KSCATEGORY_REALTIME%, "MicWave", NxAudio.MicWave
+AddInterface = %KSCATEGORY_AUDIO%, "MicTopology", NxAudio.MicTopo
+AddInterface = %KSCATEGORY_TOPOLOGY%, "MicTopology", NxAudio.MicTopo
+
+[NxAudio.MicWave]
+AddReg = NxAudio.MicWave.AddReg
+[NxAudio.MicWave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%MicWave%
+
+[NxAudio.MicTopo]
+AddReg = NxAudio.MicTopo.AddReg
+[NxAudio.MicTopo.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%MicTopo%
 
 [NxAudio.Wave]
 AddReg = NxAudio.Wave.AddReg
@@ -82,9 +99,12 @@ Mfg  = "NX789J"
 Desc = "NX789J Audio"
 Wave = "NX789J Audio Wave"
 Topo = "NX789J Audio Topology"
+MicWave = "NX789J Audio Microphone Wave"
+MicTopo = "NX789J Audio Microphone Topology"
 Disk = "nxaudio"
 Proxy.CLSID          = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO     = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_RENDER    = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE   = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 KSCATEGORY_REALTIME  = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
 KSCATEGORY_TOPOLOGY  = "{DDA54A40-1E4C-11D1-A050-405705C10000}"

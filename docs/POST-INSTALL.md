@@ -189,7 +189,7 @@ New, and so far only run on the development phone. Do steps 1 and 8 first, so th
 If the picture does not come, wait. After two failed starts the driver turns itself off and Windows uses its basic one. To remove
 everything: `graphics_install.ps1 -Remove`.
 
-## 10. Speakers
+## 10. Speakers and microphone
 
 Needs `nxbatt` 0.5.1 or newer (step 4), because the sound goes through its link to the ADSP.
 
@@ -204,6 +204,9 @@ Needs `nxbatt` 0.5.1 or newer (step 4), because the sound goes through its link 
 
 The sound is corrected separately for the earpiece (left) and the bottom speaker (right). To compare with the plain sound, set the
 DWORD `Tone` to 0 under `HKLM\SYSTEM\CurrentControlSet\Services\nxaudio\Parameters`; it counts from the next sound after 8 s of silence.
+
+The microphone comes with the same driver: "Microphone (NX789J Audio)". If a program hears nothing, check Settings > Privacy & security >
+Microphone. Its limits and settings: [KNOWN-ISSUES](KNOWN-ISSUES.md).
 
 ## Checking it worked
 

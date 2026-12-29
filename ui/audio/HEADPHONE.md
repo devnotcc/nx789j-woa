@@ -21,3 +21,5 @@ The speakers hang on I2S. The jack is a different path: ADSP → codec DMA → R
 5. Jack detection through the TX part of the codec, then a second endpoint in nxaudio that takes over when something is plugged in.
 
 Until then: Bluetooth headphones, USB headphones or a USB-C to 3.5 mm adapter with its own sound chip.
+
+**2026-12-30:** the shared part (codec power, reset, SoundWire, codec registers) works for the microphone now, see MICROPHONE.md and nxaudio/mic.inc. Still to do: RX macro + its own SoundWire master, codec headphone path, jack detection.

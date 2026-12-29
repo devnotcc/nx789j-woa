@@ -92,6 +92,11 @@ automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with PO
 **Speakers: possible tiny gaps.** In 13 minutes of video, 17 of 78,719 pieces of sound (10 ms each) were refilled late (nxaudio 0.1.1).
 Nobody has reported hearing it. The count is written to `C:\Windows\Temp\nxaudio.log` when the sound stops.
 
+**Microphone: new, few tests (nxaudio 0.3.1).** One built-in microphone, no noise reduction, no echo cancelling: in a call on the speaker the
+other side may hear itself. Not tested: recording after standby, long recordings, calls. Too quiet or too loud: set `MicVol` (DWORD, dB, 24 is the
+default, 30 the most) under `HKLM\SYSTEM\CurrentControlSet\Services\nxaudio\Parameters`; it counts from the next recording. `Mic` = 0 and a
+restart take the microphone away. While something records, the driver switches on two supplies of the codec (1.2 V and 3.296 V, as Android does).
+
 ## Fixed (for reference)
 
 **Storage stopped answering when the phone was hot (fixed 2026-12-30).** Windows' storage driver asks for the training of the fast link only at

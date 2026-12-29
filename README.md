@@ -5,8 +5,8 @@ with Android. UEFI is chainloaded from the boot partition by the stock ABL (like
 bootloader and every anti-rollback-bearing image stay untouched.
 
 > **Project status: active (2026-12-30).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
-> 144 Hz with Direct3D, Vulkan and OpenGL, and the speakers play. Touch, keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio
-> and USB work too. Sleep and waking with the power button work. Counter-Strike: Global Offensive and Counter-Strike 2 are the games tested so far. Still missing: the headphone jack, microphones, cameras, sensors and the modem.
+> 144 Hz with Direct3D, Vulkan and OpenGL, the speakers play and a microphone records. Touch, keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio
+> and USB work too. Sleep and waking with the power button work. Counter-Strike: Global Offensive and Counter-Strike 2 are the games tested so far. Still missing: the headphone jack, cameras, sensors and the modem.
 >
 > **Warning.** This is research code for one specific phone. It talks to PMIC rails, PCIe PHYs, the SMMU and boot
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
@@ -46,7 +46,8 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
 | Sleep / Modern Standby | works since 12-27: power button off and on; hours of standby and battery drain not measured |
 | Speakers | `ui/audio/nxaudio`: sound through the ADSP and both AW882xx amplifiers, tuned separately for the earpiece and the bottom speaker, with a volume limit. New, tested on one phone only |
-| Headphone jack, microphones, sensors, camera, modem | not working |
+| Microphone | also `ui/audio/nxaudio`: one built-in microphone through the WCD939x codec, SoundWire and the ADSP. No noise reduction or echo cancelling yet. How it works: `ui/audio/MICROPHONE.md` |
+| Headphone jack, sensors, camera, modem | not working |
 
 `PLAN.md` is the full, dated engineering log (hard rules, findings, every hardware test and its result).
 
@@ -63,7 +64,7 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | `wifi/drv/` | `nxpeach` KMDF driver for the Wi-Fi chip, the UEFI side of its interrupt/DMA setup (`PeachV2m.h`, `PeachSmmu.h`, `stage_*.py`, `build_*.sh`), test runbook `TEST.md`, design notes and the task briefs |
 | `adsp/nxbatt/` | `nxbatt` WDM battery miniport: SMEM partition parsing + item allocation (TCSR mutex), GLINK over SMEM FIFOs with IPCC doorbell (polled), battmgr property queries, battery class |
 | `gpu/`, `drivers/nxgpu/`, `drivers/nxdisp/` | graphics: overview and licences in `gpu/README.md`; `gpu/RESEARCH.md` is the old plan, kept for reference |
-| `ui/audio/` | speaker driver `nxaudio` and its hardware test `nxsnd` |
+| `ui/audio/` | speaker and microphone driver `nxaudio` and its hardware tests `nxsnd` and `nxmic` |
 | `re/` | small reverse-engineering helpers |
 | `ui/` | newer Windows drivers: `touch/nxtouch`, `keys/nxkeys`, `bt/nxbt`, `usbc` (nxucsi, nxucm), `wifi/nxwifi` (WiFiCx front end for the native Wi-Fi UI) + `wifi/nxpeach`, `power/nxbatt`, `power/nxclk`; each with design notes / test runbooks |
 | `tools/nxlink/` | USB cable link: `phone/nxlink.cs` (service on the phone), `pc/nxlinkpc.cs` (PC side, port forwarder + watchdog) |
