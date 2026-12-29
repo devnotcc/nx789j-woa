@@ -4,7 +4,7 @@ Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia Re
 with Android. UEFI is chainloaded from the boot partition by the stock ABL (like a Linux kernel); XBL, the primary
 bootloader and every anti-rollback-bearing image stay untouched.
 
-> **Project status: active (2026-12-29).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
+> **Project status: active (2026-12-30).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
 > 144 Hz with Direct3D, Vulkan and OpenGL, and the speakers play. Touch, keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio
 > and USB work too. Sleep and waking with the power button work. Counter-Strike: Global Offensive and Counter-Strike 2 are the games tested so far. Still missing: the headphone jack, microphones, cameras, sensors and the modem.
 >
@@ -25,7 +25,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | [install/edl/](install/edl/) | The Firehose XMLs used for the carve / restore (sector numbers are for a 256 GB unit) |
 | [Releases](https://github.com/devnotcc/nx789j-woa/releases) | Prebuilt, test-signed driver packages, the `UsbHost.efi` boot app, the `nxlinkpc` PC tool |
 
-## Status (2026-12-29)
+## Status (2026-12-30)
 
 Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 
@@ -68,6 +68,7 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | `ui/` | newer Windows drivers: `touch/nxtouch`, `keys/nxkeys`, `bt/nxbt`, `usbc` (nxucsi, nxucm), `wifi/nxwifi` (WiFiCx front end for the native Wi-Fi UI) + `wifi/nxpeach`, `power/nxbatt`, `power/nxclk`; each with design notes / test runbooks |
 | `tools/nxlink/` | USB cable link: `phone/nxlink.cs` (service on the phone), `pc/nxlinkpc.cs` (PC side, port forwarder + watchdog) |
 | `drivers/nxwdt/`, `drivers/nxtemp/` | crash/hang recovery (PSCI reset after the dump, Gunyah virtual watchdog); temperatures + fan |
+| `drivers/nxufs/` | trains the storage link, which Windows leaves out at this phone's speed (storage hung when hot) |
 | `ui/wifi5g/` | 5 GHz investigation (six experiment rounds, all negative so far). `ui/wifi5g/nxpeach` is the **current nxpeach source (0.22.3.1)**; leave all `W5*` switches at 0 |
 | `ui/wifips/` | Wi-Fi station power-save parameter experiment (nxpeach 0.22.0.0 branch, not deployed) |
 | `ui/usbreset/` | analysis of the USB link drops and `nxusbq`, an experimental DWC3 filter (built, not installed or tested) |

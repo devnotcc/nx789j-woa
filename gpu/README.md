@@ -25,6 +25,11 @@ In WSL, with llvm-mingw: `build_turnip.sh`, `build_gl.sh`, `build_dxvk.sh`, `bui
 drivers with `drivers/build.sh` and `drivers/nxdisp/build.sh`. The scripts have the paths of the development PC in them.
 Each patch in `gpu/patches` names the exact upstream commit it belongs to.
 
+## Measuring
+
+`gpu/prof`: `nxprof.c` shows what each thread of a game costs (Windows' own event tracing), `vkmem.c` how fast a program can write and read each
+kind of graphics memory, `regs.c` how much of a program's memory is uncached, `x86samp.c` where a translated 32-bit thread spends its time.
+
 ## Licences (they differ per folder)
 
 | Path | Licence |

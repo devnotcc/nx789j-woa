@@ -128,13 +128,16 @@ C:\nx\tools\win\phone\btinst.ps1 -Mode 1
 ```
 Bluetooth then appears in Settings. A2DP headphones work. Hands-free does not.
 
-## 7. CPU scaling and fan
+## 7. Storage link, CPU scaling and fan
 
 ```powershell
+C:\nx\tools\win\phone\nxufs_install.ps1
 Copy-Item C:\nx\services\nxclk.sys, C:\nx\services\nxtemp.sys C:\Windows\System32\drivers\
 sc.exe create nxclk type= kernel start= auto binPath= System32\drivers\nxclk.sys
 sc.exe create nxtemp type= kernel start= auto binPath= System32\drivers\nxtemp.sys
 ```
+`nxufs` sets up the fast storage link; without it the storage can stop answering when the phone is hot. It should report `link state 1`.
+`nxtemp` also gives the graphics driver the battery temperature, so graphics needs it.
 `nxclk` follows the Windows power mode (best power efficiency / balanced / best performance). `Eco=1` under its
 Parameters key adds a 90 °C step limiter. By default, thermal limiting is left to Qualcomm's firmware.
 
@@ -162,7 +165,8 @@ New, and so far only run on the development phone. Do steps 1 and 8 first, so th
    ```powershell
    C:\nx\tools\win\phone\graphics_install.ps1
    ```
-   It locks the interrupt routing, installs `nxgpu`, Vulkan and `nxdisp`, and limits the GPU to 900 MHz. `-FullSpeed` allows
+   Games make the phone hot, see [KNOWN-ISSUES](KNOWN-ISSUES.md). A cooler is a good idea.
+   The script locks the interrupt routing, installs `nxufs`, `nxgpu`, Vulkan and `nxdisp`, and limits the GPU to 900 MHz. `-FullSpeed` allows
    1200 MHz. Use that only on a 10S Pro; the 10 Pro is made for 1100 MHz (set `MaxSpeed` to 14 under `Services\nxgpu` by hand).
 3. Restart. You should get the normal desktop, "Adreno 830 (NX789J)" in Device Manager and a GPU page in Task Manager.
 4. Direct3D 9, 10 and 11 games need nothing. For a Direct3D 8 or 12 game, drag its .exe onto the desktop shortcut "Direct3D for a

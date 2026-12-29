@@ -186,10 +186,9 @@ static void PanelWake(void) { if (gPanOff) { PanelPower(TRUE); PanelBright(gBrig
 // Every 2 s: a hot battery takes away the top of the range, in steps too small to notice. The slider in Windows stays where it is.
 static ULONG BlLimit(ULONG t)                                   // battery in 0.1 C -> panel value
 {
-    if (t < 420) return 4094;
-    if (t < 450) return 4094 - (t - 420) * 68;                  // 45 C: 2054, the end of Android's ordinary slider
-    if (t < 480) return 2054 - (t - 450) * 34;                  // 48 C: 1034
-    return 1034;
+    if (t < 600) return 4094;                                   // emergency only, together with the graphics chip's
+    if (t < 630) return 4094 - (t - 600) * 68;                  // 63 C: 2054, the end of Android's ordinary slider
+    return 2054;
 }
 static void BlHeat(void)
 {

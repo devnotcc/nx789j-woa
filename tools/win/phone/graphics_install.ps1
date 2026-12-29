@@ -11,12 +11,15 @@ if ($Remove) {
   'removed: Windows uses its basic display driver from the next start'; return
 }
 if (!(Get-Service nxwdt -ErrorAction SilentlyContinue)) { throw 'Install nxwdt first (POST-INSTALL step 1): without it a hang needs a forced restart.' }
+if (!(Get-Service nxtemp -ErrorAction SilentlyContinue)) { throw 'Install nxtemp first (POST-INSTALL step 7): without it nothing slows the GPU down when the battery is hot.' }
 foreach ($f in @(@('gen80000_gmu.bin', 88896), @('gen80000_sqe.fw', 0), @('gen80000_aqe.fw', 0), @('gen80000_zap.mbn', 0))) {
   $p = "$fw\$($f[0])"; if (!(Test-Path $p)) { throw "$p is missing. Copy it from your phone's Android: /vendor/firmware/$($f[0])" }
   if ($f[1] -and (Get-Item $p).Length -ne $f[1]) { throw "$p has a size this driver does not know (other stock version). Stop here and open an issue." }
 }
 # Windows must not move interrupts between cores: the hypervisor loses them or crashes over it
 & "$Pkg\lockirq.ps1"
+# Storage link: must be set up before games may heat the phone
+& "$PSScriptRoot\nxufs_install.ps1" -From $Pkg
 # GPU driver. It checks the firmware files itself and refuses unknown ones.
 if ((Get-Service nxgpu -ErrorAction SilentlyContinue).Status -eq 'Running') { Move-Item "$drv\nxgpu.sys" "$drv\nxgpu.$(Get-Date -Format HHmmss).old" }
 Copy-Item "$Pkg\nxgpu.sys" "$drv\nxgpu.sys" -Force

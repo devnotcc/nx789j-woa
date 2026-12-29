@@ -16,12 +16,12 @@ certutil -addstore TrustedPublisher "$St\setup\NX789J-Test.cer" | Out-Null; L "c
 $svc = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 function Dw($path, $vals) { New-Item $path -Force | Out-Null; foreach ($n in $vals.Keys) { New-ItemProperty $path -Name $n -Value ([int]$vals[$n]) -PropertyType DWord -Force | Out-Null } }
 Dw 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' @{ AutoReboot = 1; CrashDumpEnabled = 3; DisplayParameters = 1 }
-foreach ($s in @(@('nxwdt', 'system', 'NX789J crash recovery'), @('nxclk', 'auto', 'NX789J CPU DVFS'), @('nxtemp', 'auto', 'NX789J temperatures + fan'))) {
+foreach ($s in @(@('nxwdt', 'system', 'NX789J crash recovery'), @('nxclk', 'auto', 'NX789J CPU DVFS'), @('nxtemp', 'auto', 'NX789J temperatures + fan'), @('nxufs', 'auto', 'NX789J storage link'))) {
   if (!(Get-Service $s[0] -ErrorAction SilentlyContinue)) { sc.exe create $s[0] type= kernel start= $s[1] binPath= "System32\drivers\$($s[0]).sys" DisplayName= $s[2] | Out-Null }
   L "service $($s[0]): $LASTEXITCODE"
 }
 Dw "$svc\nxwdt\Parameters" @{ Reset = 1; ResetDelayMs = 3000; Wdt = 1; BiteMs = 60000 }
-foreach ($s in 'nxwdt', 'nxclk', 'nxtemp') { sc.exe start $s | Out-Null }
+foreach ($s in 'nxwdt', 'nxclk', 'nxtemp', 'nxufs') { sc.exe start $s | Out-Null }
 Dw "$svc\nxtouch\Parameters" @{ Arm = 2 }      # persistent, Arm2FailCount failsafe disarms after 2 failed boots
 Dw "$svc\nxbatt\Parameters" @{ Arm = 2 }
 Dw "$svc\nxwifi\Parameters" @{ Arm = 2 }

@@ -178,6 +178,25 @@ nx_tally(const char *name, int64_t bytes)
    fclose(f);
 }
 
+/* Memory of our own that the CPU fills: cached, if asked for. What only the chip uses stays as it is. */
+bool nx_live_read(char *b, unsigned n);   /* tu_device.cc */
+static bool
+nx_cached_own(struct tu_device *dev, const char *name)
+{
+   static int on = -1;
+   if (on < 0) {
+      char b[256]; const char *c = nx_live_read(b, sizeof(b)) ? strstr(b, "cs:") : NULL;      /* tests */
+      on = c ? c[3] == '1' : sizeof(void *) == 4;
+   }
+   if (!on || !dev->physical_device->has_cached_coherent_memory || !name || nx_kind(name) != name)
+      return false;
+   static const char *const chip[] = { "pvtmem", "scratch", "vis_stream", "visibility stream", "tess", "lrz", "dynamic rendering" };
+   for (unsigned i = 0; i < ARRAY_SIZE(chip); i++)
+      if (strstr(name, chip[i]))
+         return false;
+   return true;
+}
+
 static VkResult
 nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo **out_bo, uint64_t size, uint64_t client_iova,
               VkMemoryPropertyFlags mem_property, enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy_vma, const char *name)
@@ -188,7 +207,7 @@ nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo *
       return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
    uint64_t import = nx_next_name;
    nx_next_name = 0;
-   uint32_t req[2] = { (uint32_t)size, (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1u : 0u };
+   uint32_t req[2] = { (uint32_t)size, (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) || nx_cached_own(dev, name) ? 1u : 0u };
    if (sizeof(void *) == 4)
       req[1] |= 2;      /* 32-bit programs run out of addresses: only what is looked at gets some (older drivers map anyway) */
    uint64_t r[2] = {};

@@ -2631,10 +2631,22 @@ index 0000000..dd894a1
 +  vk_icdGetPhysicalDeviceProcAddr
 +  vk_icdNegotiateLoaderICDInterfaceVersion
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index d748039..971bcc0 100644
+index d748039..121f4df 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -422,6 +422,8 @@ tu_autotune::get_cs_for_fence(uint32_t fence)
+@@ -100,7 +100,11 @@ enum class tu_autotune::algorithm : uint8_t {
+    PREFER_SYSMEM = 3, /* Always use SYSMEM unless we have strong evidence that GMEM is better. */
+    PREFER_GMEM = 4,   /* Always use GMEM unless we have strong evidence that SYSMEM is better. */
+ 
++#if DETECT_OS_WINDOWS
++   DEFAULT = PROFILED, /* NX789J: times both ways and keeps the faster one, +4..7 % in CS2 over the estimate */
++#else
+    DEFAULT = BANDWIDTH, /* Default algorithm, used if no other is specified. */
++#endif
+ };
+ 
+ /* Modifier flags, these modify the behavior of the autotuner in a user-defined way. */
+@@ -422,6 +426,8 @@ tu_autotune::get_cs_for_fence(uint32_t fence)
  struct PACKED tu_autotune::rp_gpu_data {
     /* HW requires the sample start/stop locations to be 128b aligned. */
     alignas(16) uint64_t samples_start;
@@ -2643,7 +2655,7 @@ index d748039..971bcc0 100644
     alignas(16) uint64_t samples_end;
     uint64_t ts_start;
     uint64_t ts_end;
-@@ -511,6 +513,7 @@ struct tu_autotune::rp_entry {
+@@ -511,6 +517,7 @@ struct tu_autotune::rp_entry {
  
     static_assert(alignof(rp_gpu_data) == 16);
     static_assert(offsetof(rp_gpu_data, samples_start) == 0);
@@ -2651,7 +2663,7 @@ index d748039..971bcc0 100644
     static_assert(offsetof(rp_gpu_data, samples_end) == 16);
     static_assert(sizeof(rp_gpu_data) % alignof(tile_gpu_data) == 0);
  
-@@ -573,10 +576,21 @@ struct tu_autotune::rp_entry {
+@@ -573,10 +580,21 @@ struct tu_autotune::rp_entry {
  
     /** Samples-Passed Metric **/
  
@@ -2673,7 +2685,7 @@ index d748039..971bcc0 100644
        return gpu.samples_end - gpu.samples_start;
     }
  
-@@ -633,6 +647,14 @@ struct tu_autotune::rp_entry {
+@@ -633,6 +651,14 @@ struct tu_autotune::rp_entry {
        }
     }
  
@@ -2688,7 +2700,7 @@ index d748039..971bcc0 100644
     /** RP/Tile Timestamp Metric **/
  
     uint64_t get_rp_duration()
-@@ -670,8 +692,12 @@ struct tu_autotune::rp_entry {
+@@ -670,8 +696,12 @@ struct tu_autotune::rp_entry {
     {
        assert(map && bo.iova);
        uint64_t bo_iova = bo.iova;
@@ -2703,7 +2715,7 @@ index d748039..971bcc0 100644
  
        if (config.test(metric_flag::TS))
           emit_metric_timestamp(cs, bo_iova + offsetof(rp_gpu_data, ts_start));
-@@ -681,7 +707,7 @@ struct tu_autotune::rp_entry {
+@@ -681,7 +711,7 @@ struct tu_autotune::rp_entry {
     {
        assert(map && bo.iova);
        uint64_t bo_iova = bo.iova;
@@ -2712,7 +2724,7 @@ index d748039..971bcc0 100644
           emit_metric_samples_end(cmd, cs, bo_iova + offsetof(rp_gpu_data, samples_start),
                                   bo_iova + offsetof(rp_gpu_data, samples_end));
  
-@@ -694,6 +720,9 @@ struct tu_autotune::rp_entry {
+@@ -694,6 +724,9 @@ struct tu_autotune::rp_entry {
        assert(map && bo.iova);
        assert(!sysmem);
        assert(tile_index < tile_count);
@@ -2722,7 +2734,7 @@ index d748039..971bcc0 100644
        if (config.test(metric_flag::TS_TILE))
           emit_metric_timestamp(cs, bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, ts_start));
     }
-@@ -703,6 +732,10 @@ struct tu_autotune::rp_entry {
+@@ -703,6 +736,10 @@ struct tu_autotune::rp_entry {
        assert(map && bo.iova);
        assert(!sysmem);
        assert(tile_index < tile_count);
@@ -2733,7 +2745,7 @@ index d748039..971bcc0 100644
        if (config.test(metric_flag::TS_TILE))
           emit_metric_timestamp(cs, bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, ts_end));
     }
-@@ -1777,6 +1810,22 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1777,6 +1814,22 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
     if (pass->has_fdm)
        return render_mode::GMEM;
  
@@ -2756,6 +2768,39 @@ index d748039..971bcc0 100644
     /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
      * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
      * can cause significant performance issues.
+@@ -2215,3 +2268,20 @@ tu_autotune::emit_preempt_latency_tracking_rp_hash(struct tu_cmd_buffer *cmd)
+ 
+    return rp_key;
+ }
++
++void
++tu_autotune::nx_live(const char *s)
++{
++   static const struct { const char *n; algorithm a; } t[] = {
++      { "algo:bandwidth", algorithm::BANDWIDTH }, { "algo:profiled_imm", algorithm::PROFILED_IMM }, { "algo:profiled", algorithm::PROFILED },
++      { "algo:prefer_sysmem", algorithm::PREFER_SYSMEM }, { "algo:prefer_gmem", algorithm::PREFER_GMEM },
++   };
++   const char *f = strstr(s, "flags:");
++   uint8_t m = f ? (uint8_t) atoi(f + 6) & ((uint8_t) mod_flag::BIG_GMEM | (uint8_t) mod_flag::TUNE_SMALL) : 0;
++   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
++      if (!strstr(s, t[i].n)) continue;
++      config_t want(t[i].a, m), was;
++      do was = active_config.load(); while (!active_config.compare_and_store(was, want));
++      return;
++   }
++}
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index 8bf231e..2a8b77d 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -264,6 +264,7 @@ struct tu_autotune {
+    tu_autotune(struct tu_device *device, VkResult &result);
+ 
+    ~tu_autotune();
++   void nx_live(const char *s);
+ 
+    /* Opaque pointer to internal structure with RP context that needs to be preserved across begin/end calls. */
+    using rp_ctx_t = rp_entry *;
 diff --git a/src/freedreno/vulkan/tu_builtin_cache.cc b/src/freedreno/vulkan/tu_builtin_cache.cc
 new file mode 100644
 index 0000000..1251f35
@@ -5373,7 +5418,7 @@ index 6a6a1ff..04cf9cc 100644
        desc[2] = pkt_field_set(A6XX_TEX_MEMOBJ_2_PITCH, desc[2], tex_line_offset);
     }
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index 82efb07..5fa63b6 100644
+index 82efb07..960b3e0 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
 @@ -34,6 +34,7 @@
@@ -5384,7 +5429,66 @@ index 82efb07..5fa63b6 100644
  #include "tu_cmd_buffer.h"
  #include "tu_cs.h"
  #include "tu_descriptor_set.h"
-@@ -146,6 +147,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
+@@ -56,6 +57,46 @@
+ 
+ uint64_t os_page_size = 4096;
+ 
++#if DETECT_OS_WINDOWS
++#include <windows.h>
++#undef near
++#undef far
++bool nx_live_read(char *b, unsigned n);
++bool nx_live_read(char *b, unsigned n)
++{
++   HANDLE f = CreateFileA("C:\\ProgramData\\nxd3d\\nxvk.live", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
++   DWORD g = 0;
++   if (f == INVALID_HANDLE_VALUE) return false;
++   if (!ReadFile(f, b, n - 1, &g, NULL)) g = 0;
++   CloseHandle(f); b[g] = 0;
++   return g != 0;
++}
++extern "C" uint64_t nx_live_debug(const char *s);
++static SRWLOCK nx_live_lock = SRWLOCK_INIT;
++static struct tu_device *nx_live_dev;      /* the youngest device alive */
++static void nx_live_set(struct tu_device *dev, bool on)
++{
++   AcquireSRWLockExclusive(&nx_live_lock);
++   if (on) nx_live_dev = dev; else if (nx_live_dev == dev) nx_live_dev = NULL;
++   ReleaseSRWLockExclusive(&nx_live_lock);
++}
++static DWORD WINAPI nx_live_thread(void *p)
++{
++   char b[256];
++   for (;; ReleaseSRWLockExclusive(&nx_live_lock), Sleep(300)) {
++      AcquireSRWLockExclusive(&nx_live_lock);
++      struct tu_device *dev = nx_live_dev;
++      if (!dev || !nx_live_read(b, sizeof(b))) continue;
++      nx_live_debug(b);
++      const char *c = strstr(b, "cb:"); if (c) dev->instance->drirc.perf.allow_concurrent_binning = c[3] == '1';
++      dev->autotune->nx_live(b);
++   }
++   return 0;
++}
++#else
++bool nx_live_read(char *b, unsigned n);
++bool nx_live_read(char *b, unsigned n) { return false; }
++#endif
+ static bool
+ tu_device_get_build_id(blake3_hasher *ctx)
+ {
+@@ -70,6 +111,11 @@ tu_device_get_build_id(blake3_hasher *ctx)
+       return true;
+    }
+ #else
++   char live[256], *id;
++   if (nx_live_read(live, sizeof(live)) && (id = strstr(live, "id:"))) {   /* tests: keep the shader cache over builds that don't change the compiler */
++      _mesa_blake3_update(ctx, id, strcspn(id, " \r\n"));
++      return true;
++   }
+    return disk_cache_get_function_identifier((void *) tu_device_get_build_id, ctx);
+ #endif
+ }
+@@ -146,6 +192,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
  #ifdef VK_USE_PLATFORM_XCB_KHR
     .KHR_xcb_surface                     = true,
  #endif
@@ -5394,7 +5498,7 @@ index 82efb07..5fa63b6 100644
  #ifdef VK_USE_PLATFORM_XLIB_KHR
     .KHR_xlib_surface                    = true,
  #endif
-@@ -327,6 +331,7 @@ get_device_extensions(const struct tu_physical_device *device,
+@@ -327,6 +376,7 @@ get_device_extensions(const struct tu_physical_device *device,
        .EXT_extended_dynamic_state2 = true,
        .EXT_extended_dynamic_state3 = true,
        .EXT_external_memory_dma_buf = true,
@@ -5402,7 +5506,7 @@ index 82efb07..5fa63b6 100644
        .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
        .EXT_fragment_density_map = true,
        .EXT_fragment_density_map_offset = true,
-@@ -1163,6 +1168,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
+@@ -1163,6 +1213,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
           : pdevice->info->props.max_storage_buffer_range_bytes;
     props->maxPushConstantsSize = MAX_PUSH_CONSTANTS_SIZE;
     props->maxMemoryAllocationCount = UINT32_MAX;
@@ -5411,7 +5515,7 @@ index 82efb07..5fa63b6 100644
     props->maxSamplerAllocationCount = 64 * 1024;
     props->bufferImageGranularity = 64;          /* A cache line */
     props->sparseAddressSpaceSize = pdevice->va_size;
-@@ -1889,7 +1896,8 @@ tu_physical_device_finish(struct tu_physical_device *device)
+@@ -1889,7 +1941,8 @@ tu_physical_device_finish(struct tu_physical_device *device)
     tu_wsi_finish(device);
  #endif
  
@@ -5421,7 +5525,7 @@ index 82efb07..5fa63b6 100644
     if (device->master_fd != -1)
        close(device->master_fd);
  
-@@ -3018,12 +3026,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3018,12 +3071,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
     }
  
     tu_bo_suballocator_init(&device->event_suballoc, device,
@@ -5436,7 +5540,7 @@ index 82efb07..5fa63b6 100644
        (enum tu_bo_alloc_flags)(TU_BO_ALLOC_INTERNAL_RESOURCE |
                                 TU_BO_ALLOC_ALLOW_DUMP),
        "vis_stream_suballoc");
-@@ -3046,6 +3054,11 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3046,6 +3099,11 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
  
     global = (struct tu6_global *)device->global_bo->map;
     device->global_bo_map = global;
@@ -5448,7 +5552,20 @@ index 82efb07..5fa63b6 100644
     tu_init_clear_blit_shaders(device);
  
     if (device->vk.enabled_features.accelerationStructure &&
-@@ -3161,6 +3174,9 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3140,6 +3198,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    if (autotune_disable_preempt_optimize)
+       device->autotune->disable_preempt_optimize();
++#if DETECT_OS_WINDOWS
++   {
++      static LONG once; char b[256];
++      if (nx_live_read(b, sizeof(b))) { nx_live_set(device, true); if (!InterlockedExchange(&once, 1)) CloseHandle(CreateThread(NULL, 0, nx_live_thread, NULL, 0, NULL)); }
++   }   /* tests only: never ends */
++#endif
+ 
+    result = tu_init_bin_preamble(device);
+    if (result != VK_SUCCESS)
+@@ -3161,6 +3225,9 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr init");
        goto fail_timeline_cond;
     }
@@ -5458,7 +5575,7 @@ index 82efb07..5fa63b6 100644
     if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3168,6 +3184,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3168,6 +3235,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr clock setup");
        goto fail_timeline_cond;
     }
@@ -5466,7 +5583,17 @@ index 82efb07..5fa63b6 100644
     if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3485,6 +3502,17 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+@@ -3290,6 +3358,9 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ 
+    if (!device)
+       return;
++#if DETECT_OS_WINDOWS
++   nx_live_set(device, false);
++#endif
+ 
+    tu_memory_trace_finish(device);
+ 
+@@ -3485,6 +3556,17 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
     return tu_GetInstanceProcAddr(instance, pName);
  }
  
@@ -5484,7 +5611,7 @@ index 82efb07..5fa63b6 100644
  static VkResult
  tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
  {
-@@ -3530,6 +3558,25 @@ _tu_init_memory(struct tu_device *device,
+@@ -3530,6 +3612,25 @@ _tu_init_memory(struct tu_device *device,
     return result;
  }
  
@@ -5510,7 +5637,7 @@ index 82efb07..5fa63b6 100644
  static VkResult
  tu_create_memory(struct tu_device *device,
                   struct tu_device_memory **mem_out,
-@@ -3538,6 +3585,11 @@ tu_create_memory(struct tu_device *device,
+@@ -3538,6 +3639,11 @@ tu_create_memory(struct tu_device *device,
                   VkDeviceSize size,
                   const char *name)
  {
@@ -5522,7 +5649,7 @@ index 82efb07..5fa63b6 100644
     struct tu_device_memory *mem =
        (struct tu_device_memory *) vk_object_zalloc(
           &device->vk, NULL, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY);
-@@ -3549,8 +3601,8 @@ tu_create_memory(struct tu_device *device,
+@@ -3549,8 +3655,8 @@ tu_create_memory(struct tu_device *device,
     mem->size = size;
     mem->refcnt = 1;
  
@@ -5533,7 +5660,7 @@ index 82efb07..5fa63b6 100644
  
     if (result != VK_SUCCESS) {
        vk_object_free(&device->vk, NULL, mem);
-@@ -3650,11 +3702,17 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3650,11 +3756,17 @@ tu_AllocateMemory(VkDevice _device,
     VkResult result;
  
     assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
@@ -5555,7 +5682,7 @@ index 82efb07..5fa63b6 100644
  
     mem = (struct tu_device_memory *) vk_device_memory_create(
        &device->vk, pAllocateInfo, pAllocator, sizeof(*mem));
-@@ -3684,7 +3742,18 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3684,7 +3796,18 @@ tu_AllocateMemory(VkDevice _device,
     const VkImportMemoryFdInfoKHR *fd_info =
        vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
  
@@ -5575,7 +5702,7 @@ index 82efb07..5fa63b6 100644
        assert(fd_info->handleType ==
                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
               fd_info->handleType ==
-@@ -3739,8 +3808,6 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3739,8 +3862,6 @@ tu_AllocateMemory(VkDevice _device,
        if (device->bo_sizes)
           snprintf(name, ARRAY_SIZE(name), "vkAllocateMemory(%ldkb)",
                    (long)DIV_ROUND_UP(pAllocateInfo->allocationSize, 1024));
@@ -5584,7 +5711,7 @@ index 82efb07..5fa63b6 100644
  
        result = _tu_init_memory(device, mem, mem_property, alloc_flags,
                                 pAllocateInfo->allocationSize, client_address,
-@@ -3808,6 +3875,22 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3808,6 +3929,22 @@ tu_AllocateMemory(VkDevice _device,
     return VK_SUCCESS;
  }
  
@@ -5607,7 +5734,7 @@ index 82efb07..5fa63b6 100644
  VkResult
  tu_allocate_lazy_memory(struct tu_device *dev,
                          struct tu_device_memory *mem)
-@@ -3824,15 +3907,18 @@ tu_allocate_lazy_memory(struct tu_device *dev,
+@@ -3824,15 +3961,18 @@ tu_allocate_lazy_memory(struct tu_device *dev,
     VkResult result = VK_SUCCESS;
     mtx_lock(&mem->lazy_mutex);
     if (!mem->lazy_initialized) {
@@ -5635,7 +5762,7 @@ index 82efb07..5fa63b6 100644
        mem->lazy_initialized = true;
  
        if (result == VK_SUCCESS) {
-@@ -4057,7 +4143,9 @@ tu_init_msrtss_attachments(struct tu_device *device,
+@@ -4057,7 +4197,9 @@ tu_init_msrtss_attachments(struct tu_device *device,
         */
        vk_image_init(&device->vk, &images[i].vk, &image_info);
  
@@ -5646,7 +5773,7 @@ index 82efb07..5fa63b6 100644
  
        if (is_ds) {
           depth_size = align64(depth_size, images[i].layout[0].base_align);
-@@ -4305,7 +4393,10 @@ tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
+@@ -4305,7 +4447,10 @@ tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
           view->image->max_tile_h_constraint_fdm;
     }
  
@@ -5658,7 +5785,7 @@ index 82efb07..5fa63b6 100644
  }
  
  VkResult
-@@ -4517,6 +4608,46 @@ static int debug_bos_count_compare(const void *in_a, const void *in_b)
+@@ -4517,6 +4662,46 @@ static int debug_bos_count_compare(const void *in_a, const void *in_b)
     return a->count - b->count;
  }
  
@@ -6124,10 +6251,10 @@ index 4c2bf6a..933fc71 100644
  VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
 diff --git a/src/freedreno/vulkan/tu_knl_nxgpu.cc b/src/freedreno/vulkan/tu_knl_nxgpu.cc
 new file mode 100755
-index 0000000..b91eb22
+index 0000000..f07880a
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_nxgpu.cc
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,663 @@
 +/*
 + * Turnip on the nxgpu Windows driver of the RedMagic 10 Pro / 10S Pro (SM8750, Adreno 830): plain device I/O controls, no WDDM.
 + * Every buffer is mapped for the CPU (write-combined, or cached and snooped by the GPU) and the GPU by the driver when it is made; the driver picks both addresses.
@@ -6308,6 +6435,25 @@ index 0000000..b91eb22
 +   fclose(f);
 +}
 +
++/* Memory of our own that the CPU fills: cached, if asked for. What only the chip uses stays as it is. */
++bool nx_live_read(char *b, unsigned n);   /* tu_device.cc */
++static bool
++nx_cached_own(struct tu_device *dev, const char *name)
++{
++   static int on = -1;
++   if (on < 0) {
++      char b[256]; const char *c = nx_live_read(b, sizeof(b)) ? strstr(b, "cs:") : NULL;      /* tests */
++      on = c ? c[3] == '1' : sizeof(void *) == 4;
++   }
++   if (!on || !dev->physical_device->has_cached_coherent_memory || !name || nx_kind(name) != name)
++      return false;
++   static const char *const chip[] = { "pvtmem", "scratch", "vis_stream", "visibility stream", "tess", "lrz", "dynamic rendering" };
++   for (unsigned i = 0; i < ARRAY_SIZE(chip); i++)
++      if (strstr(name, chip[i]))
++         return false;
++   return true;
++}
++
 +static VkResult
 +nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo **out_bo, uint64_t size, uint64_t client_iova,
 +              VkMemoryPropertyFlags mem_property, enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy_vma, const char *name)
@@ -6318,7 +6464,7 @@ index 0000000..b91eb22
 +      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
 +   uint64_t import = nx_next_name;
 +   nx_next_name = 0;
-+   uint32_t req[2] = { (uint32_t)size, (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1u : 0u };
++   uint32_t req[2] = { (uint32_t)size, (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) || nx_cached_own(dev, name) ? 1u : 0u };
 +   if (sizeof(void *) == 4)
 +      req[1] |= 2;      /* 32-bit programs run out of addresses: only what is looked at gets some (older drivers map anyway) */
 +   uint64_t r[2] = {};
@@ -7866,10 +8012,25 @@ index 1cd0e89..f4c508b 100644
     };
  };
 diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
-index 598c3dc..50a715c 100644
+index 598c3dc..33b0655 100644
 --- a/src/freedreno/vulkan/tu_util.cc
 +++ b/src/freedreno/vulkan/tu_util.cc
-@@ -514,34 +514,44 @@ tu_tiling_config_update_binning(struct tu_vsc_config *vsc, const struct tu_devic
+@@ -119,6 +119,14 @@ tu_env_notify(
+          path);
+ }
+ 
++extern "C" uint64_t nx_live_debug(const char *s);
++extern "C" uint64_t nx_live_debug(const char *s)
++{
++   uint64_t f = parse_debug_string(s, tu_debug_options) & tu_runtime_debug_flags;
++   tu_env.debug.store(f | tu_env.start_debug, std::memory_order_release);
++   return f;
++}
++
+ static void
+ tu_env_deinit(void)
+ {
+@@ -514,34 +522,44 @@ tu_tiling_config_update_binning(struct tu_vsc_config *vsc, const struct tu_devic
        vsc->binning_useful = false;
  }
  
@@ -7934,7 +8095,7 @@ index 598c3dc..50a715c 100644
     fb->initd_divisor = 1;
  }
  
-@@ -555,6 +565,13 @@ tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
+@@ -555,6 +573,13 @@ tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
     assert(divisor >= 1 && divisor <= TU_GMEM_LAYOUT_DIVISOR_MAX);
     assert(divisor == 1 || !pass->has_fdm); /* For FDM, it's expected that FDM alone will be sufficient to
                                                appropriately size the tiles for the framebuffer.*/

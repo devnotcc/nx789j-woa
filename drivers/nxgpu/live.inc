@@ -244,7 +244,7 @@ static void Reap(void);
 static ULONG HangMs(void);
 
 static ULONG gMinBus, gBusNow, gLoad, gMinSpeed = 1, gMaxSpeed = ARRAYSIZE(kMHz) - 1, gTempNow, gCap = ARRAYSIZE(kMHz) - 1, gBattCap = ARRAYSIZE(kMHz) - 1;
-static LONG gHeatSet = 900, gHeat = 900;    // 0.1 C the chip may reach before it gets slower; the phone's own software waits until 110 C
+static LONG gHeatSet = 1100, gHeat = 1100;  // 0.1 C the chip may reach before it gets slower: the same 110 C as in Android's kernel (tj_cfg in the device tree)
 
 static ULONG HangMs(void) { return kMHz[gSpeed] < 600 ? HANG_MS + 1000 : HANG_MS; }     // for one job; a hot phone is slower
 
@@ -304,7 +304,7 @@ static BOOLEAN PowerUp(void)
     BbSet(14, 2); BbSet(16, BbUs());
     if (gDown) return FALSE;
     gMinSpeed = GetDw(L"MinSpeed", 1); gMaxSpeed = GetDw(L"MaxSpeed", ARRAYSIZE(kMHz) - 1);
-    gHeatSet = (LONG)GetDw(L"HeatLimit", 900); if (gHeatSet < 500 || gHeatSet > 950) gHeatSet = 900;
+    gHeatSet = (LONG)GetDw(L"HeatLimit", 1100); if (gHeatSet < 500 || gHeatSet > 1100) gHeatSet = 1100;
     gFaultStop = GetDw(L"FaultStop", 0) != 0;
     gHangLog = GetDw(L"HangLog", 0);
     gWide = GetDw(L"Wide", 1);
@@ -465,7 +465,8 @@ static PMDL PagesAny(BOOLEAN ranged, SIZE_T size, MEMORY_CACHING_TYPE ct, ULONG 
 // ask for memory: the sizes games ask for again and again, and 2 MB pieces for everything larger. Given back 20 s after the last request, or
 // when Windows is short of memory. What is freed goes back to Windows from there too.
 static const struct { ULONG size; BOOLEAN cached; ULONG want; } kStock[] = { { 0x4000, FALSE, 40 }, { 0x20000, FALSE, 40 }, { 0x8000, FALSE, 16 }, { 0x2000, FALSE, 8 }, { 0x10000, FALSE, 8 },
-    { PIECE << 12, FALSE, 40 }, { 0x1000000, TRUE, 2 } };
+    { PIECE << 12, FALSE, 40 }, { 0x1000000, TRUE, 2 },
+    { 0x20000, TRUE, 40 }, { 0x4000, TRUE, 24 }, { 0x8000, TRUE, 8 } };    // commands of 32-bit programs (7.42)
 static PMDL gStock[ARRAYSIZE(kStock)][40];
 static ULONG gStockN[ARRAYSIZE(kStock)], gHits, gLate, gNewUs, gNewMost, gShortN, gVaN, gFullN;
 static volatile ULONG gFreeMb = 0xFFFFFFFF;       // as the Stock thread saw it, at most a second ago
@@ -1093,11 +1094,12 @@ static void ClientEnd(CLIENT *c)            // lock held; the struct itself goes
     gAsids[c->asid] = 0;
 }
 
-// Every 2 s, no lock: a warm battery (nxtemp's reading; it stops charging from about 45 C) limits the speed
+// Every 2 s, no lock: a hot battery (nxtemp's reading; it stops charging from about 45 C) limits the speed
 static void Batt(void)
 {
-    // RedMagic's own steps (thermal-engine.conf, SKIN_GPU_MONITOR: 46/48/50/52 C, back 2 C below). Its sensor is under the back cover; we only have the battery's.
-    static const ULONG kAt[4] = { 460, 480, 500, 520 }, kTo[4] = { 832, 607, 525, 389 };
+    // An emergency stop only: nothing in the firmware looks after a hot battery while it is used. RedMagic's own software starts at 46 C (46/48/50/52);
+    // until 7.39 so did this. The steps are those of the "ultra" mode of our Android app.
+    static const ULONG kAt[4] = { 600, 620, 640, 650 }, kTo[4] = { 832, 607, 525, 389 };
     static ULONG k, lvl;
     ULONG b = 0, c;
     RTL_QUERY_REGISTRY_TABLE q[2] = { 0 };
@@ -1110,7 +1112,7 @@ static void Batt(void)
     while (lvl && b < kAt[lvl - 1] - 20) lvl--;
     c = ARRAYSIZE(kMHz) - 1;
     if (lvl) while (c > 1 && kMHz[c] > kTo[lvl - 1]) c--;
-    if (b >= 550) c = 1;
+    if (b >= 670) c = 1;
     gBattCap = c;
 }
 

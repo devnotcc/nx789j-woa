@@ -1,4 +1,4 @@
-# What works (2026-12-29)
+# What works (2026-12-30)
 
 Hardware: RedMagic 10S Pro (same hardware as the 10 Pro), NX789J, Snapdragon 8 Elite (SM8750), Gunyah hypervisor, 12 GB / 256 GB.
 Windows 11 ARM64 build 26300, booted natively from the phone's internal UFS (dual-boot with Android).
@@ -19,14 +19,15 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 
 | Feature | State | Notes |
 |---|---|---|
-| Display | ✅ | `nxdisp`: 1216×2688 at 144 Hz, lower resolutions, landscape, brightness slider. Brightness goes down by itself when the phone is hot. |
-| GPU (Adreno 830) | ✅ | `nxgpu`: 160-1200 MHz by load, shares normal RAM, recovers from hung programs, slows down at 90 °C. The release limits it to 900 MHz unless you ask for more, because not every chip is made for 1200. |
+| Display | ✅ | `nxdisp`: 1216×2688 at 144 Hz, lower resolutions, landscape, brightness slider. Brightness goes down by itself when the battery reaches 60 °C. |
+| GPU (Adreno 830) | ✅ | `nxgpu`: 160-1200 MHz by load, shares normal RAM, recovers from hung programs, slows down at 110 °C (as under Android) or with the battery at 60 °C. The release limits it to 900 MHz unless you ask for more, because not every chip is made for 1200. |
 | Direct3D 9/10/11, OpenGL 4.6, Vulkan | ✅ | For ARM64, x64 and 32-bit programs, system-wide. |
 | Direct3D 8 and 12 | 🟡 | Per game: drag the game's .exe onto the desktop shortcut. Direct3D 12: feature level 12_0; 546 of 585 vkd3d-proton tests pass. |
-| Real games | 🟡 | Two tested. **Counter-Strike: Global Offensive** (legacy, 32-bit, Direct3D 9): 15 minutes at maximum settings (8x MSAA, 2688x1216) without closing, with the files of 2026-12-28. Hot phone: 27 fps at maximum, 113 fps with everything low at 1280x960. With the flicker fix of 2026-12-29 about 58-60 fps in short matches; no long match with it yet. **Counter-Strike 2** (64-bit, Direct3D 11, bots): 37-44 fps cool and 27-35 fps hot at 2688x1216, 68-72 fps cool and 30-40 fps hot in a 1920x1080 window; the longest match was 9 minutes. "Hot" means the battery is at 48-50 °C, where the GPU slows down to protect it. Launch options: [guide](POST-INSTALL.md). FurMark (1080p, 31-35 fps from cool) and Superposition (1080p Medium, 3025 points) have run too. |
+| Real games | 🟡 | Two tested, with the files of 2026-12-30. **Counter-Strike: Global Offensive** (legacy, 32-bit, Direct3D 9): about 130 fps in a 4-minute match with bots (67-76 before). **Counter-Strike 2** (64-bit, Direct3D 11, 2688x1216): about 85 fps on an empty Dust 2, average of four places (76 before, measured once). At 1200 MHz (`-FullSpeed`), cooled down before each run; hot or at 900 MHz it is slower. The first minutes after a driver update are slow, because games prepare their shaders again. Longest runs: 15 minutes CS:GO (older files), 9 minutes CS2 (older files). Launch options: [guide](POST-INSTALL.md). FurMark (1080p, 31-35 fps from cool) and Superposition (1080p Medium, 3025 points) have run too. |
+| Storage (UFS) | ✅ | Windows' own driver at full speed (4.4 GB/s). `nxufs` sets up the link, without it the storage stops answering when hot. |
 | Memory speed | ✅ | `nxclk` now raises the RAM speed with load: copying 2.6 → 20 GB/s. |
 | CPU, all 8 cores | ✅ | |
-| CPU frequency scaling | ✅ | `nxclk` governor: 384 MHz–3.53 GHz (cores 0-5), 1.02–4.47 GHz (cores 6-7). Follows the Windows power mode. Since 2026-12-29 it gives up CPU speed when a game waits for the GPU and the chip is hot. Qualcomm firmware handles the hard thermal limits. |
+| CPU frequency scaling | ✅ | `nxclk` governor: 384 MHz–3.53 GHz (cores 0-5), 1.02–4.47 GHz (cores 6-7). Follows the Windows power mode. Qualcomm firmware handles the hard thermal limits. |
 | CPU deep idle | 🟡 | ACPI `_LPI` core retention (~97 % residency). Full apps power collapse is not reached. |
 | Temperatures + fan | ✅ | `nxtemp`: reads SoC/battery temperatures and runs the built-in fan when warm. |
 
@@ -85,10 +86,10 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | nxkeys (power/volume keys) | 0.1.2.0 | `root\nxkeys` |
 | nxbt (Bluetooth UART transport) | 0.1.39.0 | `root\nxbt` |
 | nxucm (USB-C connector manager) | 0.1.8.0 | `ACPI\NXUC0001` |
-| nxgpu (GPU) | 7.39 | kernel service (no INF) |
+| nxgpu (GPU) | 7.42 | kernel service (no INF) |
 | nxdisp (display, Direct3D, OpenGL) | 2.363 | `ACPI\NXGP0001` |
 | nxaudio (speakers) | 0.2.0 | `root\nxaudio` |
-| nxclk (CPU + RAM speed), nxtemp (fan/temps), nxwdt 1.2 (crash/hang recovery) | — | kernel services (no INF) |
+| nxclk (CPU + RAM speed), nxtemp (fan/temps), nxwdt 1.2 (crash/hang recovery), nxufs (storage link) | — | kernel services (no INF) |
 | UsbHost.efi (UEFI boot app: USB, PCIe0, ADSP start, ACPI patches) | 2026-12-05 | `\EFI\nx\` on the ESP |
 
 Full engineering detail: [`PLAN.md`](../PLAN.md) (dated log) and the per-driver `RESULTS.md` / `TEST.md` under `ui/`.

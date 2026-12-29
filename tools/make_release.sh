@@ -4,7 +4,7 @@ set -e; cd /c/zte/woa-redmagic; V=${1:?date}; R=release/$V; O=release/old/nx789j
 [ ! -e "$R" ] || { echo "$R exists already"; exit 1; }
 D=$R/nx789j-woa-drivers-$V; S=$R/nx789j-woa-graphics-$V; mkdir -p $D $S/{nxdisp,vulkan,games/{x86,x64,arm64}/d3d12,licences}
 cp -r $O/* $D/; rm $D/README.txt
-cp drivers/nxwdt/nxwdt.sys drivers/nxclk/nxclk.sys drivers/nxtemp/nxtemp.sys $D/services/
+cp drivers/nxwdt/nxwdt.sys drivers/nxclk/nxclk.sys drivers/nxtemp/nxtemp.sys drivers/nxufs/nxufs.sys $D/services/
 cp ui/power/nxbatt/package/nxbatt.{sys,inf,cat} $D/drivers/nxbatt/; mkdir $D/drivers/nxaudio; cp ui/audio/nxaudio/package/nxaudio.{sys,inf,cat} $D/drivers/nxaudio/
 cp $PUB/install/acpi/dsdt_nx789j.aml $D/boot/; cp ui/touch/nxtouch/package/nxtouch.{sys,cat,inf} $D/drivers/nxtouch/; cp $PUB/DISCLAIMER.md $D/; cp $PUB/DISCLAIMER.md $PUB/gpu/README.md $S/
 cp drivers/nxgpu/good/nxgpu-7.23.sys $S/nxgpu.sys; cp tools/win/phone/lockirq.ps1 $S/; cp drivers/nxdisp/package/* $S/nxdisp/

@@ -26,7 +26,7 @@
 #include "nxgpu_core.h"
 #include "bb.h"
 
-#define NXGPU_VER 0x00072700
+#define NXGPU_VER 0x00072A00
 
 typedef struct { ULONG base, size; UCHAR from, wfrom; volatile UCHAR *va; } WIN;
 // The only physical pages this driver can reach: mapped from stage "from", writable from stage "wfrom" (99 = never).
@@ -921,8 +921,8 @@ static ULONG GmuStart(void)
 #define RBBM_STATUS      GPUR(0x00012)      // 3D core: a read without its power hangs the bus
 #define RBBM_INT_STATUS  GPUR(0x0006A)
 #define CP_RB_BASE       GPUR(0x00800)
-#define TEMP_START       980                // 0.1 C: no start from here up
-#define TEMP_STOP        1050               // power off at once
+#define TEMP_START       1100               // 0.1 C: no start from here up
+#define TEMP_STOP        1200               // power off at once; at 125 C the firmware resets the phone
 #define START_SPEED      1                  // 160 MHz
 #define START_BUS        4                  // kBusOf[START_SPEED]; lower ones make the phone reset, see gen_tables.py
 #define PWRC_ENABLE      GPUR(0x1FC10)
@@ -1264,6 +1264,7 @@ static const struct { ULONG a, b, no; } kProt[] = {
 
 static ULONG ProtWord(ULONG i) { return kProt[i].a | (kProt[i].b - kProt[i].a) << 18 | kProt[i].no << 31; }
 
+static void SysCache(BOOLEAN on);
 static void Protect(void)
 {
     ULONG last = ARRAYSIZE(kProt) - 1;
@@ -1352,6 +1353,7 @@ static ULONG CoreStart(void)
     CLog(0x00816); CLog(0x00800); CLog(0x00802); CLog(0x00012);
     if (Cr(0x00816) != 0x01100000 || Cr(0x00800) != 0x01000000) return 142;
     Protect();
+    SysCache(TRUE);
     StockRest();
     if (gCoreLost) return 142;
 
@@ -1442,6 +1444,34 @@ static ULONG CoreWord(void)
     return *test == 0x600DC0DE ? 0 : 157;
 }
 
+#include "../syscache.h"
+static BOOLEAN gScOn, gScSet;
+// The graphics chip's share of the system cache, 5.5 MB and 0.5 MB for its page tables, as KGSL does at every start (_llc_configure_gpu_scid).
+// Registry Llcc=0: off. LlccTry stays 1 if the phone dies in here for the first time: then the next start leaves it alone.
+static void SysCache(BOOLEAN on)
+{
+    static const LLCC_SLICE t[2] = { { 9, 1, 1, 1, 1, 5632, 0xFFFFFFFF }, { 11, 1, 1, 0, 0, 512, 0xFFFFFFFF } };
+    ULONG e = 0;
+    if (!on) {
+        if (gScOn) for (ULONG i = 0; i < 2; i++) LlccSwitch(t[i].sid, FALSE);
+        gScOn = FALSE;
+        return;
+    }
+    gScOn = FALSE;
+    if (!GetDw(L"Llcc", 1)) { SetDw(L"LlccState", 100); return; }
+    if (!gScSet) {
+        if (GetDw(L"LlccTry", 0)) { SetDw(L"LlccState", 101); return; }
+        SetDw(L"LlccTry", 1);
+        if (!NT_SUCCESS(ZwFlushKey(gKey))) return;
+        e = LlccCheck();
+        for (ULONG i = 0; i < 2 && !e; i++) e = LlccSetup(&t[i]);
+    }
+    for (ULONG i = 0; i < 2 && !e; i++) { e = LlccSwitch(t[i].sid, TRUE); if (!e) gScOn = TRUE; }
+    if (!e) { Cw(0x03C02, 0x09249249); Cw(0x03C01, 0x02492500); }       // slice 9 for all of the chip's units; bit 8 = use these numbers
+    SetDw(L"LlccState", e);
+    if (!gScSet) { SetDw(L"LlccTry", 0); gScSet = e == 0; }
+}
+
 // Before the GMU takes the core's power away
 static void CoreStop(void)
 {
@@ -1494,6 +1524,7 @@ static BOOLEAN GmuStop(void)
     ok &= !(Log(GX_GDSCR) & B(31));
     Wr(G2H_MASK, 0xFFFFFFFF); Wr(AO_INT_MASK, 0xFFFFFFFF);
     Wr(G2H_CLR, 0xFFFFFFFF);  Wr(AO_INT_CLR, 0xFFFFFFFF);
+    if (ok) SysCache(FALSE);
     if (ok) Wr(GBIF_HALT, 0);               // nobody left to ask for the bus; released only when that is certain
     SetDw(L"StopOk", ok);
     __dsb(_ARM64_BARRIER_SY);

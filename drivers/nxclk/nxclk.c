@@ -10,8 +10,7 @@
 //   Thermal: by default the driver does not throttle; Qualcomm's CPUCP/LMh firmware limits clocks itself (e.g.
 //   both prime cores busy -> 4.09 GHz; 4.47 GHz only with one busy). Eco = 1 adds an eco cap: every 250 ms both
 //   clusters drop one level while the TSENS hotspot is above ThermalC10 (900 = 90 C) and rise one while it is below
-//   ThermalC10 - ThermalBandC10 (50), never below ThermalFloor (5). HotC10 (1150 = 115 C) is a last-resort
-//   failsafe (cap level 4) that only matters if the firmware does not act.
+//   ThermalC10 - ThermalBandC10 (50), never below ThermalFloor (5).
 //   Memory (DDR and last-level cache): nobody else asks for speed under Windows, so it stayed at the boot loader's minimum (copy
 //   2.6 GB/s, 350 ns; at full speed 20 GB/s, 110 ns). This driver votes for it by CPU load, in the apps RSC's request slot 0, the
 //   way Android does; the power firmware takes the highest of all votes (the GPU has its own). MemMode 1 = by load (default),
@@ -112,7 +111,33 @@ static HANDLE OpenKey(PUNICODE_STRING name, ACCESS_MASK acc)
     return NT_SUCCESS(ZwOpenKey(&h, acc, &oa)) ? h : NULL;
 }
 
-// SoC max temperature in 0.1 C straight from TSENS (same sensors as nxtemp), or -1000 if none valid
+// SoC max temperature (SocC10 below) in 0.1 C straight from TSENS (same sensors as nxtemp), or -1000 if none valid
+#include "../syscache.h"
+#include "../nxgpu/bb.h"
+#include "../ufswatch.h"
+// The processor's share of the system cache (Android's table: slice 1, 5 MB, on from the start). SysCache = 1 on, 0 off (read again every second);
+// out: SysCacheState (0 on, 1..7 what failed, 100 off, 101 = the phone died in here the last time: SysCacheTry must be deleted first).
+static void SysCache(HANDLE h, ULONG want)
+{
+    static const LLCC_SLICE t = { 1, 1, 0, 1, 0, 5120, 0xFFFFFFFF };
+    static ULONG now = 2, dead, set;
+    ULONG e;
+    want = want != 0;
+    if (want == now || dead) return;
+    if (now == 2 && !want) { now = 0; RegSet(h, L"SysCacheState", 100); return; }
+    if (!set) {
+        if (RegGetD(h, L"SysCacheTry", 0)) { dead = 1; RegSet(h, L"SysCacheState", 101); return; }
+        RegSet(h, L"SysCacheTry", 1);
+        if (!NT_SUCCESS(ZwFlushKey(h))) return;
+        e = LlccCheck(); if (!e) e = LlccSetup(&t);
+        if (e) { dead = 1; RegSet(h, L"SysCacheState", e); return; }
+    }
+    e = LlccSwitch(t.sid, want != 0);
+    if (!set) { set = 1; RegSet(h, L"SysCacheTry", 0); }
+    now = want;
+    RegSet(h, L"SysCacheState", e ? e : want ? 0 : 100);
+}
+
 static LONG SocC10(void)
 {
     LONG max = -1000;
@@ -130,24 +155,8 @@ static LONG SocC10(void)
     return max;
 }
 
-// How busy the graphics chip is (nxgpu writes its figures once a second while there is work), 0 when it has nothing to do
-static ULONG GpuLoad(HANDLE h, LONG *temp)
-{
-    static ULONG was;
-    UNICODE_STRING s;
-    union { KEY_VALUE_PARTIAL_INFORMATION k; UCHAR b[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 160]; } u;
-    ULONG len, *v = (ULONG *)u.k.Data, l;
-    *temp = 0;
-    RtlInitUnicodeString(&s, L"Stats");
-    if (!h || !NT_SUCCESS(ZwQueryValueKey(h, &s, KeyValuePartialInformation, &u, sizeof(u), &len)) || u.k.DataLength < 32) return 0;
-    l = v[0] == was ? 0 : v[6];
-    was = v[0];
-    *temp = (LONG)v[7];
-    return l > 100 ? 100 : l;
-}
-
 typedef struct {
-    ULONG share, shareGpu, shareSoc, shareFl[2], mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, hot, period, memMode, memLevel;
+    ULONG mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, period, memMode, memLevel;
 } CFG;
 
 static void LoadCfg(HANDLE h, CFG *c)
@@ -165,13 +174,7 @@ static void LoadCfg(HANDLE h, CFG *c)
     c->target = RegGetD(h, L"ThermalC10", 900);
     c->band = RegGetD(h, L"ThermalBandC10", 50);
     c->floorL = RegGetD(h, L"ThermalFloor", 5);
-    c->hot = RegGetD(h, L"HotC10", 1150);
     c->period = RegGetD(h, L"PeriodMs", 15);
-    c->share = RegGetD(h, L"Share", 1);             // 1: heat goes to the graphics chip when that is what a game waits for
-    c->shareGpu = RegGetD(h, L"ShareGpuC10", 780);  // the chip slows itself down from 90 C. CS2 is as fast with 2.0/2.4 GHz as with 3.5/4.5
-    c->shareSoc = RegGetD(h, L"ShareSocC10", 860);
-    c->shareFl[0] = RegGetD(h, L"ShareFloor0", 8);  // 2.0 GHz
-    c->shareFl[1] = RegGetD(h, L"ShareFloor1", 6);  // 2.4 GHz
     c->memMode = RegGetD(h, L"MemMode", 1);
     c->memLevel = RegGetD(h, L"MemLevel", 9); if (c->memLevel > 11) c->memLevel = 11;
     for (ULONG d = 0; d < 2; d++) {
@@ -204,10 +207,6 @@ static void Worker(PVOID ctx)
     LONG last = 0, soc = -1000;
     ULONG thr = 0, peakThr = 0;
     BOOLEAN havePrev = FALSE;
-    ULONG give = 0, gl = 0, tick2 = 0;      // give: levels taken from the CPU's cap for the graphics chip
-    LONG gt = 0;
-    UNICODE_STRING gpuKey;
-    HANDLE hg;
     ULONG mem = 99, memWant, memDown = 0, memSets = 0, memErrs = 0;
     HANDLE h;
     UNREFERENCED_PARAMETER(ctx);
@@ -216,8 +215,7 @@ static void Worker(PVOID ctx)
     h = OpenKey(&gKey, KEY_ALL_ACCESS);
     if (!h) PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
     LoadCfg(h, &c);
-    RtlInitUnicodeString(&gpuKey, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\nxgpu");
-    hg = OpenKey(&gpuKey, KEY_READ);
+    SysCache(h, RegGetD(h, L"SysCache", 0));
 
     for (;;) {
         LARGE_INTEGER wait;
@@ -254,8 +252,6 @@ static void Worker(PVOID ctx)
             ULONG fl = c.floorL < c.maxL[d] ? c.floorL : c.maxL[d];
             cap[d] = c.maxL[d] > thr ? c.maxL[d] - thr : 0;
             if (cap[d] < fl) cap[d] = fl;
-            if (give && cap[d] > c.shareFl[d]) cap[d] = cap[d] >= c.shareFl[d] + give ? cap[d] - give : c.shareFl[d];
-            if (soc >= (LONG)c.hot && cap[d] > 4) cap[d] = 4;   // last-resort failsafe, only if firmware fails
         }
 
         for (d = 0; d < 2; d++) {
@@ -297,21 +293,11 @@ static void Worker(PVOID ctx)
             if (memWant != mem) { memDown = 0; if (MemSet(memWant)) { mem = memWant; memSets++; } else memErrs++; }
         }
 
-        // Games keep six or seven cores spinning at 3.5-4.5 GHz (104 C) while the picture waits for the graphics chip, which sits in the same heat
-        // and slows down to 340 MHz. While a game uses the chip, the CPU gives up a level a second until both have room, and gets them back when
-        // it is cooler; without work for the chip it gets them back three at a time.
-        if (++tick2 % (1000 / c.period) == 0) {
-            if (!hg) hg = OpenKey(&gpuKey, KEY_READ);
-            gl = GpuLoad(hg, &gt);
-            BOOLEAN warm = gt >= (LONG)c.shareGpu || soc >= (LONG)c.shareSoc, hot = gt >= (LONG)c.shareGpu + 70 || soc >= (LONG)c.shareSoc + 120;
-            if (!c.share || gl < 50) give = give > 3 ? give - 3 : 0;
-            else if (hot || (warm && gl >= 80)) { if (give < 12) give++; }          // warm: only while the chip is what the picture waits for
-            else if (give && (gl < 65 || (gt < (LONG)c.shareGpu - 50 && soc < (LONG)c.shareSoc - 50))) give--;
-            RegSet(h, L"Give", give); RegSet(h, L"GpuLoad", gl); RegSet(h, L"GpuC10", (ULONG)gt);
-        }
-
+        UfsWatch(c.period, soc, (lvl[0] & 255) | (lvl[1] & 255) << 8);
         if (++ticks % (1000 / c.period) == 0) {
             LoadCfg(h, &c);
+            RegSet(h, L"UfsStalls", gUfsStalls); RegSet(h, L"UfsLongMs", gUfsLong); RegSet(h, L"UfsKind", gUfsKind);
+            SysCache(h, RegGetD(h, L"SysCache", 0));
             for (d = 0; d < 2; d++) {
                 ULONG l = lvl[d] < 16 ? lvl[d] : 0;
                 RegSet(h, d ? L"Cur1" : L"Cur0", lvl[d]);
@@ -330,7 +316,6 @@ static void Worker(PVOID ctx)
         wait.QuadPart = -10000LL * c.period;
         if (KeWaitForSingleObject(&gStop, Executive, KernelMode, FALSE, &wait) == STATUS_SUCCESS) break;
     }
-    if (hg) ZwClose(hg);
     ZwClose(h);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -352,6 +337,8 @@ static void Unload(PDRIVER_OBJECT d)
     if (gShm) MmUnmapIoSpace((PVOID)gShm, 0x1000);
     if (gDb) MmUnmapIoSpace((PVOID)gDb, 0x1000);
     for (ULONG z = 0; z < 4; z++) if (gTm[z]) MmUnmapIoSpace((PVOID)gTm[z], 0x1000);
+    if (gUfs) MmUnmapIoSpace((PVOID)gUfs, 0x1000);
+    BbClose(0x1000);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT d, PUNICODE_STRING reg)
@@ -374,6 +361,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT d, PUNICODE_STRING reg)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     for (ULONG z = 0; z < 4; z++) { pa.QuadPart = kTmBase[z]; gTm[z] = MmMapIoSpaceEx(pa, 0x1000, PAGE_READONLY | PAGE_NOCACHE); }
+    BbOpen(0xE000, 0x1000, 0x3442584E);
+    pa.QuadPart = 0x1D84000; gUfs = MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = 0x16520000; gRsc = MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     KeInitializeEvent(&gStop, NotificationEvent, FALSE);
     st = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);

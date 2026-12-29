@@ -60,7 +60,7 @@ Say "staged C:\peach-stage1 (wifi fw: $haveWifi, bt fw: $haveBt)"
 
 # ---------- 3. kernel service binaries + test certificate (all registry work happens live in firstboot.ps1: offline
 # DISM and RegLoadKey cannot open the 26300 image's hives from a 26100 x64 host, and no driver installs before it anyway)
-foreach ($s in 'nxclk', 'nxtemp', 'nxwdt') { Copy-Item "$Package\services\$s.sys" "$Win\Windows\System32\drivers\$s.sys" -Force }
+foreach ($s in 'nxclk', 'nxtemp', 'nxwdt', 'nxufs') { Copy-Item "$Package\services\$s.sys" "$Win\Windows\System32\drivers\$s.sys" -Force }
 Copy-Item "$Package\cert\NX789J-Test.cer" "$St\setup\NX789J-Test.cer" -Force
 
 # ---------- 4. SetupComplete -> firstboot.ps1 (root devices, tasks, USB link, ACPI override, Wi-Fi arm, one reboot)

@@ -1,4 +1,4 @@
-# Known issues (2026-12-29)
+# Known issues (2026-12-30)
 
 ## Open
 
@@ -23,10 +23,20 @@ again and repeats the job, so the game goes on. Before 7.32 it happened every 1-
 - Its Direct3D 11 log says that two compute shaders (`bloom_cs`, `mboit_mixed_upsample`) could not be made. The picture looks right without them.
 - Vulkan (`-vulkan -allow_third_party_software`) worked on the morning of 2026-12-29. The game has not been tried in Vulkan again with the files of that evening.
 
-**The battery gets warm under 3D load.**
-48-49 °C was measured after 15 minutes at maximum settings while charging. The GPU slows down in the same steps as under Android (from 46 °C).
+**The phone gets hot in games: use a cooler.**
+Since 2026-12-30 the drivers hold back much later than before, for more speed. The GPU slows down when the chip reaches 110 °C (before: 90 °C),
+which is where the phone's Android kernel does it too. A hot battery slows it down from 60 °C (before: 46 °C, which is what RedMagic's own software
+uses). Without extra cooling Counter-Strike 2 took the battery to about 58 °C in 5-6 minutes; that is hard on a battery. Every test so far was
+stopped at 58 °C, so longer sessions at full heat are not tested.
+- For the old chip limit set `HeatLimit` (DWORD, decimal, in 0.1 °C) to 900 under `HKLM\SYSTEM\CurrentControlSet\Services\nxgpu` and restart.
+  The battery limit has no setting. `-FullSpeed` off (900 MHz, the default) also helps.
+- The battery limit needs `nxtemp` (POST-INSTALL step 7). `graphics_install.ps1` stops without it.
 
-**One crash in the storage driver (bugcheck 0x133).** Seen once, cause unknown.
+**Waking up with the newest storage driver.** The phone goes to sleep and answers over the network while asleep. Waking it with the power
+button worked before, but has not been tried again with the files of 2026-12-30.
+
+**Counter-Strike: Global Offensive closed once** without an error message while a measuring tool (`gpu/prof/x86samp.c`) was attached to it. The same
+scene ran without the tool afterwards.
 
 **Wi-Fi is off after a crash.** The phone now notices this about 10 seconds after the start, says so and restarts once by itself (`autoarm.ps1`
 of 2026-12-28). Wi-Fi is back after about 3 minutes in all. With the older script, restart once more by hand.
@@ -83,6 +93,16 @@ automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with PO
 Nobody has reported hearing it. The count is written to `C:\Windows\Temp\nxaudio.log` when the sound stops.
 
 ## Fixed (for reference)
+
+**Storage stopped answering when the phone was hot (fixed 2026-12-30).** Windows' storage driver asks for the training of the fast link only at
+"gear 4". This phone's storage runs at gear 5, so the link stayed untrained: fine while cool, but silent for 30 seconds and longer, or for good,
+at about 107 °C. The new driver `nxufs` trains it at every start and after every reset of the storage controller. Afterwards 84 GB were read in
+45 s at 107-110 °C without a pause. The single storage crash of 2026-12-27 (bugcheck 0x133) probably had the same cause.
+**Everybody needs this one**, also without the graphics driver.
+
+**32-bit games were slow (fixed 2026-12-30).** Windows translates x86 programs. A translated program needs 146 ns for each write to uncached
+(write-combined) memory, native code 0.2 ns, and our Vulkan driver wrote all its commands there. 32-bit programs now use cached memory for that:
+the same scene in Counter-Strike: Global Offensive went from 63 to 124 fps.
 
 **Counter-Strike: Global Offensive flickered (fixed 2026-12-29).** The game started on its next picture in the memory Windows was still about to
 show, so many pictures had only sky. The game now draws into a picture of its own, copied over in one step at the end. Recorded on the panel:
