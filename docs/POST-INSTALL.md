@@ -171,11 +171,12 @@ New, and so far only run on the development phone. Do steps 1 and 8 first, so th
 
    Counter-Strike: Global Offensive (legacy) needs this in its Steam launch options:
    ```
-   -insecure -force_vendor_id 0x1002 -force_device_id 0x73df
+   -allow_third_party_software -force_vendor_id 0x1002 -force_device_id 0x73df
    ```
-   These are the game's own switches. It only loads graphics drivers with a certificate it knows, and this driver is test-signed;
-   `-insecure` allows it and turns off anti-cheat and play on protected servers. It also only accepts graphics chips from makers it
-   knows; the other two switches name one. Other Source engine games may need them as well.
+   These are the game's own switches. By default it only loads files signed by companies it knows, and this driver is test-signed; the
+   first switch allows it. If the game still refuses the driver, use `-insecure` instead. Servers protected by VAC will most likely
+   refuse you either way, because Windows runs in test mode. The game also only accepts graphics chips from makers it knows; the
+   other two switches name one. Other Source engine games may need them as well.
 5. For big games set the Windows page file to 4-8 GB (System > About > Advanced system settings > Performance). With the small default
    one, games at high settings ran out of memory.
 
