@@ -28,13 +28,36 @@
 enum { NX_INFO = 0, NX_ALLOC = 1, NX_FREE = 2, NX_WAIT = 4, NX_SUBMITN = 5, NX_EXPORT = 6, NX_IMPORT = 7, NX_JOIN = 8, NX_SPRESERVE = 9, NX_SPRELEASE = 10, NX_SPBIND = 11, NX_MAP = 12 };
 #define NX_VA_BASE 0x100000000ull      /* driver 7: 4 GB of our own */
 #define NX_VA_SIZE 0x100000000ull
-#define NX_MAX_IB 256
 
 struct nx_ib { uint64_t va; uint32_t words, zero; };
 
 /* One connection per process, opened at the first use and kept: the driver frees everything when the process ends. */
 static HANDLE nx_handle = INVALID_HANDLE_VALUE;
 static uint32_t nx_last_fence;
+static unsigned nx_max_ib = 256;       /* command buffers in one job; 1024 since driver 7.35 */
+
+/* NX_VKLOG=<file>: why a device was given up. Off unless the variable is set. */
+static void
+nx_say(const char *fmt, ...)
+{
+   char name[MAX_PATH], line[400];
+   DWORD l = GetEnvironmentVariableA("NX_VKLOG", name, sizeof(name));
+   if (!l || l >= sizeof(name))
+      return;
+   va_list ap;
+   va_start(ap, fmt);
+   int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+   va_end(ap);
+   n = CLAMP(n, 0, (int)sizeof(line) - 2);
+   line[n++] = '\n';
+   HANDLE h = CreateFileA(name, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+   if (h != INVALID_HANDLE_VALUE) {
+      WriteFile(h, line, n, &l, NULL);
+      CloseHandle(h);
+   }
+}
+#undef vk_device_set_lost
+#define vk_device_set_lost(device, ...) (nx_say(__VA_ARGS__), _vk_device_set_lost(device, __FILE__, __LINE__, __VA_ARGS__))
 
 static DWORD
 nx_call(unsigned n, const void *in, DWORD in_size, void *out, DWORD out_size)
@@ -113,6 +136,48 @@ nx_memory_name(VkDeviceMemory _mem)
    return name;
 }
 
+/* Test switch: while C:\\ProgramData\\nxd3d\\memlog.on exists, what the buffers are for goes to nxvk-<process>.txt there every 10 s. */
+static struct { const char *name; int64_t bytes, n; } nx_kinds[64];
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+static const char *
+nx_kind(const char *name)       /* a program's own memory comes with a name that is gone soon after: only our fixed ones are kept */
+{
+   const char *base = (const char *)&__ImageBase;
+   const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + __ImageBase.e_lfanew);
+   return name >= base && name < base + nt->OptionalHeader.SizeOfImage ? name : "the program's memory";
+}
+static void
+nx_tally(const char *name, int64_t bytes)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(nx_kinds); i++) {
+      const char *have = p_atomic_read(&nx_kinds[i].name);
+      if (!have) {
+         have = (const char *)InterlockedCompareExchangePointer((void *volatile *)&nx_kinds[i].name, (void *)name, NULL);
+         if (!have)
+            have = name;
+      }
+      if (have != name && strcmp(have, name))
+         continue;
+      p_atomic_add(&nx_kinds[i].bytes, bytes);
+      p_atomic_add(&nx_kinds[i].n, bytes > 0 ? 1 : -1);
+      break;
+   }
+   static LONG next;
+   LONG now = (LONG)GetTickCount(), at = next;
+   if (now - at < 0 || InterlockedCompareExchange(&next, now + 10000, at) != at ||
+       GetFileAttributesA("C:\\ProgramData\\nxd3d\\memlog.on") == INVALID_FILE_ATTRIBUTES)
+      return;
+   char file[80];
+   snprintf(file, sizeof(file), "C:\\ProgramData\\nxd3d\\nxvk-%lu.txt", GetCurrentProcessId());
+   FILE *f = fopen(file, "a");
+   if (!f)
+      return;
+   fprintf(f, "%lu ms\n", (unsigned long)now);
+   for (unsigned i = 0; i < ARRAY_SIZE(nx_kinds) && nx_kinds[i].name; i++)
+      fprintf(f, "  %6lld MB %6lld x %s\n", (long long)(nx_kinds[i].bytes >> 20), (long long)nx_kinds[i].n, nx_kinds[i].name);
+   fclose(f);
+}
+
 static VkResult
 nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo **out_bo, uint64_t size, uint64_t client_iova,
               VkMemoryPropertyFlags mem_property, enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy_vma, const char *name)
@@ -131,9 +196,11 @@ nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo *
    DWORD e = size > UINT32_MAX ? ERROR_INVALID_PARAMETER : import ? 0 : nx_call(NX_ALLOC, req, sizeof(req), r, sizeof(r));
    /* Memory is short: let Windows move this program's idle memory to disk and wait a moment for it. Better a pause than a crash. */
    static DWORD nx_short;  /* when waiting last did not help: once is enough, or a game stands still for minutes */
-   int tries = nx_short && GetTickCount() - nx_short < 10000 ? 1 : 20;
+   int tries = size > (1u << 20) && nx_short && GetTickCount() - nx_short < 10000 ? 1 : 20;  /* small ones are commands and shaders: nothing works without */
    for (int i = 0; i < tries && e && !import && size <= UINT32_MAX && nx_call(NX_INFO, NULL, 0, info, sizeof(info)) == 0 && !info[2]; i++) {
-      if (i == 0)
+      static LONG nx_out;  /* it all has to come back from the disk: not at every refusal, or the game stands still for seconds */
+      LONG now = (LONG)GetTickCount(), at = nx_out;
+      if (i == 0 && (!at || now - at > 30000) && InterlockedCompareExchange(&nx_out, now | 1, at) == at)
          SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
       Sleep(i < 5 ? 40 : 150);
       e = nx_call(NX_ALLOC, req, sizeof(req), r, sizeof(r));
@@ -157,7 +224,9 @@ nxgpu_bo_init(struct tu_device *dev, struct vk_object_base *base, struct tu_bo *
    uint32_t gem_handle = (uint32_t)((r[0] - NX_VA_BASE) >> 16) + 1;
    struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);
    assert(bo && bo->gem_handle == 0);
-   name = tu_debug_bos_add(dev, size, name);
+   nx_tally(nx_kind(name), size);
+   name = nx_kind(name);
+   tu_debug_bos_add(dev, size, name);
    *bo = (struct tu_bo) {
       .gem_handle = gem_handle,
       .size = size,
@@ -216,6 +285,7 @@ nxgpu_bo_finish(struct tu_device *dev, struct tu_bo *bo)
    tu_dump_bo_del(dev, bo);
    TU_RMV(bo_destroy, dev, bo);
    uint64_t va = bo->iova;
+   nx_tally(bo->name, -(int64_t)bo->size);
    memset(bo, 0, sizeof(*bo));               /* before the driver can give the same place, so the same slot, out again */
    nx_call(NX_FREE, &va, sizeof(va), NULL, 0);  /* the driver keeps it until all jobs so far are done */
    u_rwlock_rdunlock(&dev->dma_bo_lock);
@@ -247,8 +317,16 @@ nxgpu_submit_add_entries(struct tu_device *dev, void *_submit, struct tu_cs_entr
    struct nx_submit *submit = (struct nx_submit *)_submit;
    for (unsigned i = 0; i < num_entries; i++) {
       struct nx_ib ib = { entries[i].bo->iova + entries[i].offset, (uint32_t)(entries[i].size / 4), 0 };
-      if (ib.words)
-         util_dynarray_append(&submit->ibs, ib);
+      if (!ib.words)
+         continue;
+      if (util_dynarray_num_elements(&submit->ibs, struct nx_ib)) {       /* right behind the one before: one piece */
+         struct nx_ib *last = util_dynarray_top_ptr(&submit->ibs, struct nx_ib);
+         if (last->va + last->words * 4ull == ib.va && last->words + ib.words <= 0xfffff && entries[i].offset) {
+            last->words += ib.words;
+            continue;
+         }
+      }
+      util_dynarray_append(&submit->ibs, ib);
    }
 }
 
@@ -370,8 +448,6 @@ nxgpu_queue_submit(struct tu_queue *queue, void *_submit, struct vk_sync_wait *w
 
    uint32_t fence = p_atomic_read(&nx_last_fence);
    unsigned n = util_dynarray_num_elements(&submit->ibs, struct nx_ib);
-   if (n > NX_MAX_IB)
-      return vk_device_set_lost(&dev->vk, "nxgpu: a job of %u command buffers", n);
    if (n) {
 #if defined(__i386__)
       __asm__ volatile("mfence" ::: "memory");
@@ -379,13 +455,17 @@ nxgpu_queue_submit(struct tu_queue *queue, void *_submit, struct vk_sync_wait *w
       __asm__ volatile("dsb sy" ::: "memory");
 #endif
       DWORD e;
-      for (unsigned tries = 0; ; tries++) {
-         e = nx_call(NX_SUBMITN, util_dynarray_begin(&submit->ibs), n * sizeof(struct nx_ib), &fence, sizeof(fence));
-         if (e != ERROR_BUSY || tries == 20)
-            break;
+      if (n > nx_max_ib)       /* in parts: they run in order, but another program's job may get in between */
+         nx_say("nxgpu: a job of %u command buffers, in parts of %u", n, nx_max_ib);
+      for (unsigned at = 0; at < n; at += nx_max_ib) {
+         for (unsigned tries = 0; ; tries++) {
+            e = nx_call(NX_SUBMITN, util_dynarray_element(&submit->ibs, struct nx_ib, at), MIN2(n - at, nx_max_ib) * sizeof(struct nx_ib), &fence, sizeof(fence));
+            if (e != ERROR_BUSY || tries == 20)
+               break;
+         }
+         if (e)
+            return vk_device_set_lost(&dev->vk, "nxgpu: job of %u failed: %lu", n, e);
       }
-      if (e)
-         return vk_device_set_lost(&dev->vk, "nxgpu: job failed: %lu", e);
       p_atomic_set(&nx_last_fence, fence);
       p_atomic_set(&queue->fence, fence);
    }
@@ -519,6 +599,7 @@ tu_knl_nxgpu_load(struct tu_instance *instance)
    snprintf(device->fd_path, sizeof(device->fd_path), "nxgpu");
    device->dev_id.chip_id = info[1];
    device->dev_id.gpu_id = 0;                /* found by its chip id */
+   nx_max_ib = info[0] >= 0x72300 ? 1024 : 256;
    device->gmem_size = debug_get_num_option("TU_GMEM", 12 * 1024 * 1024);
    device->gmem_base = 0;
    device->uche_trap_base = 0x1fffffffff000ull;   /* as the driver sets it */
@@ -546,7 +627,9 @@ tu_knl_nxgpu_load(struct tu_instance *instance)
    device->sync_types[1] = &device->timeline_type.sync;
    device->sync_types[2] = NULL;
 
-   device->heap.size = NX_VA_SIZE / 16 * 15;  /* the rest is lost between buffers; CS:GO needs over 3 GB when it changes its settings */
+   /* CS:GO needs over 3 GB when it changes its settings, CS2 in Direct3D 11 almost 4 GB. From 7.36 on the driver has 8 GB of addresses
+    * per program and up to 7 GB for all of them. */
+   device->heap.size = sizeof(void *) == 8 && info[0] >= 0x72400 ? 5ull << 30 : NX_VA_SIZE / 16 * 15;
    device->heap.used = 0u;
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
    instance->knl = &nxgpu_knl_funcs;

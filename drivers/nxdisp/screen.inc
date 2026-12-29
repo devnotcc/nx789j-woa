@@ -376,6 +376,54 @@ static void TearTest(void)
     }
     Log("tear test: %u reads (%u us each) of %u pictures, %u changed while shown (%u times); control: other places changed %u times", reads, reads ? (ULONG)(tm / 10 / reads) : 0, pics, badpics, bad, ctl);
 }
+// Every picture the panel gets for 15 s (test, registry Seq): time, slot, the most common colour's share and 8 x 8 brightness values, into nxseq.raw.
+// Finds what single photos miss: one bad picture among many, an old one shown again, jumps in brightness.
+typedef struct { ULONG us; UCHAR slot, share, luma, mixed; UCHAR cell[64]; } SEQ;
+static void SeqTake(LONG s, SEQ *o)
+{
+    ULONG sum[64] = { 0 }, all = 0, most = 0;
+    USHORT bin[512] = { 0 };
+    for (ULONG cy = 0; cy < 8; cy++) for (ULONG cx = 0; cx < 8; cx++) for (ULONG k = 0; k < 16; k++) {
+        ULONG v = *(volatile ULONG *)(gSlot[s] + (SIZE_T)(cy * 336 + 10 + k * 20) * PAN_PITCH + (cx * 152 + 7 + (k * 61) % 140) * 4);
+        ULONG b = v & 0xFF, g = (v >> 8) & 0xFF, d = (v >> 16) & 0xFF, l = (d * 2 + g * 5 + b) >> 3, h = (d >> 5) << 6 | (g >> 5) << 3 | b >> 5;
+        sum[cy * 8 + cx] += l; all += l;
+        if (++bin[h] > most) most = bin[h];
+    }
+    for (ULONG i = 0; i < 64; i++) o->cell[i] = (UCHAR)(sum[i] >> 4);
+    o->luma = (UCHAR)(all >> 10); o->share = (UCHAR)(most * 100 >> 10); o->slot = (UCHAR)s;
+}
+static void Seq(void)
+{
+    UNICODE_STRING nm = RTL_CONSTANT_STRING(L"\\SystemRoot\\Temp\\nxseq.raw");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    HANDLE f;
+    ULONG n = 0, max = 2600, took = gTakes, missed = 0;
+    LONGLONG t0 = Now();
+    SEQ *q = ExAllocatePool2(POOL_FLAG_NON_PAGED, max * sizeof(*q), TAG), again;
+    if (!q) return;
+    while (Now() - t0 < 150000000 && n < max) {
+        ULONG k = gTakes;
+        LONG s;
+        if (k == took) { KeStallExecutionProcessor(50); continue; }
+        missed += k - took - 1; took = k;
+        KeMemoryBarrier(); s = gShownSlot;
+        if (s < 0 || s >= SLOTS) continue;
+        q[n].us = (ULONG)((Now() - t0) / 10);
+        SeqTake(s, &q[n]);
+        KeStallExecutionProcessor(2500);                        // the same picture a little later: still being drawn?
+        SeqTake(s, &again);
+        q[n].mixed = gTakes == took && RtlCompareMemory(q[n].cell, again.cell, 64) != 64;
+        n++;
+    }
+    InitializeObjectAttributes(&oa, &nm, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&f, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+        ZwWriteFile(f, NULL, NULL, NULL, &io, q, n * sizeof(*q), NULL, NULL);
+        ZwClose(f);
+    }
+    Log("sequence: %u pictures recorded, %u missed", n, missed);
+    ExFreePoolWithTag(q, TAG);
+}
 static void ScrMain(PVOID x)
 {
     PVOID ev[2] = { &gScrEvt, &gScrStop };
@@ -409,11 +457,12 @@ static void ScrStats(void)                                      // helper thread
     static ULONG n, f0, v0, c0, u0, z0, k0, quiet;
     if (gScrUp && RegGet(L"Snap", 0)) { RegSet(L"Snap", 0); Snap(); }
     if (gScrUp && RegGet(L"Tear", 0)) { RegSet(L"Tear", 0); TearTest(); }
+    if (gScrUp && RegGet(L"Seq", 0)) { RegSet(L"Seq", 0); Seq(); }
     if (!gScrUp || ++n % 40) return;
     if (gFlips - f0 || quiet++ < 3) {
         ULONG bn = gBlts, bu = BltUs();
-        Log("10 s: flips %u direct %u copies %u (%u us, most %u) refreshes %u sent %u (beat %u us) late %u moves %u waits %u holds %u of %u, given up %u window copies %u (%u us) out %d..%d spins %d", gFlips - f0, gZero - z0, gCopies - c0, gCopies - c0 ? (gCopyUs - u0) / (gCopies - c0) : 0,
-            gCopyMax, gVsyncs - v0, gKicks - k0, (ULONG)gPer / 10, gLate, gMoves, gWaits, gOffBusy, gOffAsks, gOffLate, bn, bu, gOutMin, gOutMax, gSpins);
+        Log("10 s: flips %u direct %u copies %u (%u us, most %u) refreshes %u sent %u (beat %u us) late %u moves %u waits %u (unfinished %u) holds %u of %u, given up %u window copies %u (%u us) out %d..%d spins %d", gFlips - f0, gZero - z0, gCopies - c0, gCopies - c0 ? (gCopyUs - u0) / (gCopies - c0) : 0,
+            gCopyMax, gVsyncs - v0, gKicks - k0, (ULONG)gPer / 10, gLate, gMoves, gWaits, gUnfinished, gOffBusy, gOffAsks, gOffLate, bn, bu, gOutMin, gOutMax, gSpins);
         gOutMin = 99999; gOutMax = -99999; gSpins = 0;
     }
     k0 = gKicks; f0 = gFlips; v0 = gVsyncs; c0 = gCopies; u0 = gCopyUs; z0 = gZero; gCopyMax = 0;
@@ -652,6 +701,8 @@ static NTSTATUS OnePath(const DXGKARG_ENUMVIDPNCOFUNCMODALITY *A, const DXGK_VID
         if (!pin && (A->EnumPivotType != D3DKMDT_EPT_VIDPNSOURCE || A->EnumPivot.VidPnSourceId != p->VidPnSourceId)) {
             if (!NT_SUCCESS(st = v->pfnCreateNewSourceModeSet(n, p->VidPnSourceId, &set, &f))) return st;
             for (ULONG i = 0; i < ARRAYSIZE(kSize) && NT_SUCCESS(st); i++) if (NT_SUCCESS(st = AddSource(f, set, D3DDDIFMT_X8R8G8B8, kSize[i][0], kSize[i][1]))) st = AddSource(f, set, D3DDDIFMT_A8R8G8B8, kSize[i][0], kSize[i][1]);
+            // games ask for full-screen modes in their own format, most of all red-green-blue; no modes there and some work on with 0x0
+            for (ULONG i = 0; i < ARRAYSIZE(kSize) && NT_SUCCESS(st) && !RegGet(L"OneFormat", 0); i++) if (NT_SUCCESS(st = AddSource(f, set, D3DDDIFMT_A8B8G8R8, kSize[i][0], kSize[i][1]))) st = AddSource(f, set, D3DDDIFMT_A2B10G10R10, kSize[i][0], kSize[i][1]);
             if (!NT_SUCCESS(st) || !NT_SUCCESS(st = v->pfnAssignSourceModeSet(n, p->VidPnSourceId, set))) { v->pfnReleaseSourceModeSet(n, set); return st; }
         }
     }

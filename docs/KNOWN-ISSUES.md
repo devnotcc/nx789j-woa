@@ -7,7 +7,7 @@ Windows moves interrupts between cores, and the hypervisor cannot take that. `to
 (`lockirq.ps1`). If you install by hand, do not skip it.
 
 **Graphics: what is not there.**
-- Direct3D 8/9 and 12 are not system-wide; they need the per-game shortcut.
+- Direct3D 8 and 12 are not system-wide; they need the per-game shortcut.
 - Direct3D 12 tests that still fail: ExecuteIndirect state changes, view instancing, coverage mask, border colours, and some rarer ones.
 - A single GPU job is stopped after 2-3 seconds.
 - Superposition's launcher crashes on GPUs it does not know; the benchmark itself runs.
@@ -16,6 +16,12 @@ Windows moves interrupts between cores, and the hypervisor cannot take that. `to
 **The GPU stops for about 0.4 seconds now and then under full load.**
 Seen in Counter-Strike: Global Offensive at maximum settings, about once in 15 minutes with nxgpu 7.33. The driver notices, starts the GPU
 again and repeats the job, so the game goes on. Before 7.32 it happened every 1-3 minutes and ended the game. The cause of the rest is not known.
+
+**Counter-Strike 2.**
+- It stood still for 50 seconds once on 2026-12-29, before that day's fixes. Cause unknown, not seen again since.
+- When Windows itself runs out of RAM the game can still stall for 12-20 seconds. This was only seen with a second program filling the memory on purpose.
+- Its Direct3D 11 log says that two compute shaders (`bloom_cs`, `mboit_mixed_upsample`) could not be made. The picture looks right without them.
+- Vulkan (`-vulkan -allow_third_party_software`) worked on the morning of 2026-12-29. The game has not been tried in Vulkan again with the files of that evening.
 
 **The battery gets warm under 3D load.**
 48-49 °C was measured after 15 minutes at maximum settings while charging. The GPU slows down in the same steps as under Android (from 46 °C).
@@ -76,10 +82,21 @@ automatic restart, read `C:\peach-stage1\setup\firstboot.log` and finish with PO
 **Speakers: possible tiny gaps.** In 13 minutes of video, 17 of 78,719 pieces of sound (10 ms each) were refilled late (nxaudio 0.1.1).
 Nobody has reported hearing it. The count is written to `C:\Windows\Temp\nxaudio.log` when the sound stops.
 
-**Some windowed Direct3D 10/11 programs do not start.** Programs that use the old copying swap chain (one buffer) in a window lose the
-device at their first picture. Full screen and the newer kind work.
-
 ## Fixed (for reference)
+
+**Counter-Strike: Global Offensive flickered (fixed 2026-12-29).** The game started on its next picture in the memory Windows was still about to
+show, so many pictures had only sky. The game now draws into a picture of its own, copied over in one step at the end. Recorded on the panel:
+up to 330 bad pictures in 15 s before, 0 of 1392 after. `gpu/tests/seq.py` judges such a recording (`Seq`=1 under `Services\nxdisp\Parameters`).
+
+**Counter-Strike 2 crashed or stood still (fixed 2026-12-29).** When graphics memory was refused, Turnip and DXVK went on with an empty result.
+Both now cope, and the kernel driver keeps a small reserve for them. The 15-second standstills came from throwing the whole game out of
+RAM at every refusal. Changing the resolution could also crash it, and with Vulkan it handed over more work at once than the driver allowed.
+
+**Some windowed Direct3D 10/11 programs did not start (fixed 2026-12-29).** Those with the old copying swap chain lost the device at
+their first picture.
+
+**Wi-Fi off after a few restarts with a network cable (fixed 2026-12-29).** Windows leaves Wi-Fi idle while a cable is in; `autoarm.ps1`
+counted that as a failed start. Copy the current one to `C:\peach-stage1\`.
 
 **Lower resolutions had black bars (fixed 2026-12-28).** The driver did not pass on that Windows wanted the picture stretched. It now
 fills the screen. To keep the shape instead, set `KeepShape` (DWORD) to 1 under `Services\nxdisp\Parameters`.

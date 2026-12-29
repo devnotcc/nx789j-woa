@@ -177,6 +177,8 @@ New, and so far only run on the development phone. Do steps 1 and 8 first, so th
    first switch allows it. If the game still refuses the driver, use `-insecure` instead. Servers protected by VAC will most likely
    refuse you either way, because Windows runs in test mode. The game also only accepts graphics chips from makers it knows; the
    other two switches name one. Other Source engine games may need them as well.
+
+   Counter-Strike 2 needs nothing with Direct3D 11. For Vulkan add `-vulkan -allow_third_party_software`.
 5. For big games set the Windows page file to 4-8 GB (System > About > Advanced system settings > Performance). With the small default
    one, games at high settings ran out of memory.
 

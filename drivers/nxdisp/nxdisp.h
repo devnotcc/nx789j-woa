@@ -22,7 +22,7 @@ typedef struct _ALLOC {
     LONG prim;                              // place in the list of screen pictures (gPrim), 0: none
 } ALLOC;
 
-enum { CMD_NOP, CMD_BLT, CMD_FILL, CMD_WIPE, CMD_WAIT };
+enum { CMD_NOP, CMD_BLT, CMD_FILL, CMD_WIPE, CMD_WAIT, CMD_TELL };
 #define CMD_RECTS 16
 typedef struct {
     ULONG op, n;

@@ -26,7 +26,7 @@
 #include "nxgpu_core.h"
 #include "bb.h"
 
-#define NXGPU_VER 0x00072200
+#define NXGPU_VER 0x00072700
 
 typedef struct { ULONG base, size; UCHAR from, wfrom; volatile UCHAR *va; } WIN;
 // The only physical pages this driver can reach: mapped from stage "from", writable from stage "wfrom" (99 = never).

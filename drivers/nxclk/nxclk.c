@@ -130,8 +130,24 @@ static LONG SocC10(void)
     return max;
 }
 
+// How busy the graphics chip is (nxgpu writes its figures once a second while there is work), 0 when it has nothing to do
+static ULONG GpuLoad(HANDLE h, LONG *temp)
+{
+    static ULONG was;
+    UNICODE_STRING s;
+    union { KEY_VALUE_PARTIAL_INFORMATION k; UCHAR b[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 160]; } u;
+    ULONG len, *v = (ULONG *)u.k.Data, l;
+    *temp = 0;
+    RtlInitUnicodeString(&s, L"Stats");
+    if (!h || !NT_SUCCESS(ZwQueryValueKey(h, &s, KeyValuePartialInformation, &u, sizeof(u), &len)) || u.k.DataLength < 32) return 0;
+    l = v[0] == was ? 0 : v[6];
+    was = v[0];
+    *temp = (LONG)v[7];
+    return l > 100 ? 100 : l;
+}
+
 typedef struct {
-    ULONG mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, hot, period, memMode, memLevel;
+    ULONG share, shareGpu, shareSoc, shareFl[2], mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, hot, period, memMode, memLevel;
 } CFG;
 
 static void LoadCfg(HANDLE h, CFG *c)
@@ -151,6 +167,11 @@ static void LoadCfg(HANDLE h, CFG *c)
     c->floorL = RegGetD(h, L"ThermalFloor", 5);
     c->hot = RegGetD(h, L"HotC10", 1150);
     c->period = RegGetD(h, L"PeriodMs", 15);
+    c->share = RegGetD(h, L"Share", 1);             // 1: heat goes to the graphics chip when that is what a game waits for
+    c->shareGpu = RegGetD(h, L"ShareGpuC10", 780);  // the chip slows itself down from 90 C. CS2 is as fast with 2.0/2.4 GHz as with 3.5/4.5
+    c->shareSoc = RegGetD(h, L"ShareSocC10", 860);
+    c->shareFl[0] = RegGetD(h, L"ShareFloor0", 8);  // 2.0 GHz
+    c->shareFl[1] = RegGetD(h, L"ShareFloor1", 6);  // 2.4 GHz
     c->memMode = RegGetD(h, L"MemMode", 1);
     c->memLevel = RegGetD(h, L"MemLevel", 9); if (c->memLevel > 11) c->memLevel = 11;
     for (ULONG d = 0; d < 2; d++) {
@@ -183,6 +204,10 @@ static void Worker(PVOID ctx)
     LONG last = 0, soc = -1000;
     ULONG thr = 0, peakThr = 0;
     BOOLEAN havePrev = FALSE;
+    ULONG give = 0, gl = 0, tick2 = 0;      // give: levels taken from the CPU's cap for the graphics chip
+    LONG gt = 0;
+    UNICODE_STRING gpuKey;
+    HANDLE hg;
     ULONG mem = 99, memWant, memDown = 0, memSets = 0, memErrs = 0;
     HANDLE h;
     UNREFERENCED_PARAMETER(ctx);
@@ -191,6 +216,8 @@ static void Worker(PVOID ctx)
     h = OpenKey(&gKey, KEY_ALL_ACCESS);
     if (!h) PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
     LoadCfg(h, &c);
+    RtlInitUnicodeString(&gpuKey, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\nxgpu");
+    hg = OpenKey(&gpuKey, KEY_READ);
 
     for (;;) {
         LARGE_INTEGER wait;
@@ -227,6 +254,7 @@ static void Worker(PVOID ctx)
             ULONG fl = c.floorL < c.maxL[d] ? c.floorL : c.maxL[d];
             cap[d] = c.maxL[d] > thr ? c.maxL[d] - thr : 0;
             if (cap[d] < fl) cap[d] = fl;
+            if (give && cap[d] > c.shareFl[d]) cap[d] = cap[d] >= c.shareFl[d] + give ? cap[d] - give : c.shareFl[d];
             if (soc >= (LONG)c.hot && cap[d] > 4) cap[d] = 4;   // last-resort failsafe, only if firmware fails
         }
 
@@ -269,6 +297,19 @@ static void Worker(PVOID ctx)
             if (memWant != mem) { memDown = 0; if (MemSet(memWant)) { mem = memWant; memSets++; } else memErrs++; }
         }
 
+        // Games keep six or seven cores spinning at 3.5-4.5 GHz (104 C) while the picture waits for the graphics chip, which sits in the same heat
+        // and slows down to 340 MHz. While a game uses the chip, the CPU gives up a level a second until both have room, and gets them back when
+        // it is cooler; without work for the chip it gets them back three at a time.
+        if (++tick2 % (1000 / c.period) == 0) {
+            if (!hg) hg = OpenKey(&gpuKey, KEY_READ);
+            gl = GpuLoad(hg, &gt);
+            BOOLEAN warm = gt >= (LONG)c.shareGpu || soc >= (LONG)c.shareSoc, hot = gt >= (LONG)c.shareGpu + 70 || soc >= (LONG)c.shareSoc + 120;
+            if (!c.share || gl < 50) give = give > 3 ? give - 3 : 0;
+            else if (hot || (warm && gl >= 80)) { if (give < 12) give++; }          // warm: only while the chip is what the picture waits for
+            else if (give && (gl < 65 || (gt < (LONG)c.shareGpu - 50 && soc < (LONG)c.shareSoc - 50))) give--;
+            RegSet(h, L"Give", give); RegSet(h, L"GpuLoad", gl); RegSet(h, L"GpuC10", (ULONG)gt);
+        }
+
         if (++ticks % (1000 / c.period) == 0) {
             LoadCfg(h, &c);
             for (d = 0; d < 2; d++) {
@@ -289,6 +330,7 @@ static void Worker(PVOID ctx)
         wait.QuadPart = -10000LL * c.period;
         if (KeWaitForSingleObject(&gStop, Executive, KernelMode, FALSE, &wait) == STATUS_SUCCESS) break;
     }
+    if (hg) ZwClose(hg);
     ZwClose(h);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

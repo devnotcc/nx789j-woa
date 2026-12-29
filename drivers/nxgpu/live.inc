@@ -19,7 +19,7 @@
 #define IO_SPRELEASE     IO(10)
 #define IO_SPBIND        IO(11)
 #define IO_MAP           IO(12)
-#define IB_MAX           256
+#define IB_MAX           1024          // one job; Counter-Strike 2 (Vulkan) hands over 502 at once. The ring (8192 words, 4 each) has room for ~2000
 
 typedef struct { ULONGLONG va; ULONG words, zero; } IB;
 
@@ -29,7 +29,12 @@ typedef struct { ULONGLONG va; ULONG words, zero; } IB;
 #define V_STEPS          (V_GB * 16384)
 #define V_SMALL          (V_STEPS - 32768)
 #define ALLOC_MAX        (1024u << 20)
-#define TOTAL_MAX        (5ULL << 30)       // all clients together; the phone has 12 GB
+#define TOTAL_MAX        (7ULL << 30)       // all clients together; the phone has 12 GB, and nxdisp tells games of half of it
+#define TOTAL_EASY       (5ULL << 30)       // from here on only while Windows has KEEP_MB left
+#define KEEP_MB          400u
+#define SMALL            (1ULL << 20)       // up to this much at a time is the Vulkan driver's own (commands, shaders): it can't go on without, so it may use what
+#define KEEP_SMALL_MB    120u               // is kept back from pictures. CS2 died when a game had filled the memory (null command buffer in tu_CmdBindPipeline)
+#define TOTAL_SMALL      (256ULL << 20)
 #define IDLE_MS          5000
 #define HANG_MS          2000
 #define FENCE_VA         0x01300100u
@@ -77,8 +82,21 @@ static ULONG gHangLog;
 static void Run(ULONG stage);
 static void ResetState(void);
 
-static void GpuLock(void) { KeWaitForSingleObject(&gLock, Executive, KernelMode, FALSE, NULL); }
-static void GpuUnlock(void) { KeReleaseMutex(&gLock, FALSE); }
+// Who keeps the lock longest: the longest time in ms and the line that took it (registry LockMost, by the Stock thread)
+static ULONG gLockDeep, gLockLine, gLockMost, gLockMostAt;
+static ULONGLONG gLockT;
+static ULONGLONG NowMs(void);
+static void GpuLockAt(ULONG line)
+{
+    KeWaitForSingleObject(&gLock, Executive, KernelMode, FALSE, NULL);
+    if (!gLockDeep++) { gLockLine = line; gLockT = NowMs(); }
+}
+static void GpuUnlock(void)
+{
+    if (!--gLockDeep) { ULONG ms = (ULONG)(NowMs() - gLockT); if (ms > gLockMost) { gLockMost = ms; gLockMostAt = gLockLine; } }
+    KeReleaseMutex(&gLock, FALSE);
+}
+#define GpuLock() GpuLockAt(__LINE__)
 static ULONGLONG NowMs(void)
 {
     LARGE_INTEGER f, t = KeQueryPerformanceCounter(&f);
@@ -449,7 +467,8 @@ static PMDL PagesAny(BOOLEAN ranged, SIZE_T size, MEMORY_CACHING_TYPE ct, ULONG 
 static const struct { ULONG size; BOOLEAN cached; ULONG want; } kStock[] = { { 0x4000, FALSE, 40 }, { 0x20000, FALSE, 40 }, { 0x8000, FALSE, 16 }, { 0x2000, FALSE, 8 }, { 0x10000, FALSE, 8 },
     { PIECE << 12, FALSE, 40 }, { 0x1000000, TRUE, 2 } };
 static PMDL gStock[ARRAYSIZE(kStock)][40];
-static ULONG gStockN[ARRAYSIZE(kStock)], gHits, gLate, gNewUs, gNewMost, gShortN, gVaN;
+static ULONG gStockN[ARRAYSIZE(kStock)], gHits, gLate, gNewUs, gNewMost, gShortN, gVaN, gFullN;
+static volatile ULONG gFreeMb = 0xFFFFFFFF;       // as the Stock thread saw it, at most a second ago
 static FAST_MUTEX gStockLock;
 static KEVENT gStockEvt;
 static PVOID gStockThread;
@@ -638,7 +657,8 @@ static VOID Stock(PVOID ctx)
         OldFree();
         HangWrite();
         Who();
-        mb = FreeMb();
+        gFreeMb = mb = FreeMb();
+        { static ULONG was; ULONG v[4] = { gLockMost, gLockMostAt, gNewMost / 1000, mb }; if (gLockMost != was) { was = gLockMost; Set(L"LockMost", REG_BINARY, v, sizeof(v)); } }
         idle = !gLastNew || NowMs() - gLastNew > 20000 || (gShortAt && NowMs() - gShortAt < 5000) || (low && KeReadStateEvent(low));
         gParkOk = !idle && mb > (gParkOk ? 640u : 1024u);
         ParkFree(!gParkOk);
@@ -739,8 +759,9 @@ static MEM *MemNew(ULONGLONG size, BOOLEAN cached)      // one reference for the
     m->size = (ULONG)size; m->cached = cached; m->refs = 1;
     GpuLock();
     if (gTotal + size > TOTAL_MAX && gZomb) { Quiet(); Reap(); }
-    if (gTotal + size > TOTAL_MAX) { GpuUnlock(); ExFreePoolWithTag(m, 'gPxN'); return NULL; }
+    if (gTotal + size > TOTAL_MAX + (size <= SMALL ? TOTAL_SMALL : 0) || (gTotal + size > TOTAL_EASY && gFreeMb < (size <= SMALL ? KEEP_SMALL_MB : KEEP_MB))) { gFullN++; GpuUnlock(); ExFreePoolWithTag(m, 'gPxN'); return NULL; }
     gTotal += size;
+    { ULONG mb = (ULONG)((size + 0xFFFFF) >> 20), f = gFreeMb; if (size >= 1u << 20) gFreeMb = f > mb ? f - mb : 0; }     // a program can take 1 GB before the next look
     GpuUnlock();
     m->mdl = PagesGet(size, ct, &clean);
     if (!m->mdl) { OldFree(); m->mdl = PagesGet(size, ct, &clean); }
@@ -1096,7 +1117,7 @@ static void Batt(void)
 static void Stats(void)                     // once a second while there is work, for the people who tune this
 {
     static ULONG k, was;
-    ULONG v[21] = { gJobs, gRingN, gCpuN, gSwitchUs, gLockUs, gDown ? 0 : kMHz[gSpeed], gLoad, gTempNow, gBigN, gPageN, gSlowN, gHits, gLate, gNewUs, gNewMost, gParkN, gParkMost, gParkOk, (ULONG)(gTotal >> 20), gShortN, gVaN };
+    ULONG v[23] = { gJobs, gRingN, gCpuN, gSwitchUs, gLockUs, gDown ? 0 : kMHz[gSpeed], gLoad, gTempNow, gBigN, gPageN, gSlowN, gHits, gLate, gNewUs, gNewMost, gParkN, gParkMost, gParkOk, (ULONG)(gTotal >> 20), gShortN, gVaN, gFullN, gFreeMb };
     if (++k % 50 || gJobs == was) return;
     was = gJobs;
     Set(L"Stats", REG_BINARY, v, sizeof(v));
@@ -1144,7 +1165,7 @@ static NTSTATUS SubmitRaw(CLIENT *c, const IB *ib, ULONG n, ULONG f)
 
 static NTSTATUS Submit(CLIENT *c, const IB *ib, ULONG n, ULONG *fence)      // n command buffers as one job
 {
-    BUF *b;
+    BUF *b, *l = NULL;
     ULONG f, i, tries;
     NTSTATUS st;
     if (!n || n > IB_MAX) return STATUS_INVALID_PARAMETER;
@@ -1152,9 +1173,11 @@ static NTSTATUS Submit(CLIENT *c, const IB *ib, ULONG n, ULONG *fence)      // n
         ULONGLONG va = ib[i].va;
         ULONG words = ib[i].words;
         if ((va & 3) || !words || words > 0xFFFFF) return STATUS_INVALID_PARAMETER;
+        if (l && va >= l->va && va - l->va < l->size && (ULONGLONG)words * 4 <= l->size - (va - l->va)) continue;     // mostly the same buffer as before
         for (b = c->bufs; b; b = b->next)
             if (va >= b->va && va - b->va < b->size && (ULONGLONG)words * 4 <= b->size - (va - b->va)) break;
         if (!b) return STATUS_ACCESS_DENIED;
+        l = b;
     }
     for (tries = 0; ; tries++) {            // again if somebody else's job stopped the GPU in the meantime
         if (c->gen != gGen || gStopped || tries == 5) return STATUS_DEVICE_NOT_READY;

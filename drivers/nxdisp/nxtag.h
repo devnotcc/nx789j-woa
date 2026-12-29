@@ -24,7 +24,9 @@ typedef struct _NX_TAG {
     unsigned source;                        // screen number of a primary
     unsigned hz_num, hz_den;
     unsigned layout;                        // Direct3D part only: 0 linear
-    unsigned bind, misc, usage, mips, layers;
+    unsigned bind, misc;
+    unsigned mode_fmt;                      // D3DDDIFORMAT of the screen mode this picture is for when the picture itself has another one, else 0
+    unsigned mips, layers;
     unsigned turn;                          // direction of a primary as Windows gave it: 0/1 upright, 2 90, 3 180, 4 270 degrees
     unsigned mode_w, mode_h;                // the screen mode this picture is for when that is not the panel's own size, else 0
 } NX_TAG;
@@ -32,6 +34,9 @@ typedef struct _NX_TAG {
 // Command buffer of the Direct3D part: Windows' queue goes on only when this event is set (= the GPU has finished the picture)
 #define NX_WAIT_MAGIC    0x5457584Eu        // 'NXWT'
 typedef struct { unsigned magic, zero; unsigned long long event; } NX_WAIT;
+// The same the other way round: the queue sets the event when it gets there. Sent with a picture in the allocation list as "written to":
+// Windows lets that through only when nobody shows or composes the picture any more.
+#define NX_TELL_MAGIC    0x4C54584Eu        // 'NXTL'
 
 // Escape: is the screen picture in that memory still shown, or waiting to be? If so the event is set as soon as it is not.
 #define NX_OFF_MAGIC     0x464F584Eu        // 'NXOF'

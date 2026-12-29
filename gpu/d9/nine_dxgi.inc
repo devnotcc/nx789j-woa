@@ -2,6 +2,8 @@
 // at the end of dxgi.c
 #include "nine.h"
 int nx9_wait_in_kernel(void *dev, HANDLE event) { if (!nx_wait_in_kernel(dev, event)) return 0; nx_keep_event(event); return 1; }
+HANDLE nx9_tell(void *dev, unsigned alloc, int *resident) { bool r = *resident != 0; HANDLE ev = nx_tell(dev, alloc, &r); *resident = r; return ev; }
+void nx9_tell_wait(HANDLE event) { nx_tell_wait(event); }
 HANDLE nx9_off(void *dev, uint64_t name, unsigned *fit)
 {
     VIRTIO_WDDM_Device *device = dev;

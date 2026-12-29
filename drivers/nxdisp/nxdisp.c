@@ -152,7 +152,7 @@ static void GpuConnectOnce(void)
 // ---- helper thread: log, boot guard ----------------------------------------------------------------------------------------
 static KEVENT gHelpStop;
 static PVOID gHelper;
-static ULONG gSubmits, gDone, gWaits, gLateWaits, gBlts;
+static ULONG gSubmits, gDone, gWaits, gLateWaits, gUnfinished, gBlts;
 static LONGLONG gBltT;
 static ULONG BltUs(void) { LARGE_INTEGER f; KeQueryPerformanceCounter(&f); ULONG u = gBlts ? (ULONG)(gBltT * 1000000 / f.QuadPart / gBlts) : 0; gBltT = 0; gBlts = 0; return u; }
 static void BlHeat(void);
@@ -358,7 +358,7 @@ static BOOLEAN RedFirst(ULONG f) { return f == 32 || f == 33; }        // A8B8G8
 void Copy(const CMD *c, PUCHAR s, ULONG sp, ULONG sf, ULONG sw, ULONG sh, PUCHAR d, ULONG dp, ULONG df, ULONG dw, ULONG dh)
 {
     LONG cw = c->s.right - c->s.left, ch = c->s.bottom - c->s.top, ow = c->d.right - c->d.left, oh = c->d.bottom - c->d.top;
-    BOOLEAN swap = RedFirst(sf) != RedFirst(df), same = cw == ow && ch == oh;
+    BOOLEAN swap = RedFirst(sf) != RedFirst(df), same = cw == ow && ch == oh, ten = sf == 31 && df != 31;    // 31: ten bits each, red lowest
     if (cw <= 0 || ch <= 0 || ow <= 0 || oh <= 0) return;
     for (ULONG i = 0; i < (c->n ? c->n : 1); i++) {
         RECT r = c->n ? c->r[i] : c->d;
@@ -371,11 +371,14 @@ void Copy(const CMD *c, PUCHAR s, ULONG sp, ULONG sf, ULONG sw, ULONG sh, PUCHAR
             if (sy < 0 || sy >= (LONG)sh) continue;
             if (same) { x0 = max(x0, -dx); x1 = min(x1, (LONG)sw - dx); }
             if (x1 <= x0) continue;
-            if (same && !swap) { RtlCopyMemory(o + x0, in + x0 + dx, (SIZE_T)(x1 - x0) * 4); continue; }
+            if (same && !swap && !ten) { RtlCopyMemory(o + x0, in + x0 + dx, (SIZE_T)(x1 - x0) * 4); continue; }
             for (LONG x = x0; x < x1; x++) {
                 LONG sx = same ? x + dx : c->s.left + (LONG)((LONGLONG)(x - c->d.left) * cw / ow);
                 ULONG v = sx >= 0 && sx < (LONG)sw ? in[sx] : 0;
-                o[x] = swap ? (v & 0xFF00FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16) : v;
+                if (ten) {
+                    ULONG red = (v >> 2) & 0xFF, green = (v >> 12) & 0xFF, blue = (v >> 22) & 0xFF;
+                    o[x] = 0xFF000000 | green << 8 | (RedFirst(df) ? blue << 16 | red : red << 16 | blue);
+                } else o[x] = swap ? (v & 0xFF00FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16) : v;
             }
         }
     }
@@ -399,16 +402,29 @@ static void Execute(const CMD *c)
     case CMD_WAIT: {                                            // a program's picture that the GPU is still drawing
         LARGE_INTEGER t;
         t.QuadPart = -100000;               // 10 ms at a time: Windows ends a program only after its queue is empty, so look if it is on its way out
-        static PEPROCESS late;              // was killed while drawing, most likely: nobody will ever report the rest of its pictures
-        ULONG n = 0, most = c->proc == late ? 2 : 100;
-        while (KeWaitForSingleObject(c->event, Executive, KernelMode, FALSE, &t) == STATUS_TIMEOUT && !PsGetProcessExitProcessCalled(c->proc) && ++n < most) ;
-        if (n == 100 && gLateWaits++ < 20) Log("a picture took over a second");
-        if (n >= most) late = c->proc; else if (c->proc == late) late = NULL;
+        // A program whose GPU thread was killed never reports the rest of its pictures: after three full seconds in a row for nothing it
+        // gets 50 ms each. One picture that arrives at all ends that. (Before: one slow picture, a map being loaded, was enough, and it
+        // took a picture under 20 ms to get out of it: CS:GO at 20..27 ms was copied half drawn from then on, the screen flickered.)
+        static PEPROCESS late;
+        static ULONG lates;
+        ULONG n = 0, most = c->proc == late && lates >= 3 ? 5 : 100;
+        BOOLEAN came;
+        while (!(came = KeWaitForSingleObject(c->event, Executive, KernelMode, FALSE, &t) == STATUS_SUCCESS) && !PsGetProcessExitProcessCalled(c->proc) && ++n < most) ;
+        if (came) { if (c->proc == late) { late = NULL; lates = 0; } }
+        else if (n >= most) {
+            if (c->proc != late) { late = c->proc; lates = 0; }
+            lates++; gUnfinished++;
+            if (gLateWaits++ < 20) Log("a picture is not finished after %u ms, shown as it is", n * 10);
+        }
         ObDereferenceObject(c->event);
         ObDereferenceObject(c->proc);
         gWaits++;
         break;
     }
+    case CMD_TELL:                                              // a program may draw on this picture again
+        KeSetEvent(c->event, 2, FALSE);
+        ObDereferenceObject(c->event);
+        break;
     case CMD_WIPE:
         if (ViewOf(c->dst, 0, &d)) {
             SIZE_T n = min(c->bytes, c->dst->mem ? c->dst->t.size : c->dst->bytes) / 4;
@@ -481,7 +497,7 @@ static void WorkerMain(PVOID x)
             BOOLEAN r;
             for (ULONG o = 0; o + sizeof(CMD) <= gQ[i].bytes; o += sizeof(CMD)) {
                 const CMD *c = (const CMD *)(gQ[i].p + o);
-                BOOLEAN draws = c->op != CMD_WAIT;              // pictures must not change places while they are drawn on
+                BOOLEAN draws = c->op != CMD_WAIT && c->op != CMD_TELL;              // pictures must not change places while they are drawn on
                 if (draws) ExAcquireFastMutex(&gMoveLock);
                 Execute(c);
                 if (draws) ExReleaseFastMutex(&gMoveLock);
@@ -606,6 +622,14 @@ static ULONGLONG Ram(void)
     ExFreePool(r);
     return ram;
 }
+// What Windows calls graphics memory. Games fill it to the brim (Windows cannot see what the Direct3D part has taken, so it always tells
+// them "nothing used"), and the same memory has to hold Windows and the game itself: three tenths. SharedMB: another size.
+static ULONGLONG Shared(void)
+{
+    ULONG mb = RegGet(L"SharedMB", 0);
+    ULONGLONG n = mb ? (ULONGLONG)mb << 20 : Ram() / 10 * 3;
+    return min(n & ~0xFFFFFULL, AP_SIZE);
+}
 static ULONG gWddm = 0x1300;                                    // Parameters\\Wddm: 0x2400 (Task Manager shows everything) or 0x1300
 static NTSTATUS AdapterInfo(const DXGKARG_QUERYADAPTERINFO *q)
 {
@@ -643,7 +667,7 @@ static NTSTATUS AdapterInfo(const DXGKARG_QUERYADAPTERINFO *q)
         s->PagingBufferSize = 16 * PAGE_SIZE;
         d->BaseAddress.QuadPart = AP_BASE;                      // only addresses: this is what may be shared, not memory taken away
         d->Size = AP_SIZE;
-        d->CommitLimit = min(Ram() / 2 & ~0xFFFFFULL, AP_SIZE);
+        d->CommitLimit = Shared();
         d->Flags.Aperture = 1;
         d->Flags.CacheCoherent = 1;
         d->Flags.DirectFlip = RegGet(L"DirectFlip", 0) != 0;
@@ -671,7 +695,7 @@ static NTSTATUS AdapterInfo(const DXGKARG_QUERYADAPTERINFO *q)
         s->PagingBufferSize = 16 * PAGE_SIZE;
         d->BaseAddress.QuadPart = AP_BASE;
         d->Size = AP_SIZE;
-        d->CommitLimit = min(Ram() / 2 & ~0xFFFFFULL, AP_SIZE);
+        d->CommitLimit = Shared();
         d->Flags.Aperture = 1;
         d->Flags.CacheCoherent = 1;
         return STATUS_SUCCESS;
@@ -840,7 +864,7 @@ static NTSTATUS APIENTRY DescribeAllocation(const HANDLE h, DXGKARG_DESCRIBEALLO
     ALLOC *a = A->hAllocation;
     UNREFERENCED_PARAMETER(h);
     A->Width = a->t.mode_w ? a->t.mode_w : a->t.width; A->Height = a->t.mode_h ? a->t.mode_h : a->t.height;
-    A->Format = a->t.format ? (D3DDDIFORMAT)a->t.format : D3DDDIFMT_X8R8G8B8;
+    A->Format = a->t.mode_fmt ? (D3DDDIFORMAT)a->t.mode_fmt : a->t.format ? (D3DDDIFORMAT)a->t.format : D3DDDIFMT_X8R8G8B8;
     A->MultisampleMethod.NumSamples = A->MultisampleMethod.NumQualityLevels = 0;
     A->RefreshRate.Numerator = ScrHz(); A->RefreshRate.Denominator = 1;
     A->PrivateDriverFormatAttribute = 0;
@@ -897,7 +921,14 @@ static NTSTATUS APIENTRY OpenAllocation(const HANDLE d, const DXGKARG_OPENALLOCA
         RtlZeroMemory(&g, sizeof(g));
         g.hObject = A->pOpenAllocation[i].hAllocation;
         g.Type = DXGK_HANDLE_ALLOCATION;
-        A->pOpenAllocation[i].hDeviceSpecificAllocation = gDx.DxgkCbGetHandleData(&g);
+        if (gWddm >= 0x2000) {              // since model 2.0 Windows answers the old question with NULL, and Present would not know its pictures
+            DXGKARGCB_RELEASEHANDLEDATA r = { 0 };
+            PVOID a = gDx.DxgkCbAcquireHandleData(&g, &r.ReleaseHandle);
+            r.Type = DXGK_HANDLE_ALLOCATION;
+            if (a) gDx.DxgkCbReleaseHandleData(r);
+            A->pOpenAllocation[i].hDeviceSpecificAllocation = a;
+        } else A->pOpenAllocation[i].hDeviceSpecificAllocation = gDx.DxgkCbGetHandleData(&g);
+        if (!A->pOpenAllocation[i].hDeviceSpecificAllocation) return STATUS_INVALID_PARAMETER;
     }
     return STATUS_SUCCESS;
 }
@@ -911,13 +942,14 @@ static NTSTATUS APIENTRY Render(const HANDLE c, DXGKARG_RENDER *A)      // Direc
     PVOID ev;
     UNREFERENCED_PARAMETER(c);
     __try { if (A->CommandLength >= sizeof(w)) RtlCopyMemory(&w, A->pCommand, sizeof(w)); } __except (EXCEPTION_EXECUTE_HANDLER) { w.magic = 0; }
-    if (w.magic != NX_WAIT_MAGIC) return STATUS_ILLEGAL_INSTRUCTION;
+    BOOLEAN tell = w.magic == NX_TELL_MAGIC;
+    if (w.magic != NX_WAIT_MAGIC && !tell) return STATUS_ILLEGAL_INSTRUCTION;
     if (A->DmaSize < 4 || !m || A->DmaBufferPrivateDataSize < sizeof(*m)) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    if (!NT_SUCCESS(ObReferenceObjectByHandle((HANDLE)w.event, SYNCHRONIZE, *ExEventObjectType, UserMode, &ev, NULL))) return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(ObReferenceObjectByHandle((HANDLE)w.event, tell ? EVENT_MODIFY_STATE : SYNCHRONIZE, *ExEventObjectType, UserMode, &ev, NULL))) return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(m, sizeof(*m));
-    m->op = CMD_WAIT; m->event = ev;
-    m->proc = PsGetCurrentProcess(); ObReferenceObject(m->proc);
-    *(ULONG *)A->pDmaBuffer = CMD_WAIT;
+    m->op = tell ? CMD_TELL : CMD_WAIT; m->event = ev;
+    if (!tell) { m->proc = PsGetCurrentProcess(); ObReferenceObject(m->proc); }
+    *(ULONG *)A->pDmaBuffer = m->op;
     A->pDmaBuffer = (PUCHAR)A->pDmaBuffer + 4;
     A->pDmaBufferPrivateData = m + 1;
     return STATUS_SUCCESS;

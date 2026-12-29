@@ -53,6 +53,11 @@ struct Res {
     std::vector<Rc<DxvkImage>> scan;                // upright pictures for the panel when the program's own have another size or direction
     Rc<DxvkSwapchainBlitter> blit;
     UINT turn = 0;
+    bool away = false; int resident = 0;            // a single picture handed to Windows, not asked back yet
+    HANDLE ticket = nullptr;                        // set when Windows' queue has copied it
+    HANDLE winTicket[3] = { };
+    Com<IDirect3DSurface9> out;                     // the shared picture itself; tex or plain[0] is then a private one the program draws on
+    ~Res() { if (ticket) CloseHandle(ticket); for (HANDLE t : winTicket) if (t) CloseHandle(t); }
     std::vector<NX9_PIC> win; std::vector<Com<D3D9Surface>> winSurf; UINT winAt = 0;      // copies for a window: only these are known to the kernel
 
     D3D9CommonBuffer *buf() { return vb != nullptr ? vb->GetCommonBuffer() : ib != nullptr ? ib->GetCommonBuffer() : nullptr; }
@@ -74,6 +79,10 @@ struct Res {
         return s;
     }
 };
+
+struct NxNine;
+static Com<D3D9Surface> makeOwn(NxNine *d, D3D9_COMMON_TEXTURE_DESC *c);
+static Com<IDirect3DBaseTexture9> makeOwnTex(NxNine *d, D3D9CommonTexture *like);
 
 struct NxNine {
     Adapter *ad;
@@ -101,6 +110,32 @@ struct NxNine {
     {
         HANDLE ev = nx9_off(k, name, fit);
         if (ev) dev->EmitCs([ev] (DxvkContext *) { WaitForSingleObject(ev, 60); CloseHandle(ev); });
+    }
+    Res *rt0 = nullptr;                             // bound as the first target
+    // The GPU work that follows waits for this ticket
+    void hold(HANDLE &ev) { if (ev) dev->EmitCs([ev] (DxvkContext *) { nx9_tell_wait(ev); }); ev = nullptr; }
+    // Before a picture is drawn on again that Windows was given
+    void back(Res *r, bool binds = false)
+    {
+        if (r) hold(r->ticket);
+        if (!r || !r->away) return;
+        r->away = false;
+        // From the second picture on the program draws on a private picture, copied into the shared one at the end. The GPU runs all jobs one
+        // after the other, so the compositor finds the shared one before or after that copy, never half drawn. Waiting until it lets go of
+        // it instead (nx9_tell) cost up to half the pictures per second.
+        if (r->out == nullptr && r->mips == 1 && !r->f.CubeMap && !r->f.Volume && (r->tex != nullptr || r->plain.size() == 1) && (binds || r != rt0)) {
+            Com<IDirect3DSurface9> old = r->surf(0);
+            try {
+                if (r->tex != nullptr) r->tex = makeOwnTex(this, GetCommonTexture(r->tex.ptr()));
+                else { D3D9_COMMON_TEXTURE_DESC c = *r->plain[0]->GetCommonTexture()->Desc(); r->plain[0] = makeOwn(this, &c); }
+                r->out = old;
+                dev->StretchRect(old.ptr(), nullptr, r->surf(0).ptr(), nullptr, D3DTEXF_NONE);
+                FEW(4, "9: %ux%u: drawn privately from now on", r->w, r->h);
+            } catch (const DxvkError &e) { ERR("9: no private picture: %s", e.message().c_str()); }
+        }
+        if (r->out != nullptr) return;
+        r->ticket = nx9_tell(k, r->pic[0].alloc, &r->resident);
+        hold(r->ticket);
     }
     // Hands everything over; Windows' queue goes on with the present when the GPU has finished it
     HRESULT finish()
@@ -292,6 +327,16 @@ static Com<D3D9Surface> makeSurface(NxNine *d, D3D9_COMMON_TEXTURE_DESC *c, uint
     s->GetCommonTexture()->ClearDirtyBoxes();
     return s;
 }
+namespace dxvk { static Com<D3D9Surface> makeOwn(NxNine *d, D3D9_COMMON_TEXTURE_DESC *c) { return ::makeSurface(d, c, 0); }
+static Com<IDirect3DBaseTexture9> makeOwnTex(NxNine *d, D3D9CommonTexture *like)
+{
+    D3D9_COMMON_TEXTURE_DESC c = *like->Desc();
+    Com<IDirect3DBaseTexture9> t = new D3D9Texture2D(d->dev.ptr(), &c, false, nullptr);
+    d->dev->IncrementLosableCounter();
+    d->fresh()->InitTexture(GetCommonTexture(t.ptr()));
+    GetCommonTexture(t.ptr())->ClearDirtyBoxes();
+    return t;
+} }
 static HRESULT primary(NxNine *d, Res *r, const D3DDDIARG_CREATERESOURCE *a, D3D9_COMMON_TEXTURE_DESC *c)
 {
     UINT turn = a->Rotation == D3DDDI_ROTATION_90 ? 3 : a->Rotation == D3DDDI_ROTATION_180 ? 2 : a->Rotation == D3DDDI_ROTATION_270 ? 1 : 0;
@@ -511,6 +556,7 @@ FN(Blt, const D3DDDIARG_BLT *a)
     NxNine *d = D(h); Res *t = R(a->hDstResource), *s = R(a->hSrcResource);
     bool ts = !t->sys.empty(), ss = !s->sys.empty();
     HRESULT hr = S_OK;
+    d->back(t);
     FEW(12, "9: blt %p/%u %ld,%ld-%ld,%ld to %p/%u %ld,%ld-%ld,%ld flags %x", (void *)s, a->SrcSubResourceIndex, a->SrcRect.left, a->SrcRect.top, a->SrcRect.right, a->SrcRect.bottom,
         (void *)t, a->DstSubResourceIndex, a->DstRect.left, a->DstRect.top, a->DstRect.right, a->DstRect.bottom, a->Flags.Value);
     if (ts && ss) {
@@ -533,6 +579,7 @@ FN(Blt, const D3DDDIARG_BLT *a)
 FN(ColorFill, const D3DDDIARG_COLORFILL *a)
 {
     NxNine *d = D(h); Res *t = R(a->hResource);
+    d->back(t);
     Com<IDirect3DSurface9> s = t->sys.empty() ? t->surf(a->SubResourceIndex) : nullptr;
     if (s == nullptr) { FEW(3, "9: ColorFill of memory"); return S_OK; }
     HRESULT hr = d->dev->ColorFill(s.ptr(), &a->DstRect, a->Color);
@@ -663,6 +710,8 @@ FN(SetClip, const D3DDDIARG_SETCLIPPLANE *a) { return D(h)->dev->SetClipPlane(a-
 FN(SetRt, const D3DDDIARG_SETRENDERTARGET *a)
 {
     NxNine *d = D(h);
+    if (a->RenderTargetIndex == 0) d->rt0 = R(a->hRenderTarget);
+    if (a->hRenderTarget) d->back(R(a->hRenderTarget), true);
     Com<IDirect3DSurface9> s = a->hRenderTarget ? R(a->hRenderTarget)->surf(a->SubResourceIndex) : nullptr;
     D3DVIEWPORT9 v; RECT r;
     d->dev->GetViewport(&v); d->dev->GetScissorRect(&r);
@@ -783,6 +832,7 @@ static HRESULT windowCopy(NxNine *d, Res *s, UINT i, D3DKMT_HANDLE &from)
         s->winSurf.push_back(makeSurface(d, &c, p.image));
         s->winAt = UINT(s->win.size()) - 1;
     } else s->winAt = (s->winAt + 1) % 3;
+    d->hold(s->winTicket[s->winAt]);
     from = s->win[s->winAt].alloc;
     return d->dev->StretchRect(src.ptr(), nullptr, s->winSurf[s->winAt].ptr(), nullptr, D3DTEXF_NONE);
 }
@@ -797,6 +847,9 @@ FN(Present, const D3DDDIARG_PRESENT *a)
         d->waitOff(s->pic[i].name, &fit);
         d->toPanel(s, i, fit);
     }
+    if (s && s->out != nullptr) {
+        if (FAILED(hr = d->dev->StretchRect(s->surf(0).ptr(), nullptr, s->out.ptr(), nullptr, D3DTEXF_NONE))) FEW(5, "9: copy to the shared picture: 0x%08lx", hr);
+    }
     D3DKMT_HANDLE from = s && i < s->pic.size() ? s->pic[i].alloc : 0;
     if (s && s->pic.empty() && FAILED(hr = windowCopy(d, s, i, from))) return hr;
     if (FAILED(hr = d->finish())) return hr;
@@ -806,6 +859,14 @@ FN(Present, const D3DDDIARG_PRESENT *a)
     p.hContext = nx9_ctx(d->k);
     hr = d->cb.pfnPresentCb(d->rt, &p);
     if (FAILED(hr)) FEW(5, "9: present 0x%x to 0x%x: 0x%08lx", p.hSrcAllocation, p.hDstAllocation, hr);
+    // One shared picture of several (full screen composed by Windows): the compositor reads it itself, although Windows calls it a copy
+    if (s && s->f.SharedResource && s->scan.empty() && s->pic.size() == 1 && SUCCEEDED(hr)) s->away = true;
+    else if (a->Flags.Blt && s && SUCCEEDED(hr)) {
+        if (!s->pic.empty()) d->back(s);            // presented twice without being drawn on
+        int none = 0; HANDLE ev = nx9_tell(d->k, 0, &none);
+        if (s->pic.empty()) { if (ev) { if (s->winTicket[s->winAt]) CloseHandle(s->winTicket[s->winAt]); s->winTicket[s->winAt] = ev; } }
+        else { s->ticket = ev; if (s == d->rt0) d->back(s); }
+    }
     // Two pictures ahead of the GPU at most: less delay, and fewer addresses used by a 32-bit program (each picture holds its own constants and new textures)
     constexpr uint64_t ahead = 2;
     if (d->doneAt > ahead) d->done->wait(d->doneAt - ahead);

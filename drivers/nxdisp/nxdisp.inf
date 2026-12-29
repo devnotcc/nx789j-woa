@@ -48,6 +48,8 @@ HKR,,OpenGLDriverNameWow,0x00010000,"%13%\nxgl32.dll"
 HKR,,OpenGLVersionWow,0x00010001,1
 HKR,,OpenGLFlagsWow,0x00010001,1
 HKR,,VgaCompatible,0x00010001,0
+; the share of the RAM (percent) Windows tells programs they may fill as graphics memory; its own half is too much here
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager",SystemPartitionCommitLimitPercentage,0x00010001,30
 [I.Services]
 AddService=nxdisp,2,S
 [S]

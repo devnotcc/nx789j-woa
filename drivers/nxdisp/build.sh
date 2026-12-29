@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+O=/c/zte/woa-redmagic/gpu/out/nxd3d.dll; [ "$(stat -c %s "$O")" -gt 12000000 ] || { echo "error: nxd3d.dll is half a file (ARM64 only): run gpu/bu64.sh to the end"; exit 1; }
 # On the PC: build and sign the nxdisp package (package/).  usage: build.sh [noumd]
 set -e; cd /c/zte/woa-redmagic/drivers; P=nxdisp/package; mkdir -p $P; rm -f nxdisp/nxdisp.sys $P/nxdisp.cat
 MSYS_NO_PATHCONV=1 timeout 100 wsl -u dev -e bash -lc 'cd /mnt/c/zte/woa-redmagic/drivers; GS=1 LIBS="displib.lib ntstrsafe.lib bufferoverflowfastfailk.lib /mnt/c/zte/woa-redmagic/sdk/pkg/sdkarm64/c/um/arm64/arm64rt.lib" bash build.sh nxdisp 2>&1 | grep -A3 "error\|warning: [^e]\|sys$" | tail -40' 2>&1 | tr -d '\000'

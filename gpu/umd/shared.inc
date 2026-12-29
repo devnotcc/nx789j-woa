@@ -147,6 +147,8 @@ static HRESULT nx_create_plain(VIRTIO_WDDM_Device *device, VIRTIO_WDDM_Resource 
         tag.source = a->pPrimaryDesc->VidPnSourceId;
         tag.turn = a->pPrimaryDesc->ModeDesc.Rotation;
         if (nx_small_mode(a) && desc->Width == NX_SLOT_W && desc->Height == NX_SLOT_H) { tag.mode_w = a->pPrimaryDesc->ModeDesc.Width; tag.mode_h = a->pPrimaryDesc->ModeDesc.Height; }
+        unsigned mf = nx_d3dfmt(a->pPrimaryDesc->ModeDesc.Format);
+        if (mf && mf != tag.format) tag.mode_fmt = mf;
         INFO("primary mode %ux%u rotation %u flags %x driver flags %x", a->pPrimaryDesc->ModeDesc.Width, a->pPrimaryDesc->ModeDesc.Height, tag.turn,
              a->pPrimaryDesc->Flags, a->pPrimaryDesc->DriverFlags);
         tag.hz_num = a->pPrimaryDesc->ModeDesc.RefreshRate.Numerator; tag.hz_den = a->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
@@ -174,12 +176,19 @@ static HRESULT nx_create_shared(VIRTIO_WDDM_Device *device, VIRTIO_WDDM_Resource
     if (turn < DXGI_DDI_MODE_ROTATION_ROTATE90 || turn > DXGI_DDI_MODE_ROTATION_ROTATE270) turn = 0;
     // a screen mode smaller than the panel: the panel's picture has the panel's size all the same
     bool small = res->base.IsPresentable && linear && nx_small_mode(a);
-    if (!turn && !small) return nx_create_plain(device, res, a, desc, linear);
+    // Windows shows a mode in the format the game wants, the panel takes only blue-green-red: nx_turn() changes that as well.
+    unsigned fmt = nx_d3dfmt(desc->Format);
+    bool other = res->base.IsPresentable && linear && fmt && fmt != 21 && fmt != 22;
+    if (!turn && !small && !other) return nx_create_plain(device, res, a, desc, linear);
     if (turn && turn != DXGI_DDI_MODE_ROTATION_ROTATE180) { up.Width = desc->Height; up.Height = desc->Width; }
     if (small) { up.Width = NX_SLOT_W; up.Height = NX_SLOT_H; }
     D3D11_TEXTURE2D_DESC d = { .Width = desc->Width, .Height = desc->Height, .MipLevels = 1, .ArraySize = 1, .Format = desc->Format, .SampleDesc = desc->SampleDesc,
                                .Usage = D3D11_USAGE_DEFAULT, .BindFlags = desc->BindFlags | D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE };
+    // the copy to the panel must take the values as they are: no "srgb" picture, the views may still be
+    if (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     if (FAILED(hr = ID3D11Device1_CreateTexture2D(device->base.pDev1, &d, NULL, &own))) return hr;
+    if (other) up.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     up.BindFlags |= D3D11_BIND_RENDER_TARGET;
     if (FAILED(hr = nx_create_plain(device, res, a, &up, linear))) { ID3D11Texture2D_Release(own); return hr; }
     res->scan = res->base.pResource; res->turn = turn;

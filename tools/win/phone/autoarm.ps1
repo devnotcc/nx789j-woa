@@ -38,16 +38,21 @@ if (!$c -and !(Test-Path C:\peach-stage1\mode10.force)) {
   exit
 }
 # monotonic: the boot-time clock sync jumps Get-Date by hours (phone RTC is UTC)
-$sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false
+$sw = [Diagnostics.Stopwatch]::StartNew(); $up = $false; $cable = $false
 while ($sw.Elapsed.TotalMinutes -lt 4) {
   $a = Get-NetAdapter -Name 'Wi-Fi','NX Wi-Fi' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up'
   if ($a) { $up = $true; break }
+  # With a network cable (USB hub) Windows leaves Wi-Fi disconnected on purpose: that is no failed boot
+  $cable = $sw.Elapsed.TotalSeconds -gt 60 -and
+    [bool](Get-NetAdapter -Name 'Wi-Fi' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Disconnected') -and
+    [bool](Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -eq '802.3' -and $_.Name -notlike '*Wi-Fi*' })
+  if ($cable) { break }
   Start-Sleep 10
 }
 $phase = (Get-ItemProperty $k -ErrorAction SilentlyContinue).ConnectPhase
 $ff = 'C:\peach-stage1\autoarm.fails'
 $fails = 0; if (Test-Path $ff) { $fails = [int](Get-Content $ff) }
-if ($up) { Set-Content $ff 0; if (Test-Path $again) { Remove-Item -LiteralPath $again } } else {
+if ($cable) { Set-Content $ff 0 } elseif ($up) { Set-Content $ff 0; if (Test-Path $again) { Remove-Item -LiteralPath $again } } else {
   if ($fails -ge 3) { L "link not up this boot (phase=$phase), $fails failed boots in a row, not re-arming Wi-Fi (adsp $adsp)"; exit }
   $fails++; Set-Content $ff $fails
   L "link not up this boot (phase=$phase), re-arming anyway (failed boot $fails of 3)"
@@ -58,4 +63,4 @@ Set-ItemProperty $k ImsiMode $mode -Type DWord
 Set-ItemProperty $k WlanArm 2 -Type DWord
 Set-ItemProperty $k BhiArm 1 -Type DWord
 & C:\peach-stage1\v2m_boot.ps1 -NoReboot | Out-Null
-if ($up) { L "link up via $($a[0].Name), armed mode $mode next boot (adsp $adsp)" } else { L "armed mode $mode next boot after a failed link (adsp $adsp)" }
+if ($up) { L "link up via $($a[0].Name), armed mode $mode next boot (adsp $adsp)" } elseif ($cable) { L "network cable in use, Wi-Fi idle; armed mode $mode next boot (adsp $adsp)" } else { L "armed mode $mode next boot after a failed link (adsp $adsp)" }

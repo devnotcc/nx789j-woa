@@ -6,7 +6,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 
 > **Project status: active (2026-12-29).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
 > 144 Hz with Direct3D, Vulkan and OpenGL, and the speakers play. Touch, keys, Wi-Fi 2.4 GHz, battery and charging, Bluetooth audio
-> and USB work too. Sleep and waking with the power button work. Counter-Strike: Global Offensive is the first real game tested. Still missing: the headphone jack, microphones, cameras, sensors and the modem.
+> and USB work too. Sleep and waking with the power button work. Counter-Strike: Global Offensive and Counter-Strike 2 are the games tested so far. Still missing: the headphone jack, microphones, cameras, sensors and the modem.
 >
 > **Warning.** This is research code for one specific phone. It talks to PMIC rails, PCIe PHYs, the SMMU and boot
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.

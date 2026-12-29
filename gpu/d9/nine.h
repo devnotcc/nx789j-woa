@@ -20,6 +20,8 @@ HRESULT nx9_open(void *dev, const void *tag, unsigned bytes, NX9_DESC *d, NX9_PI
 void nx9_drop(void *dev, NX9_PIC *p);
 HANDLE nx9_off(void *dev, uint64_t name, unsigned *fit);       // event to wait for before drawing into it again, or NULL
 int nx9_wait_in_kernel(void *dev, HANDLE event);
+HANDLE nx9_tell(void *dev, unsigned alloc, int *resident);     // the same for a picture Windows' compositor has
+void nx9_tell_wait(HANDLE event);
 HANDLE nx9_ctx(void *dev);
 unsigned nx9_d3dfmt(unsigned dxgi);
 void virtio_wddm_log(const char *file, int line, const char *label, const char *format, ...);
