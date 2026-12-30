@@ -25,7 +25,7 @@ foreach ($s in 'nxwdt', 'nxclk', 'nxtemp', 'nxufs') { sc.exe start $s | Out-Null
 Dw "$svc\nxtouch\Parameters" @{ Arm = 2 }      # persistent, Arm2FailCount failsafe disarms after 2 failed boots
 Dw "$svc\nxbatt\Parameters" @{ Arm = 2 }
 Dw "$svc\nxwifi\Parameters" @{ Arm = 2 }
-Dw "$svc\nxbt\Parameters" @{ Mode = 1; StartDelayMs = 3000; Baud = 0 }
+Dw "$svc\nxbt\Parameters" @{ Mode = 3; StartDelayMs = 3000; Baud = 17 }
 if ($opt.Wifi) {   # = peachparams.ps1 -Mode 11 -WlanArm 2; BhiArm is set in step 6 together with the ESP flags
   Dw "$svc\nxpeach\Parameters" @{ SmmuShare = 1; MhiRddm = 1; MhiStockEvents = 0; MhiSkipIpcr = 0; MhiReadMisc = 0; QmiMemMax = 0xafffffff
     QmiMemAlign = 0x10000; QmiForceDelayed = 0; QmiTmeContinue53 = 1; QmiQdssConfig = 1; QmiCalIndications = 1; QmiReadyWaitMs = 60000
@@ -69,7 +69,7 @@ public static class NxDev {
 }
 "@
 $root = @(@('nxbatt', 'root\nxbatt'), @('nxkeys', 'root\nxkeys'))
-if ($opt.Bt) { $root += , @('nxbt', 'root\nxbt') }
+if ($opt.Bt) { $root += , @('nxbt', 'root\nxbt'); if (Test-Path "$St\pkg\nxhfp\nxhfp.inf") { $root += , @('nxhfp', 'root\nxhfp') } }
 if ($opt.Wifi) { $root += , @('nxwifi', 'root\nxwifi') }
 foreach ($r in $root) {
   $have = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains $r[1] }

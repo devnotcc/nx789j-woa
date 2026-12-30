@@ -15,8 +15,16 @@ public static class NxWlan {
     P p = new P(); p.mode = 0; p.profile = prof; p.bssType = 1; e = WlanConnect(h, ref g, ref p, IntPtr.Zero); WlanCloseHandle(h, IntPtr.Zero); return e; }
 }
 "@
-$down = 0; $n = 0
+$down = 0; $n = 0; $sick = 0; $fix = [datetime]::MinValue
 while ($true) {
+  # Windows gives up on the whole adapter after some driver errors (device shows FAILED): restart it, at most every 5 minutes.
+  # A device that somebody switched off (DISABLED) is left alone.
+  $dev = Get-PnpDevice -InstanceId 'ROOT\NET\0001' -ErrorAction SilentlyContinue
+  if ($dev -and "$($dev.Problem)" -match 'FAILED') { $sick++ } else { $sick = 0 }
+  if ($sick -ge 2 -and ((Get-Date) - $fix).TotalMinutes -ge 5) {
+    $fix = Get-Date; $sick = 0; L "Wi-Fi device $($dev.Problem): restarting it"
+    pnputil /restart-device 'ROOT\NET\0001' | Out-Null; Start-Sleep 5
+  }
   $a = Get-NetAdapter -Name 'Wi-Fi' -ErrorAction SilentlyContinue
   if ($a -and $a.Status -ne 'Up') {
     if (++$down -ge 2) {

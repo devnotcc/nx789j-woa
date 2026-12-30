@@ -44,13 +44,14 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 
 | Feature | State | Notes |
 |---|---|---|
-| Wi-Fi 2.4 GHz | ✅ | Native Windows Wi-Fi UI (network list, connect, signal) through `nxwifi` (WiFiCx) + `nxpeach`. WPA2-PSK, 802.11n HT20, ~40-50 Mbit/s, 0 loss over a 60-minute soak, auto-reconnect. |
-| Wi-Fi 5 GHz / 6 GHz | ❌ | The firmware boots and scans, but the 5 GHz phy receives nothing. Research in `ui/wifi5g/`. |
-| Wi-Fi WPA3, enterprise, hotspot | ❌ | |
-| Bluetooth | 🟡 | `nxbt` → Windows' inbox Bluetooth stack. Pairing, BLE scan, A2DP audio to headphones (3.2 Mbaud UART) work. Hands-free/SCO calls do not. |
+| Wi-Fi 5 GHz | ✅ | New in `nxpeach` 0.28 + `nxwifi` 0.3.3: Wi-Fi 5, 80 MHz, two streams, 866 Mbit/s link, about 150-260 Mbit/s in file copies over SSH. Used on its own when the signal is good enough (-70 dBm), otherwise 2.4 GHz. Tested with one router. No radar (DFS) channels. |
+| Wi-Fi 2.4 GHz | ✅ | Native Windows Wi-Fi UI (network list, connect, signal) through `nxwifi` (WiFiCx) + `nxpeach`. WPA2-PSK, 802.11n 20 MHz, now two streams: 144 Mbit/s link, about 80 down / 55 up Mbit/s in file copies (46 before). Auto-reconnect. |
+| Wi-Fi 6 GHz, Wi-Fi 6 / 7 speeds, WPA3, enterprise, hotspot | ❌ | |
+| Bluetooth headsets | ✅ | Music, microphone and call sound, in Windows' own settings and volume control. `nxbt` (radio, Windows' inbox stack) + `nxhfp` (microphone and calls, new). Tested with one headset (Sony LinkBuds S): reconnects by itself after a restart, after standby and after switching Bluetooth off and on. A call with a real call program has not been tested. |
+| Other Bluetooth devices | 🟡 | Scanning and pairing worked with earlier versions. Mouse, keyboard, game controller and two headsets at once are not tested. |
 | USB link to a PC | 🟡 | `nxlink`: the phone runs as a USB device, and the PC tool `nxlinkpc` forwards TCP ports (e.g. SSH). USB 2.0 High Speed only. It sometimes drops; the PC side recovers it when it runs elevated. |
 | USB-C role switching | ✅ | `nxucm` (UcmCx): host role for hubs and peripherals, device role when plugged into a PC. |
-| USB 3 (SuperSpeed) | 🟡 | Works in one plug orientation only (no Type-C lane mux under Windows). |
+| USB 3 (SuperSpeed) | ✅ | Works with the plug either way round (reported by the owner, 2026-12-30). |
 | USB Ethernet (RTL8153 on a hub) | ✅ | Inbox driver. |
 | Mobile data, calls, SMS, SIM | ❌ | Modem not started. |
 | NFC, GPS | ❌ | |
@@ -71,7 +72,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 |---|---|---|
 | Speakers | 🟡 | `nxaudio`: 48 kHz stereo, own tuning for the earpiece and the bottom speaker, limits for bass, peaks and heat. About 4 dB below Android's amplifier setting. Not tested for hours at full volume. |
 | Microphone | 🟡 | New in `nxaudio` 0.3.1: one built-in microphone, 48 kHz mono, for every program. No noise reduction and no echo cancelling yet, so calls on the speaker may echo. Recording after standby not tested. |
-| 3.5 mm jack, headset microphone, the other built-in microphones | ❌ | Bluetooth A2DP and USB audio devices work. |
+| 3.5 mm jack, the other built-in microphones | ❌ | Bluetooth headsets and USB audio devices work. |
 | Cameras | ❌ | |
 | Sensors (accelerometer, gyroscope, light, proximity) | ❌ | No auto-rotate. Rotate manually in Display settings. |
 | Vibration | ❌ | |
@@ -80,12 +81,13 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 
 | Driver | Version | Device |
 |---|---|---|
-| nxpeach (Wi-Fi chip: PCIe/MHI/QMI/WMI) | 0.22.3.1 | `PCI\VEN_17CB&DEV_110E` |
-| nxwifi (WiFiCx front end) | 0.1.7.0 | `root\nxwifi` |
+| nxpeach (Wi-Fi chip: PCIe/MHI/QMI/WMI) | 0.28.0.0 | `PCI\VEN_17CB&DEV_110E` |
+| nxwifi (WiFiCx front end) | 0.3.3.0 | `root\nxwifi` |
 | nxbatt (ADSP battmgr battery + UCSI bridge + audio link) | 0.5.1.0 | `root\nxbatt` |
-| nxtouch (GT9916 touch) | 0.32.3.0 | `ACPI\NXTS0001` |
+| nxtouch (GT9916 touch) | 0.33.0.0 | `ACPI\NXTS0001` |
 | nxkeys (power/volume keys) | 0.1.2.0 | `root\nxkeys` |
-| nxbt (Bluetooth UART transport) | 0.1.39.0 | `root\nxbt` |
+| nxbt (Bluetooth UART transport) | 0.1.45.0 | `root\nxbt` |
+| nxhfp (Bluetooth headset microphone and calls) | 0.1.6.0 | `root\nxhfp` |
 | nxucm (USB-C connector manager) | 0.1.8.0 | `ACPI\NXUC0001` |
 | nxgpu (GPU) | 7.42 | kernel service (no INF) |
 | nxdisp (display, Direct3D, OpenGL) | 2.363 | `ACPI\NXGP0001` |

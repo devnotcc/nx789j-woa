@@ -108,6 +108,8 @@ DRIVER_INITIALIZE DriverEntry;
 #define PKT_MAX       1100
 #define RING_SLOTS    96
 
+#include "nxsco.h"
+
 typedef struct _PKT {
     ULONG Len;
     UCHAR Type;
@@ -136,7 +138,7 @@ typedef struct _NXBT {
     ULONG RHead, RTail, RCount;
     WDFQUEUE EvtQueue, AclQueue;
     // stats
-    ULONG RxBytes, TxBytes, RxPkts, Dropped, Overruns, Stray;
+    ULONG RxBytes, TxBytes, RxPkts, Dropped, Overruns, Stray, IdleCount;
     ULONG EvtDelivered, AclDelivered, Writes, Reads, BadIoctl, EvtLogN, PatchVer, TxTimeouts, CtsDeassert, CtsAssert;
     UCHAR StrayBuf[48];
     LONGLONG TxTimeout100ns;
@@ -149,6 +151,13 @@ typedef struct _NXBT {
     volatile LONG QiLogN;
     volatile LONG WStep, Ticks, ChildD0, ChildD0Exit, ThreadStuck;
     WDFTIMER Timer;
+    // call audio (SCO)
+    PCALLBACK_OBJECT ScoCb;
+    PVOID ScoReg;
+    volatile LONG ScoUp;
+    ULONG ScoHandle, ScoAir, ScoWant;       // ScoWant: 2 or 3, from the last request
+    USHORT ScoOp;                           // the command Windows sent, when it went out as its "enhanced" form
+    ULONG ScoRx, ScoTx, ScoBad, ScoLen, ScoPeak, ScoLogN, ScoLinks;
 } NXBT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NXBT, GetBt)
 
@@ -380,6 +389,10 @@ static VOID UartStopRx(NXBT *b)
         Wr(b->Se, SE_GENI_S_CMD_CTRL_REG, 1UL << 1);  // abort
         for (i = 0; i < 1000 && (Rd(b->Se, SE_GENI_STATUS) & (1UL << 12)); i++) KeStallExecutionProcessor(10);
     }
+    // The cancel leaves an end marker word in the RX FIFO. Left there across the next start, the idle timeout no longer flushes
+    // incomplete words: the last 1-3 bytes of every message hang until the next one (seen in loopback 2026-12-30, Mode 5).
+    KeStallExecutionProcessor(20);
+    for (i = 0; i < 64 && (Rd(b->Se, SE_GENI_RX_FIFO_STATUS) & 0x1FFFFFFUL); i++) (void)Rd(b->Se, SE_GENI_RX_FIFOn);
     Wr(b->Se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFUL);
 }
 
@@ -595,6 +608,122 @@ static VOID Pump(NXBT *b)
     for (i = 0; i < n; i++) ParseByte(b, buf[i]);
 }
 
+// ---------------------------------------------------------------- call audio (SCO)
+static VOID ScoNote(NXBT *b, const UCHAR *p, ULONG n)
+{
+    WCHAR nm[16];
+    if (b->ScoLogN >= 40) return;
+    (void)RtlStringCbPrintfW(nm, sizeof(nm), L"ScoLog%02lu", b->ScoLogN++);
+    RegBin(nm, p, n > 72 ? 72 : n);
+}
+static VOID ScoCallback(PVOID ctx, PVOID a1, PVOID a2)
+{
+    NXBT *b = ctx;
+    NXSCO_MSG *m = a2;
+    if ((ULONG_PTR)a1 != NXSCO_ASK || !m || m->Size != sizeof(*m)) return;
+    m->Up = b->ScoUp; m->Handle = b->ScoHandle; m->Air = b->ScoAir;
+}
+static VOID ScoTell(NXBT *b)
+{
+    NXSCO_MSG m;
+    RtlZeroMemory(&m, sizeof(m)); m.Size = sizeof(m);
+    m.Up = b->ScoUp; m.Handle = b->ScoHandle; m.Air = b->ScoAir;
+    if (b->ScoCb) ExNotifyCallback(b->ScoCb, (PVOID)(ULONG_PTR)NXSCO_LINK, &m);
+}
+static VOID P2(UCHAR **p, USHORT v) { (*p)[0] = (UCHAR)v; (*p)[1] = (UCHAR)(v >> 8); *p += 2; }
+static VOID P4(UCHAR **p, ULONG v) { P2(p, (USHORT)v); P2(p, (USHORT)(v >> 16)); }
+static VOID PFmt(UCHAR **p, UCHAR id) { RtlZeroMemory(*p, 5); **p = id; *p += 5; }
+// Windows believes the call audio leaves the chip through pins of its own (HCI bypass). Nothing is connected there, so its request is
+// sent in the enhanced form that names the UART as the way. f = type byte + opcode + length + parameters; returns the new size.
+static ULONG ScoRewrite(NXBT *b, UCHAR *f, ULONG n)
+{
+    USHORT op = (USHORT)(f[1] | (f[2] << 8)), lat, voice, pkt;
+    ULONG head = op == 0x0428 ? 2 : 6, mode = RegRd(L"ScoMode", 1);
+    UCHAR who[6], re, *p;
+    if (op == 0x043D || op == 0x043E) {
+        ULONG o = 4 + (op == 0x043D ? 2 : 6);
+        ScoNote(b, f, n);
+        if (n < o + 57) return n;
+        b->ScoWant = f[o + 8] == 3 ? 3 : f[o + 8] == 5 ? 5 : 2; b->ScoOp = 0;
+        if (mode) f[o + 48] = f[o + 49] = 0;           // both data paths: HCI
+        ScoNote(b, f, n);
+        return n;
+    }
+    if (op != 0x0428 && op != 0x0429) return n;
+    ScoNote(b, f, n);
+    b->ScoOp = 0;
+    if (n < 4 + head + 15) return n;
+    p = f + 4;
+    RtlCopyMemory(who, p, head); p += head + 8;
+    lat = (USHORT)(p[0] | (p[1] << 8)); voice = (USHORT)(p[2] | (p[3] << 8)); re = p[4]; pkt = (USHORT)(p[5] | (p[6] << 8));
+    b->ScoWant = (voice & 3) == 3 ? 3 : 2;
+    if (!mode) return n;
+    if (b->ScoWant == 3 && mode == 2) b->ScoWant = 5;  // let the chip do the wide band codec
+    b->ScoOp = op;
+    f[1] = op == 0x0428 ? 0x3D : 0x3E; f[2] = 0x04;
+    p = f + 4 + head;
+    P4(&p, 8000); P4(&p, 8000);
+    PFmt(&p, (UCHAR)b->ScoWant); PFmt(&p, (UCHAR)b->ScoWant);
+    P2(&p, 60); P2(&p, 60);
+    P4(&p, b->ScoWant == 2 ? 16000 : b->ScoWant == 5 ? 32000 : 8000); P4(&p, b->ScoWant == 2 ? 16000 : b->ScoWant == 5 ? 32000 : 8000);
+    PFmt(&p, b->ScoWant == 3 ? 3 : 4); PFmt(&p, b->ScoWant == 3 ? 3 : 4);
+    P2(&p, b->ScoWant == 3 ? 8 : 16); P2(&p, b->ScoWant == 3 ? 8 : 16);
+    *p++ = b->ScoWant == 3 ? 0 : 2; *p++ = b->ScoWant == 3 ? 0 : 2;     // two's complement
+    *p++ = 0; *p++ = 0;                                                 // position of the top bit
+    *p++ = 0; *p++ = 0;                                                 // through HCI
+    *p++ = b->ScoWant == 3 ? 1 : 16; *p++ = b->ScoWant == 3 ? 1 : 16;
+    P2(&p, lat); P2(&p, pkt); *p++ = re;
+    f[3] = (UCHAR)(p - f - 4);
+    ScoNote(b, f, (ULONG)(p - f));
+    return (ULONG)(p - f);
+}
+// events that concern the link; may put Windows' own command number back
+static VOID ScoEvent(NXBT *b, UCHAR *p, ULONG n)
+{
+    if (p[0] == 0x0F && n >= 6) {
+        USHORT op = (USHORT)(p[4] | (p[5] << 8));
+        if (op == 0x043D || op == 0x043E || op == 0x0428 || op == 0x0429) {
+            ScoNote(b, p, n);
+            if (b->ScoOp && (op == 0x043D || op == 0x043E)) { p[4] = (UCHAR)b->ScoOp; p[5] = (UCHAR)(b->ScoOp >> 8); }
+        }
+    } else if (p[0] == 0x0E && n >= 5 && p[4] == 0x04 && (p[3] >= 0x28 && p[3] <= 0x3E)) ScoNote(b, p, n);
+    else if (p[0] == 0x2C && n >= 19) {
+        ScoNote(b, p, n);
+        if (!p[2]) {
+            b->ScoHandle = (p[3] | (p[4] << 8)) & 0xFFF; b->ScoAir = b->ScoWant ? b->ScoWant : p[18]; b->ScoLinks++;
+            b->ScoRx = b->ScoTx = b->ScoBad = b->ScoPeak = 0;
+            InterlockedExchange(&b->ScoUp, 1);
+            (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
+            ScoTell(b);
+        }
+    } else if (p[0] == 0x05 && n >= 6 && b->ScoUp && ((ULONG)(p[3] | (p[4] << 8)) & 0xFFF) == b->ScoHandle) {
+        ScoNote(b, p, n);
+        InterlockedExchange(&b->ScoUp, 0);
+        (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 6);
+        ScoTell(b);
+    }
+}
+static BOOLEAN UartTx(NXBT *b, const UCHAR *p, ULONG n);
+// one packet from the headset; the same amount goes back, so both directions keep the headset's clock
+static VOID ScoData(NXBT *b, const UCHAR *p, ULONG n)
+{
+    UCHAR f[4 + 255];
+    ULONG len = n - 3, bad = (p[1] >> 4) & 3, i;
+    NXSCO_MSG m;
+    RtlZeroMemory(&m, sizeof(m)); m.Size = sizeof(m);
+    if (!b->ScoUp || (((ULONG)p[0] | (p[1] << 8)) & 0xFFF) != b->ScoHandle) { b->Dropped++; return; }
+    b->ScoRx++; b->ScoLen = len; if (bad) b->ScoBad++;
+    if (b->ScoRx == 200) ScoNote(b, p, n);
+    if (b->ScoAir != 3) for (i = 3; i + 1 < n; i += 2) { LONG v = (SHORT)(p[i] | (p[i + 1] << 8)); if (v < 0) v = -v; if ((ULONG)v > b->ScoPeak) b->ScoPeak = (ULONG)v; }
+    RtlZeroMemory(f, sizeof(f));
+    f[0] = HCI_SCO_PKT; f[1] = p[0]; f[2] = p[1] & 0x0F; f[3] = (UCHAR)len;
+    m.Up = 1; m.Handle = b->ScoHandle; m.Air = b->ScoAir; m.N = len; m.Lost = bad; m.Rx = p + 3; m.Tx = f + 4;
+    if (b->ScoCb) ExNotifyCallback(b->ScoCb, (PVOID)(ULONG_PTR)NXSCO_DATA, &m);
+    ExAcquireFastMutex(&b->TxLock);
+    if (UartTx(b, f, len + 4)) b->ScoTx++;
+    ExReleaseFastMutex(&b->TxLock);
+}
+
 // ---------------------------------------------------------------- transport delivery
 static BOOLEAN CompleteRead(WDFREQUEST r, UCHAR Type, const UCHAR *p, ULONG n)
 {
@@ -651,7 +780,8 @@ static VOID Deliver(NXBT *b, UCHAR Type, const UCHAR *p, ULONG n)
         }
         return;
     }
-    if (Type == HCI_SCO_PKT) { b->Dropped++; return; }
+    if (Type == HCI_SCO_PKT) { ScoData(b, p, n); return; }
+    if (Type == HCI_EVT_PKT) ScoEvent(b, (UCHAR *)p, n);
     {
         KIRQL irql;
         KeAcquireSpinLock(&b->Lock, &irql);
@@ -1188,7 +1318,7 @@ static VOID Worker(PVOID Ctx)
     NXBT *b = Ctx;
     ULONG delay = RegRd(L"StartDelayMs", 8000);
 
-    RegDw(L"Version", 0x00010027);
+    RegDw(L"Version", 0x0001002D);
     Phase(L"worker-start");
     SleepMs(delay);   // let nxkeys raise BT_EN and nxtouch finish its RPMh votes
     if (b->Stop) goto out;
@@ -1207,6 +1337,48 @@ static VOID Worker(PVOID Ctx)
     Phase(L"uart-init");
     if (!UartInit(b)) goto out;
 
+    if (b->Mode == 5) {
+        // loopback, nothing reaches the chip: sessions alternate between 115200 (even) and 3.2 Mbaud (odd), as at a real start.
+        // 0 as before; 1 serial clock dividers off during the switch; 2 engine reset (force default) after it; 3 drain after the stop;
+        // 4 abort instead of cancel; 5 1 ms before the start; 6 stale count written again; 7 dividers off + drain + 1 ms
+        static UCHAR res[8][6][4];
+        ULONG v, k, m, j;
+        Phase(L"tail-test");
+        (void)ExSetTimerResolution(10000, TRUE);
+        Wr(b->Se, SE_UART_LOOPBACK_CFG, 1);
+        Wr(b->Se, SE_UART_TX_TRANS_CFG, 2);
+        for (v = 0; v < 8; v++) for (k = 0; k < 6; k++) {
+            UCHAR tx[21], rx[128];
+            if (v == 4) { Wr(b->Se, SE_GENI_S_CMD_CTRL_REG, 1UL << 1); for (j = 0; j < 500 && (Rd(b->Se, SE_GENI_STATUS) & (1UL << 12)); j++) KeStallExecutionProcessor(10); Wr(b->Se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFUL); }
+            else UartStopRx(b);
+            if (v == 3 || v == 7) (void)UartRx(b, rx, sizeof(rx));
+            if (v == 1 || v == 7) { Wr(b->Se, GENI_SER_M_CLK_CFG, 0); Wr(b->Se, GENI_SER_S_CLK_CFG, 0); }
+            (void)SetSeClock(b, (k & 1) ? 51200000 : 7372800);
+            if (v == 2) Wr(b->Se, GENI_FORCE_DEFAULT_REG, 1UL);
+            UartSetBaud(b, (k & 1) ? 3200000 : 115200);
+            if (v == 6) Wr(b->Se, SE_UART_RX_STALE_CNT, 160);
+            if (v == 5 || v == 7) SleepMs(1);
+            UartStartRx(b);
+            if (v != 3 && v != 7) (void)UartRx(b, rx, sizeof(rx));
+            for (m = 0; m < 3; m++) {
+                ULONG got = 0;
+                for (j = 0; j < sizeof(tx); j++) tx[j] = (UCHAR)(3 + 37 * j);
+                (void)UartTx(b, tx, sizeof(tx));
+                for (j = 0; j < 12; j++) { got += UartRx(b, rx, sizeof(rx)); SleepMs(1); }
+                res[v][k][m] = (UCHAR)got;
+            }
+            res[v][k][3] = (UCHAR)Rd(b->Se, SE_GENI_RX_FIFO_STATUS);
+        }
+        RegBin(L"TailTest", res, sizeof(res));
+        Wr(b->Se, SE_UART_LOOPBACK_CFG, 0);
+        Wr(b->Se, SE_UART_TX_TRANS_CFG, 0);
+        UartStopRx(b);
+        (void)SetSeClock(b, 7372800);
+        UartSetBaud(b, 115200);
+        (void)ExSetTimerResolution(0, FALSE);
+        Phase(L"tail-tested");
+        goto out;
+    }
     if (b->Mode == 4) {
         // host-only baud measurement in GENI internal loopback (TX->RX, nothing reaches the chip)
         static const ULONG clk[] = { 7372800, 14745600, 32000000, 48000000, 51200000, 64000000 };
@@ -1275,6 +1447,21 @@ static VOID Worker(PVOID Ctx)
     // hand over to the Windows Bluetooth stack
     b->Ring = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(PKT) * RING_SLOTS, 'tbxn');
     if (!b->Ring) { Phase(L"no-memory"); goto res; }
+    {   // what the chip can do with call audio: supported commands and codecs
+        UCHAR rp[80]; ULONG k = sizeof(rp);
+        if (Cmd(b, 0x1002, NULL, 0, rp, &k, 500)) RegBin(L"HciCommands", rp, k);
+        k = sizeof(rp); if (Cmd(b, 0x100B, NULL, 0, rp, &k, 500)) RegBin(L"HciCodecs", rp, k);
+        k = sizeof(rp); if (Cmd(b, 0x100D, NULL, 0, rp, &k, 500)) RegBin(L"HciCodecs2", rp, k);
+        k = sizeof(rp); if (Cmd(b, 0x1005, NULL, 0, rp, &k, 500)) RegBin(L"HciBuffers", rp, k);
+    }
+    {
+        OBJECT_ATTRIBUTES oa;
+        UNICODE_STRING cn;
+        RtlInitUnicodeString(&cn, NXSCO_CALLBACK);
+        InitializeObjectAttributes(&oa, &cn, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&b->ScoCb, &oa, TRUE, TRUE))) b->ScoReg = ExRegisterCallback(b->ScoCb, ScoCallback, b);
+        else b->ScoCb = NULL;
+    }
     b->Transport = TRUE;
     {
         CHILD_DESC d;
@@ -1285,15 +1472,32 @@ static VOID Worker(PVOID Ctx)
     }
     Phase(L"transport");
     {
+        // Busy: every 1 ms. Nothing received or sent for 3 s: every ~16 ms without the fine system timer (saves power);
+        // the UART's own flow control holds the chip back until the next look.
+        ULONG lastRx = 0, lastTx = 0;
+        ULONGLONG quietSince = KeQueryUnbiasedInterruptTime();
+        BOOLEAN fine = TRUE;
         while (!b->Stop) {
+            ULONGLONG now = KeQueryUnbiasedInterruptTime();
             b->WStep = 1; Pump(b);
             b->WStep = 2; TryDeliver(b);
-            b->WStep = 3; SleepMs(1);
+            if (b->RxBytes != lastRx || b->TxBytes != lastTx) {
+                lastRx = b->RxBytes; lastTx = b->TxBytes; quietSince = now;
+                if (!fine) { (void)ExSetTimerResolution(10000, TRUE); fine = TRUE; }
+            } else if (fine && now - quietSince > 30000000ULL) {
+                (void)ExSetTimerResolution(0, FALSE); fine = FALSE;
+                b->IdleCount++;
+            }
+            b->WStep = 3; SleepMs(fine ? 1 : 10);
             InterlockedIncrement(&b->Ticks);
         }
+        if (!fine) (void)ExSetTimerResolution(10000, TRUE); // given back below
         b->WStep = 9;
     }
 res:
+    if (b->ScoUp) { InterlockedExchange(&b->ScoUp, 0); ScoTell(b); }
+    if (b->ScoReg) { ExUnregisterCallback(b->ScoReg); b->ScoReg = NULL; }
+    if (b->ScoCb) { ObDereferenceObject(b->ScoCb); b->ScoCb = NULL; }
     (void)ExSetTimerResolution(0, FALSE);
 out:
     RegDw(L"RxBytes", b->RxBytes); RegDw(L"TxBytes", b->TxBytes);
@@ -1447,7 +1651,7 @@ static VOID StatTimer(WDFTIMER Timer)
     RegDw(L"Writes", b->Writes); RegDw(L"Reads", b->Reads);
     RegDw(L"Overruns", b->Overruns); RegDw(L"Stray", b->Stray); RegDw(L"BadIoctl", b->BadIoctl);
     RegDw(L"IoTotal", (ULONG)b->IoTotal); RegDw(L"ChildD0", (ULONG)b->ChildD0); RegDw(L"ChildD0Exit", (ULONG)b->ChildD0Exit);
-    RegDw(L"RCount", b->RCount);
+    RegDw(L"RCount", b->RCount); RegDw(L"IdleCount", b->IdleCount); RegDw(L"ScoUp", (ULONG)b->ScoUp); RegDw(L"ScoRx", b->ScoRx); RegDw(L"ScoTx", b->ScoTx); RegDw(L"ScoBad", b->ScoBad); RegDw(L"ScoLen", b->ScoLen); RegDw(L"ScoPeak", b->ScoPeak); RegDw(L"ScoAir", b->ScoAir); RegDw(L"ScoLinks", b->ScoLinks); RegDw(L"TxTimeouts", b->TxTimeouts);
     if (b->IoLogN) RegBin(L"IoLog", b->IoLog, (ULONG)b->IoLogN * 16);
     if (b->PnpLogN) RegBin(L"PnpLog", b->PnpLog, (ULONG)(b->PnpLogN > 48 ? 48 : b->PnpLogN));
     if (b->QiLogN) RegBin(L"QiLog", b->QiLog, (ULONG)(b->QiLogN > 8 ? 8 : b->QiLogN) * 20);
@@ -1521,8 +1725,10 @@ static VOID ChildIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
         }
         f[0] = ctx->Type;
         RtlCopyMemory(f + 1, ctx->Data, ctx->DataLen);
+        ULONG fn = ctx->DataLen + 1;
+        if (ctx->Type == HciPacketCommand && fn >= 4) fn = ScoRewrite(b, f, fn);
         ExAcquireFastMutex(&b->TxLock);
-        BOOLEAN ok = UartTx(b, f, ctx->DataLen + 1);
+        BOOLEAN ok = UartTx(b, f, fn);
         ExReleaseFastMutex(&b->TxLock);
         b->Writes++;
         if (!ok) st = STATUS_IO_DEVICE_ERROR;

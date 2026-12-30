@@ -135,3 +135,57 @@ Same rules as BRIEF-W5-4.md. Anything to run on the phone goes into a short READ
 - Good round. Board id 0xff confirmed identical on Android -> BDF selection ruled out. Rank 1 (5 GHz FEM / MIPI-RFFE
   probe, diag IDs 20587/20588/20592/20593, 18599..18602) is the next phone test; none of those IDs appear in the existing
   Windows captures in live/wifi_mode8/*.dec, and no Android cnss_fw_logs are on the PC yet - both need the phone.
+
+## Round 6 (2026-12-30, night, driver 0.24.x) - superseded by round 7: the receiver is NOT deaf
+
+Control: a PC Wi-Fi card in the same home hears 5 GHz networks (one at 97 % signal). The phone hears none, on all 5 GHz channels, on both radios. The receiver's busy counter never moves at 5 GHz, so it is deaf and not merely filtering.
+
+| Checked | Result |
+|---|---|
+| Channel set-up per channel (radio, antenna masks, tables) | same as in the Android log of 2026-12-08 |
+| "Scan FCS failed", pkdet sanity errors, GPM errors, xLNA votes | also on Android, no cause |
+| Board file, regulatory file, channel list | same as Android |
+| Supplies named by the Wi-Fi and BT nodes, RF_CLK1 | all voted with Android's voltages, clock on |
+| Linux ath12k start sequence (Xiaomi piano tablet, RedMagic Astra tablet) | same steps as ours |
+| Front-end detection messages (phyFem.c) | never seen, neither here nor in the Android excerpts. That code is in the chip's ROM, not in the firmware file |
+
+Open leads, in order:
+1. bobb1 (3.0-3.3 V boost rail). Both Linux tablets describe it and the Astra keeps it always on. Under Windows it is only on while recording. Test: scan while recording (`lab.ps1 mic`).
+2. Rails without any device-tree user, which only the modem could switch on: compare read-only (`live/rails_all.py`).
+3. Front-end state inside the chip: read ROM and variables through the firmware (driver 0.24.3 lab mode, `lab.ps1 read`).
+
+Lab mode (0.24.2+): registry WlanLab=1 at start, then WlanLabScan 1 = scan, 2 = scan + raw log, 3 = read chip memory, 4 = read during a scan. Off by default.
+
+## Round 7 (2026-12-30, 06:20-07:30): 5 GHz WORKS (nxpeach 0.28.0.0 + nxwifi 0.3.3.0)
+
+**Why nothing was ever heard:** the chip's receiver stays almost deaf (0 frames at 5 GHz, 6-11 instead of 32-38 at 2.4 GHz) until a first normal connection has been made since the start. All earlier scans ran before that. The first scan after the first connection hears 5 GHz.
+
+| Test | Result |
+|---|---|
+| Boot timeline, scans before / after the first connection (tl.ps1) | 0 / 5-6 frames at 5 GHz |
+| Same with Bluetooth start held back 45 s | same change at the connection, so Bluetooth is not the cause |
+| Recording on (bobb1 3.3 V) or off | no difference, bobb1 is not the cause |
+| Signal of the home network, channel 44 | -36 dBm |
+| 20 MHz, two streams (0.25.2) | 68 down / 95 up Mbit/s |
+| 80 MHz Wi-Fi 5, two streams, 866 Mbit/s link (0.26.0) | 155-212 down / 191-215 up, four uploads at once 273 Mbit/s (scp, files identical) |
+| 8 disconnects + 2 adapter restarts during a 400 Mbit/s send (cyc5.ps1) | 10 of 10 back at 5 GHz / 80 MHz. Adapter restart 2.5 s |
+
+How the driver does it (peach_wlan.c, DoConnect): the first connection after a start is made at 2.4 GHz without telling Windows, taken down, both bands are scanned (about 0.8 s in all), then the real connection follows. 5 GHz wins from -70 dBm up. A failed 5 GHz attempt is repeated at 2.4 GHz at once; after a failure or a loss within 20 s, 5 GHz is left alone for 10 minutes. No connection on radar or listen-only channels. Normal scans skip those too, so a scan of 21 channels takes about 0.6 s.
+
+Registry (nxpeach\Parameters): Wlan24Only=1 at start = never 5 GHz; WlanPrefer5=0, WlanWidth=20/40/80, WlanVht=0 are read at every connection.
+
+**Crash 06:35:** 0.25.0 had a shortcut ("Prime": create interface + start channel + take it down, without a peer). The phone went into dump mode about 40 s after the kernel started, around the time that step was due. Not proven (nothing of that start was saved), the step is removed. Do not bring it back.
+
+Not done: Wi-Fi 6 (HE80), 160 MHz, DFS channels, WPA3, 40 MHz only networks not tested, networks other than the home one not tested, weak signal / walking away not tested.
+
+**Adapter failures (event 5002) at 03:26, 05:07 and 05:21 phone time - real cause:** the last two numbers of the event are 2 and 100, and 100 is WDI_TASK_ROAM. Windows asks to move to another access point once it sees the same network twice (2.4 and 5 GHz). nxwifi answered the request but never sent ROAM_COMPLETE, so Windows gave up on the adapter. The earlier guess (scans of 7-8 s) was wrong. nxwifi 0.3.1.0: signal of the current network -70 dBm or better = stay and report done; weaker = disassociation, association, done. All other tasks without support now get their end message too. The 12-29 18:02 failure (1, 34 = statistics) is a different one and not explained.
+
+**Wrong move to 2.4 GHz (0.3.1.0, 05:27):** Windows scans every 3 minutes and can send a roam request after each scan. The first answered roam left a good 5 GHz link for 2.4 GHz. In the scan cache every new frame replaced the stored signal, so one weak frame made a strong access point look weak (most likely reading of the code; the bad value itself was not recorded). nxpeach 0.28.0.0: strongest value of a scan counts, frames whose own channel number does not match the scanned channel are dropped (counter WlanOffChannel, 0 so far), the network in use always stays in the list.
+nxwifi 0.3.3.0 also asks Windows to go back to 5 GHz (ROAMING_NEEDED) when it sits on 2.4 GHz and the 5 GHz side is at -62 dBm or better, at most every 10 minutes. Values: RoamCount, RoamMoved, RoamRssi, RoamFreq, Asked5, Look5. Because Windows stops scanning on a good 2.4 GHz signal, the driver also looks by itself every 5 minutes (30 when no 5 GHz side is in reach). Test switch: nxwifi\Parameters RoamTest 1 = roam request, 2 = roam request that must move (with nxpeach WlanPrefer5 = 0 it goes to 2.4 GHz).
+
+**Final checks 2026-12-30 (nxpeach 0.28.0.0 e5e091d89a1edf53, nxwifi 0.3.3.0):**
+- 32 minutes of 40 MB copies up and down: 185 rounds, about 170-260 Mbit/s each way at 5 GHz; the only failed round (90) was my driver swap. In the last 11 minutes 33 scans and 11 roam requests: 0 moves, 0 reconnects, 0 adapter failures.
+- Forced to 2.4 GHz: about 1 s; back to 5 GHz by itself after 3 minutes (after one of Windows' own scans). The driver's own look (Look5) has not been seen firing yet.
+- 3 plain restarts: 3 of 3 at 5 GHz, 866 Mbit/s, first link 38 s after start (measured on the third).
+- 8 disconnects under load + 2 adapter restarts: 10 of 10 back (2.6 s for the adapter restart; about 35 s for the disconnects, because the test may not reconnect itself and waits for wifikeep).
+- Standby with the screen off on power, 7 minutes without contact: ssh answers at once, still 5 GHz without a reconnect, 40 MB in 1.7 s. Not tested: standby on battery, hours of standby, waking with the button.

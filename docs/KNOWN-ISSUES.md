@@ -41,12 +41,13 @@ scene ran without the tool afterwards.
 **Wi-Fi is off after a crash.** The phone now notices this about 10 seconds after the start, says so and restarts once by itself (`autoarm.ps1`
 of 2026-12-28). Wi-Fi is back after about 3 minutes in all. With the older script, restart once more by hand.
 
-**Wi-Fi 5 GHz deaf.**
-Scans only ever see 2.4 GHz networks. The firmware's 5 GHz phy never gets its calibration loaded for scan channel
-switches. Six rounds of experiments are documented in `ui/wifi5g/`.
-- Do **not** set the `W5*` switches in the nxpeach registry parameters unless you are debugging. Some combinations
-  hang the firmware init, and the hang also breaks the next warm boot (Wi-Fi, ADSP and battery are all gone until
-  another reboot).
+**Wi-Fi limits.**
+- Only WPA2 with a password, up to Wi-Fi 5. Radar (DFS) channels are never used, so a router that sits on one is only found at 2.4 GHz.
+- 5 GHz was tested with one router and good signal. Weak signal, walking around and long standby are not tested.
+- If 5 GHz misbehaves on your network, stay on 2.4 GHz: set the DWORD `Wlan24Only` to 1 under
+  `HKLM\SYSTEM\CurrentControlSet\Services\nxpeach\Parameters` and restart.
+- Do **not** set the `W5*` switches there. Some combinations hang the firmware start, and the hang also breaks the next warm boot (Wi-Fi, ADSP
+  and battery are all gone until another reboot).
 
 **USB hubs.**
 Fixed 2026-12-28 with `nxucm` 0.1.8 plus USB power saving off (POST-INSTALL step 4). Tested through a
@@ -71,11 +72,12 @@ reboot.
 boots in a row it stops, so the phone cannot loop. To recover, re-arm by hand with `ui/wifi/phone/peachparams.ps1`, or
 create the ESP flags from Android.
 
-**Bluetooth hands-free (SCO) calls.**
-The link comes up, but there is no audio.
-
-**USB 3 in one orientation only.**
-Flip the plug if a USB 3 device only shows up as USB 2, or not at all.
+**Bluetooth headsets.**
+- Tested with one headset. Not tested: a call with a real call program, long calls, the buttons on the headset, old headsets that only know the narrow
+  8 kHz call sound, two headsets at once.
+- Windows keeps separate volumes for music and for calls.
+- Nothing connects? Look in Settings > Bluetooth & devices whether Bluetooth is on. After one test update it was off, and it did not happen again
+  in two repeats. Installations with the older guide also had the setting `Mode 1`, which never starts the radio; `radio_install.ps1` corrects that.
 
 **Boot with Wi-Fi deliberately off once lost sshd on all paths.**
 Not reproduced. A restart fixed it.
@@ -162,6 +164,10 @@ rebuild the picker and the image. A correct start shows a 5-second Windows count
 - Idle heat: the touch driver busy-polled. Fixed in nxtouch 0.32.2 (50 Hz idle scan, no 1 ms timer).
 - Bluetooth was stuck at 115200 baud. Fixed in nxbt 0.1.38: 3.2 Mbaud through the peripheral-core baud packet.
 - Bluetooth chip went mute after a driver restart. Fixed: BT_EN power cycle at each driver start.
+- Wi-Fi 5 GHz heard nothing. The chip's receiver is almost deaf until a first normal connection has been made since the start. nxpeach 0.28 makes a short
+  hidden one at 2.4 GHz first.
+- Wi-Fi adapter shown as failed after some hours (event 5002). Windows asked to change the access point and never got an answer. Fixed in nxwifi 0.3.1.
+- Bluetooth: no call sound and no headset microphone. Fixed with nxbt 0.1.45 and the new driver nxhfp.
 - WiFiCx bugcheck 0x19E on load, MAC mismatch after reboot, Wi-Fi not reconnecting. Fixed in nxwifi 0.1.1–0.1.7 and
   the `nx-wifi-keep` task.
 - Taskbar battery icon missing; "charging" shown while unplugged. Fixed in nxbatt 0.3.2–0.3.4.

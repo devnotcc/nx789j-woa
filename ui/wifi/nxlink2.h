@@ -95,6 +95,7 @@ typedef struct _NXLINK2_CLIENT {
     VOID (*OnDisconnect)(PVOID Context, ULONG ReasonCode, BOOLEAN LocallyGenerated);
     VOID (*OnLinkUpdate)(PVOID Context, LONG Rssi, ULONG LinkSpeedMbps);
     VOID (*OnReceive)(PVOID Context, const UCHAR *EthFrame, ULONG Bytes);
+    VOID (*OnTxSpace)(PVOID Context); // added 0.2: room again after Transmit said STATUS_DEVICE_BUSY (check Size)
 } NXLINK2_CLIENT;
 
 typedef struct _NXLINK2_PEACH {
@@ -102,7 +103,7 @@ typedef struct _NXLINK2_PEACH {
     ULONG Version;
     PVOID Context;
     UCHAR Mac[6];
-    USHORT Reserved;
+    USHORT Flags; // bit 0: OnTxSpace is called after a busy Transmit (0 in older drivers)
     NTSTATUS (*StartScan)(PVOID Context);
     VOID (*CancelScan)(PVOID Context);
     NTSTATUS (*Connect)(PVOID Context, const NXLINK2_CONNECT_REQ *Req);

@@ -1,4 +1,5 @@
-param([int]$Mode = 1, [int]$Baud = 0)
+# Mode 3 = Bluetooth on (1 = only look at the hardware, 2 = UART test), Baud 17 = 3.2 Mbaud. See also radio_install.ps1
+param([int]$Mode = 3, [int]$Baud = 17)
 $p = 'HKLM:\SYSTEM\CurrentControlSet\Services\nxbt\Parameters'
 if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
 Set-ItemProperty $p Mode $Mode -Type DWord

@@ -87,3 +87,17 @@ After those, the BT core answers HCI at 3.2M. Rampatch (904 segments) and NVM (t
 - Verified at 3.2M: BLE scan (168 adverts / 10 devices in 10 s), and the A2DP AudioPlaybackConnection to the Xiaomi 13 opens.
 - A2DP under music (0.1.38): 274–413 kbit/s but 56 drops / ~30k stray bytes. Cause: UartRx popped every RX FIFO word even after the caller's buffer was full and discarded the overflow (harmless at 115200, lost bytes at 3.2M → parser desync). Fixed in **0.1.39** (never pop more words than fit).
 - A2DP under music (0.1.39): **267–412 kbit/s, 0 drops, 0 overruns, 0 new stray bytes**. That's ~3–4× the 115200 ceiling and enough for SBC/AAC. The stream arrives, but the phone still has no Windows audio render endpoint, so nothing is audible yet.
+
+## 2026-12-30: Bluetooth fully working (nxbt 0.1.45 + new driver nxhfp 0.1.6)
+
+- **Why it did not start** (`bt-baud-no-answer`, radio missing): stopping the UART receiver left one word in the RX FIFO; every later reply was
+  read shifted. Fixed in 0.1.43: `UartStopRx` drains the FIFO.
+- **0.1.44**: idle mode. After 3 s without traffic it polls every ~16 ms (63 checks/s, was 522).
+- **0.1.45**: call audio. Windows sends Enhanced Setup Synchronous Connection (0x043D) with codec 5 (mSBC in the chip), linear PCM, data path 1;
+  nxbt sets both data paths to 0 (HCI/UART). Packets: 240 bytes every 7.5 ms = 16 kHz mono. Exchange with nxhfp over `\Callback\NxBtSco` (nxsco.h).
+- **nxhfp** (ui/audio/nxhfp, notes there): headset microphone + call output.
+- Tested with Sony LinkBuds S: music 260 kbit/s steady, also with Wi-Fi at full load; calls 0 lost packets (6 runs), Wi-Fi during a call
+  152-161 / 209-215 Mbit/s; disconnect/reconnect 2x; Windows' Bluetooth switch off/on (earbuds come back alone in < 3 s); restart (headset ready 17.6 s
+  after start); standby 7 min + power button; user confirmed music, call sound and own voice.
+- Not tested: a new pairing from Windows Settings on this install, mouse/keyboard/controller (LE), headset buttons, two headsets, a 8 kHz-only (CVSD)
+  headset, a real call program, long calls.

@@ -91,7 +91,10 @@ C:\peach-stage1\nxwlan\devcon.exe install C:\nx\drivers\nxkeys\nxkeys.inf root\n
    `Enum\ACPI\QCOM0C8B\0\Device Parameters\RoleSwitchMode` (1 = host, 2 = function).
 4. `C:\peach-stage1\adsp.enabled` (an empty file) tells `autoarm.ps1` to keep re-asserting the ADSP flags.
 
-## 5. Wi-Fi (2.4 GHz)
+## 5. Wi-Fi
+
+**Updating from an older release?** Run `C:\nx\tools\win\phone\radio_install.ps1` as administrator on the phone itself (Wi-Fi drops while it works), then
+restart. It updates Wi-Fi and Bluetooth, and you can skip steps 5 and 6. The rest of this step is for a first installation.
 
 The Wi-Fi chip's PCIe link and its interrupt/DMA setup are done by the boot app, but only when the one-shot flags
 `\EFI\nx\pcie-once` and `peach-v2m-once` are on the ESP. `autoarm.ps1` re-arms them after every healthy boot.
@@ -115,18 +118,19 @@ The Wi-Fi chip's PCIe link and its interrupt/DMA setup are done by the boot app,
      boots in a row, then it stops)
    - `ui/wifi/phone/wifikeep_install.ps1`: task `nx-wifi-keep`, reconnects when WlanSvc gives up
    - optionally `ui/wifi/phone/wlanguard_install.ps1`: falls back if a trial boot gets no network
-4. Reboot. Connect from the normal Windows network flyout. 2.4 GHz WPA2-PSK only; 5 GHz networks will not show up.
+4. Reboot. Connect from the normal Windows network flyout. WPA2 with a password only. If your router has 2.4 and 5 GHz under one name,
+   the driver picks 5 GHz by itself when the signal is good; the first connection after a start takes a second longer for that.
 
 Never create `peach-msi-once` or `peach-imsi-once` on the ESP, and leave every `W5*` switch at 0. See
 [KNOWN-ISSUES](KNOWN-ISSUES.md).
 
 ## 6. Bluetooth
 
-Copy `drivers\nxbt` to `C:\peach-stage1\nxbt`, then:
 ```powershell
-C:\nx\tools\win\phone\btinst.ps1 -Mode 1
+C:\nx\tools\win\phone\radio_install.ps1 -NoWifi
 ```
-Bluetooth then appears in Settings. A2DP headphones work. Hands-free does not.
+It installs `nxbt` (the radio) and `nxhfp` (headset microphone and calls). Restart afterwards. Bluetooth then appears in Settings, where you pair a headset
+as usual. It shows up as one output and one microphone, and Windows switches to call sound by itself while a program uses the microphone.
 
 ## 7. Storage link, CPU scaling and fan
 
@@ -211,7 +215,7 @@ Microphone. Its limits and settings: [KNOWN-ISSUES](KNOWN-ISSUES.md).
 ## Checking it worked
 
 - Device Manager: no yellow marks on the NX devices (`nxtouch`, `nxkeys`, `nxbatt`, `nxucm`, `nxpeach`, `nxwifi`,
-  `nxbt`).
+  `nxbt`, `nxhfp`).
 - Taskbar: battery percentage, and Wi-Fi with networks listed.
 - Each driver writes its state under `HKLM\SYSTEM\CurrentControlSet\Services\<driver>\Parameters`: phase
   strings, counters and error codes. That is the first place to look when something is off. The meanings are in the
