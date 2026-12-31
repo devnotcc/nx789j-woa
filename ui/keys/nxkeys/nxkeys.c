@@ -217,12 +217,24 @@ static VOID Poll(KEYS_DEV *k)
         Submit(k, 2, (UCHAR)(((now & K_UP) ? 1 : 0) | ((now & K_DOWN) ? 2 : 0)));
 }
 
+// Screen off: a look every ~50 ms is enough for the power button (Calm = 0: as fast as with the screen on)
+static const GUID kDisplay = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+static volatile LONG gScreen = 1; static ULONG gCalm = 1, gLooks; static PVOID gDispReg;
+static NTSTATUS DispCb(LPCGUID g, PVOID v, ULONG n, PVOID c)
+{
+    UNREFERENCED_PARAMETER(g); UNREFERENCED_PARAMETER(c);
+    if (v && n == sizeof(ULONG)) InterlockedExchange(&gScreen, *(ULONG *)v != 0);
+    return STATUS_SUCCESS;
+}
+
 VOID KeysTimer(WDFTIMER Timer)
 {
     KEYS_DEV *k = KeysGet(WdfTimerGetParentObject(Timer));
     Poll(k);
     // Passive-level KMDF timers cannot be periodic: re-arm (stopped by WdfTimerStop(wait)).
-    if (k->Running) WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(k->PollMs));
+    if (!gScreen && !(gLooks++ % 64)) gCalm = RegRd(L"Calm", 1);
+    // A change seen once is confirmed after 8 ms: a short press must not end between two slow looks.
+    if (k->Running) WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(k->Pending != k->Stable ? 8 : !gScreen && gCalm && k->PollMs < 30 ? 30 : k->PollMs));
 }
 
 NTSTATUS KeysPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Xlat)
@@ -332,6 +344,7 @@ NTSTATUS KeysAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     k = KeysGet(dev);
     k->Device = dev;
     k->PollMs = 20;
+    if (!gDispReg) (void)PoRegisterPowerSettingCallback(NULL, &kDisplay, DispCb, NULL, &gDispReg);
     WDF_TIMER_CONFIG_INIT(&tc, KeysTimer);
     WDF_OBJECT_ATTRIBUTES_INIT(&a);
     a.ParentObject = dev;
@@ -341,12 +354,15 @@ NTSTATUS KeysAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     return st;
 }
 
+static VOID KeysUnload(WDFDRIVER d) { UNREFERENCED_PARAMETER(d); if (gDispReg) { PoUnregisterPowerSettingCallback(gDispReg); gDispReg = NULL; } }
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG cfg;
     RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, PARAMS);
     RegDw(L"Phase", 0);
     WDF_DRIVER_CONFIG_INIT(&cfg, KeysAdd);
+    cfg.EvtDriverUnload = KeysUnload;
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
 }
 

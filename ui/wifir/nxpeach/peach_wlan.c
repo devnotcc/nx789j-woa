@@ -1523,6 +1523,7 @@ PeachWlanRun(PEACH_WLAN *w, const PEACH_SCAN_CAPS *Caps, const PEACH_WLAN_CHANNE
     ULONGLONG lastBusy = 0;
     LONG lastAct = 0;
     ULONG psApplied = 0; /* STA power save is enabled only once the link is up and the port open (after the 4-way) */
+    ULONG idleApplied = 0; /* Parameters\WlanIdlePs=1: the chip may sleep while nothing is connected (pdev parameter 0x2c), read every 5 s */
     ULONGLONG nextRate = 0;
     BOOLEAN rateOn = FALSE;
     ULONG labOn = 0; // WlanLab=1 at start: WlanLabScan = 1 (scan now) or 2 (scan + raw firmware log), read once a second
@@ -1699,6 +1700,14 @@ PeachWlanRun(PEACH_WLAN *w, const PEACH_SCAN_CAPS *Caps, const PEACH_WLAN_CHANNE
                     if (NT_SUCCESS(WmiSend(w, WmiPs, ps, sizeof(ps)))) psApplied = want;
                 }
                 RegDword(w, L"WlanPsActive", psApplied);
+            }
+            {
+                ULONG want = RegGet(w, L"WlanIdlePs", 1) ? 1 : 0;
+                if (want != idleApplied) {
+                    const ULONG idle[] = { TLV(0x52, 12), Pdev, 0x2c, want };
+                    if (NT_SUCCESS(WmiSend(w, PdevSetParam, idle, sizeof(idle)))) idleApplied = want;
+                }
+                RegDword(w, L"WlanIdlePsActive", idleApplied);
             }
             RegDword(w, L"WlanIdleEntries", w->StatIdleEntries);
             RegDword(w, L"WlanActEvent", w->ActEvent); RegDword(w, L"WlanActData", w->ActData);

@@ -137,7 +137,9 @@ static void KickStep(void)
             return;
         }
     }
-    if (!gFlying && !gHold && (gPending || (gVsyncOn && now - gFlyAt > 10000000))) {      // (once a second anyway, for the beat)
+    if (gPanSlept) {                                            // nothing to show it to: the next picture after the wake-up takes it along
+        if (gPending && !gFlying && !gHold) KickTaken();
+    } else if (!gFlying && !gHold && (gPending || (gVsyncOn && now - gFlyAt > 10000000))) {      // (once a second anyway, for the beat)
         BbSet(3, 2); BbSet(4, BbUs());
         gFlyF = Md(R_FRAMES); gFlyAt = now; gFlying = 1; gKicks++;
         gLatch = gPending != 0;

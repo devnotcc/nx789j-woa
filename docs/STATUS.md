@@ -1,4 +1,4 @@
-# What works (2026-12-30)
+# What works (2026-12-31)
 
 Hardware: RedMagic 10S Pro (same hardware as the 10 Pro), NX789J, Snapdragon 8 Elite (SM8750), Gunyah hypervisor, 12 GB / 256 GB.
 Windows 11 ARM64 build 26300, booted natively from the phone's internal UFS (dual-boot with Android).
@@ -63,8 +63,8 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | Charging | ✅ | USB-PD fast charging (18 V, ~40 W measured): the UEFI boot app starts the ADSP, which runs the charger firmware. |
 | Battery % and status | ✅ | `nxbatt`: percentage, charging state, rate, voltage, temperature, health, cycle count, estimated runtime. Taskbar icon works. |
 | Screen-on idle power | 🟡 | ~1.3 W whole phone (screen on, Wi-Fi associated). |
-| Modern Standby / sleep | ✅ | Since 12-27: the power button switches the screen off and wakes the phone, touch is back after 0.3 s. Longest standby tested: 12 minutes. Hours of standby and battery drain not measured. |
-| Hibernate | ❌ | Not tested. |
+| Modern Standby / sleep | ✅ | Since 12-27: the power button switches the screen off and wakes the phone, touch is back after 0.3 s. Longest standby tested: 8 hours 50 minutes. Windows switches Wi-Fi off after 10-20 minutes of standby; from then on the phone needs about 0.44 W (0.70 W without the new `WlanIdlePs`), which should be 1.5-1.8 % of battery per hour. Measured on one phone in one night, with an extra test setting for the processor's sleep that is not in the release and showed no saving of its own. The deepest sleep of the chip is not reached. |
+| Hibernate | ❌ | Switches the phone off, and the next start may hang. Switch it off: `powercfg /h off` (the scripts do it). |
 
 ## Multimedia and sensors
 
@@ -74,24 +74,26 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | Microphone | 🟡 | New in `nxaudio` 0.3.1: one built-in microphone, 48 kHz mono, for every program. No noise reduction and no echo cancelling yet, so calls on the speaker may echo. Recording after standby not tested. |
 | 3.5 mm jack, the other built-in microphones | ❌ | Bluetooth headsets and USB audio devices work. |
 | Cameras | ❌ | |
-| Sensors (accelerometer, gyroscope, light, proximity) | ❌ | No auto-rotate. Rotate manually in Display settings. |
+| Motion sensor, auto-rotate | ✅ | New: `nxsens`. Needs the sensor settings from your own phone (POST-INSTALL step 11). |
+| Gyroscope, compass, light, proximity | ❌ | The ADSP can read them, but Windows does not get them yet. No automatic brightness. |
 | Vibration | ❌ | |
 
 ## Driver versions in the release
 
 | Driver | Version | Device |
 |---|---|---|
-| nxpeach (Wi-Fi chip: PCIe/MHI/QMI/WMI) | 0.28.0.0 | `PCI\VEN_17CB&DEV_110E` |
+| nxpeach (Wi-Fi chip: PCIe/MHI/QMI/WMI) | 0.30.0.0 | `PCI\VEN_17CB&DEV_110E` |
 | nxwifi (WiFiCx front end) | 0.3.3.0 | `root\nxwifi` |
-| nxbatt (ADSP battmgr battery + UCSI bridge + audio link) | 0.5.1.0 | `root\nxbatt` |
+| nxbatt (ADSP battmgr battery + UCSI bridge + audio and sensor link) | 0.6.14.0 | `root\nxbatt` |
 | nxtouch (GT9916 touch) | 0.33.0.0 | `ACPI\NXTS0001` |
-| nxkeys (power/volume keys) | 0.1.2.0 | `root\nxkeys` |
-| nxbt (Bluetooth UART transport) | 0.1.45.0 | `root\nxbt` |
+| nxkeys (power/volume keys) | 0.1.5.0 | `root\nxkeys` |
+| nxbt (Bluetooth UART transport) | 0.1.46.0 | `root\nxbt` |
 | nxhfp (Bluetooth headset microphone and calls) | 0.1.6.0 | `root\nxhfp` |
 | nxucm (USB-C connector manager) | 0.1.8.0 | `ACPI\NXUC0001` |
-| nxgpu (GPU) | 7.42 | kernel service (no INF) |
-| nxdisp (display, Direct3D, OpenGL) | 2.363 | `ACPI\NXGP0001` |
+| nxgpu (GPU) | 7.43 | kernel service (no INF) |
+| nxdisp (display, Direct3D, OpenGL) | 2.364 | `ACPI\NXGP0001` |
 | nxaudio (speakers, microphone) | 0.3.1 | `root\nxaudio` |
+| nxsens (motion sensor) | 0.1.5.0 | `root\nxsens` |
 | nxclk (CPU + RAM speed), nxtemp (fan/temps), nxwdt 1.2 (crash/hang recovery), nxufs (storage link) | — | kernel services (no INF) |
 | UsbHost.efi (UEFI boot app: USB, PCIe0, ADSP start, ACPI patches) | 2026-12-05 | `\EFI\nx\` on the ESP |
 

@@ -4,9 +4,9 @@ Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia Re
 with Android. UEFI is chainloaded from the boot partition by the stock ABL (like a Linux kernel); XBL, the primary
 bootloader and every anti-rollback-bearing image stay untouched.
 
-> **Project status: active (2026-12-30).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
+> **Project status: active (2026-12-31).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
 > 144 Hz with Direct3D, Vulkan and OpenGL, the speakers play and a microphone records. Touch, keys, Wi-Fi (2.4 and 5 GHz), battery and charging, Bluetooth headsets (music and microphone)
-> and USB work too. Sleep and waking with the power button work. Counter-Strike: Global Offensive and Counter-Strike 2 are the games tested so far. Still missing: the headphone jack, cameras, sensors and the modem.
+> and USB work too. Sleep and waking with the power button work, and the picture turns with the phone. Counter-Strike: Global Offensive and Counter-Strike 2 are the games tested so far. Still missing: the headphone jack, cameras and the modem.
 >
 > **Warning.** This is research code for one specific phone. It talks to PMIC rails, PCIe PHYs, the SMMU and boot
 > partitions directly. Using it on other hardware, or without a verified EDL backup/restore path, can brick a device.
@@ -25,7 +25,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | [install/edl/](install/edl/) | The Firehose XMLs used for the carve / restore (sector numbers are for a 256 GB unit) |
 | [Releases](https://github.com/devnotcc/nx789j-woa/releases) | Prebuilt, test-signed driver packages, the `UsbHost.efi` boot app, the `nxlinkpc` PC tool |
 
-## Status (2026-12-30)
+## Status (2026-12-31)
 
 Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 
@@ -41,13 +41,14 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | Bluetooth | `ui/bt/nxbt`: Qualcomm BT over QUP2 SE6 UART (rampatch/NVM download, 3.2 Mbaud), exposed to Windows' inbox Bluetooth stack; `ui/audio/nxhfp`: headset microphone and call sound. Music, microphone and call sound work with the one headset tested; no real call program tried yet |
 | CPU frequency | own DVFS governor (`drivers/nxclk`, SCMI perf via CPUCP): 384 MHz–3.53 GHz on cpu0-5, 1.02–4.47 GHz on cpu6-7 (4.47 GHz is a single-core boost; CPUCP holds 4.09 GHz with both prime cores busy), thermal limiting left to Qualcomm's firmware (optional 90 °C eco cap) |
 | CPU idle | ACPI `_LPI` from the device tree's PSCI states (core retention + cluster/system containers, `tools/patches/lpi_asl.py`): Windows idles ~97 % in core retention instead of WFI only; full apps power collapse not reached yet (needs RPMh sleep votes) |
-| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. Since 12-05 the native Windows Wi-Fi UI (network list, connect, signal) works through a WiFiCx front end on top of `nxpeach`. Since 12-30 **5 GHz works** (Wi-Fi 5, 80 MHz, two streams, 866 Mbit/s link) and 2.4 GHz uses two streams (`ui/wifir`). No chip power saving yet |
+| PCIe0 + Wi-Fi chip ("Peach", `17CB:110E`, WCN7880-class) | link up from UEFI, MSI and DMA under Windows, firmware boots to mission mode over MHI (BHI + BHIe), QRTR/QMI WLFW handshake completes (memory, REGDB, BDF, M3, AUX, QDSS, FW_INIT_DONE), copy engines + HTC + WMI come up and the firmware answers WMI_INIT with **WMI READY** (MAC address read), scan, **WPA2-PSK connect on 2.4 GHz** (auth/assoc, 4-way handshake and GTK in the driver, CCMP keys) and a Windows network adapter (`wifi/nxwlan`, NDIS 6.30 "NX Wi-Fi") give **working internet under Windows: DHCP, 802.11n HT20 (~40 Mbit/s, 72 Mbps link), 0 loss over a 60-minute soak, works as the only route (USB off), survives Modern Standby, automatic reconnect, optional auto-start at boot**. Since 12-05 the native Windows Wi-Fi UI (network list, connect, signal) works through a WiFiCx front end on top of `nxpeach`. Since 12-30 **5 GHz works** (Wi-Fi 5, 80 MHz, two streams, 866 Mbit/s link) and 2.4 GHz uses two streams (`ui/wifir`). The chip sleeps while it is not connected; no power saving yet while connected |
 | GPU (Adreno 830) | own drivers: `drivers/nxgpu` (GPU, up to 1200 MHz) and `drivers/nxdisp` (WDDM display driver: 144 Hz, brightness, Task Manager). **Direct3D 9/10/11, Vulkan, OpenGL 4.6** for ARM64, x64 and 32-bit programs; Direct3D 8 and 12 per game. Uses normal shared RAM, nothing is reserved. See [gpu/README.md](gpu/README.md) |
 | ADSP, battery, charging | the ADSP (audio DSP, which also runs the charger/fuel-gauge firmware) is started by the UEFI boot app through the firmware's own PIL loader (`wifi/drv/AdspPil.h`), so **USB-PD fast charging works under Windows** (18 V / ~40 W measured). `adsp/nxbatt` talks to it over SMEM GLINK (`PMIC_RTR_ADSP_APPS`, pmic_glink battmgr) and registers a Windows battery: **battery percentage, charging state, voltage, rate, temperature, health and cycle count in Windows** |
-| Sleep / Modern Standby | works since 12-27: power button off and on; hours of standby and battery drain not measured |
+| Sleep / Modern Standby | works since 12-27: power button off and on. Tested for almost 9 hours in one go. About 0.44 W while Wi-Fi is off in standby; the chip as a whole does not reach its deepest sleep yet |
 | Speakers | `ui/audio/nxaudio`: sound through the ADSP and both AW882xx amplifiers, tuned separately for the earpiece and the bottom speaker, with a volume limit. New, tested on one phone only |
 | Microphone | also `ui/audio/nxaudio`: one built-in microphone through the WCD939x codec, SoundWire and the ADSP. No noise reduction or echo cancelling yet. How it works: `ui/audio/MICROPHONE.md` |
-| Headphone jack, sensors, camera, modem | not working |
+| Motion sensor | `ui/sens/nxsens`: the ADSP reads the sensor, `nxbatt` hands the ADSP its settings files (from your own phone), and Windows gets a normal sensor, so the picture turns by itself. Light, gyroscope and compass are not connected to Windows yet |
+| Headphone jack, camera, modem | not working |
 
 `PLAN.md` is the full, dated engineering log (hard rules, findings, every hardware test and its result).
 
@@ -66,7 +67,7 @@ Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 | `gpu/`, `drivers/nxgpu/`, `drivers/nxdisp/` | graphics: overview and licences in `gpu/README.md`; `gpu/RESEARCH.md` is the old plan, kept for reference |
 | `ui/audio/` | speaker and microphone driver `nxaudio` and its hardware tests `nxsnd` and `nxmic` |
 | `re/` | small reverse-engineering helpers |
-| `ui/` | newer Windows drivers: `touch/nxtouch`, `keys/nxkeys`, `bt/nxbt`, `usbc` (nxucsi, nxucm), `wifir/nxwifi` (WiFiCx front end for the native Wi-Fi UI) + `wifir/nxpeach` (older versions in `wifi/`), `power/nxbatt`, `power/nxclk`; each with design notes / test runbooks |
+| `ui/` | newer Windows drivers: `touch/nxtouch`, `keys/nxkeys`, `bt/nxbt`, `usbc` (nxucsi, nxucm), `wifir/nxwifi` (WiFiCx front end for the native Wi-Fi UI) + `wifir/nxpeach` (older versions in `wifi/`), `power/nxbatt`, `power/nxclk`, `sens/nxsens` (motion sensor); most with design notes / test runbooks |
 | `tools/nxlink/` | USB cable link: `phone/nxlink.cs` (service on the phone), `pc/nxlinkpc.cs` (PC side, port forwarder + watchdog) |
 | `drivers/nxwdt/`, `drivers/nxtemp/` | crash/hang recovery (PSCI reset after the dump, Gunyah virtual watchdog); temperatures + fan |
 | `drivers/nxufs/` | trains the storage link, which Windows leaves out at this phone's speed (storage hung when hot) |

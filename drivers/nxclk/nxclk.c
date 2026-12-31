@@ -15,6 +15,8 @@
 //   2.6 GB/s, 350 ns; at full speed 20 GB/s, 110 ns). This driver votes for it by CPU load, in the apps RSC's request slot 0, the
 //   way Android does; the power firmware takes the highest of all votes (the GPU has its own). MemMode 1 = by load (default),
 //   0 = leave it alone, 2 = always MemLevel (default 9 of 0..11). Out: MemCur (level), MemSets, MemErrs.
+//   Calm (default 1): with the screen off one look every CalmMs (default 200) instead of every PeriodMs, and medium memory speed only for
+//   load that lasts (average over about 1/4 s). Out: Screen, CalmNow. Numbers go to the registry every 10 s, every second with Watch = 1.
 // Out: Cur0/Cur1 (level), MHz0/MHz1, Util0/Util1 (percent), SocC10, Throttle, PeakThrottle, Sets, SetErrors,
 //   Ticks, LastStatus.
 #include <ntddk.h>
@@ -40,6 +42,15 @@ static volatile UCHAR *gTm[4];
 static const ULONG kTmBase[4] = { 0x0C228000, 0x0C229000, 0x0C22A000, 0x0C22B000 };
 static const ULONG kTmCount[4] = { 15, 7, 16, 9 };
 static KEVENT gStop;
+// GUID_CONSOLE_DISPLAY_STATE: 0 off, 1 on, 2 dimmed
+static const GUID kDisplay = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+static volatile LONG gScreen = 1; static PVOID gDispReg; static KEVENT gNudge;
+static NTSTATUS DispCb(LPCGUID g, PVOID v, ULONG n, PVOID c)
+{
+    UNREFERENCED_PARAMETER(g); UNREFERENCED_PARAMETER(c);
+    if (v && n == sizeof(ULONG)) { InterlockedExchange(&gScreen, *(ULONG *)v != 0); KeSetEvent(&gNudge, 0, FALSE); }
+    return STATUS_SUCCESS;
+}
 static PVOID gThread;
 static UNICODE_STRING gKey;
 static WCHAR gKeyBuf[256];
@@ -156,7 +167,7 @@ static LONG SocC10(void)
 }
 
 typedef struct {
-    ULONG mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, period, memMode, memLevel;
+    ULONG mode, eco, minL[2], maxL[2], fixL[2], headroom, downHoldMs, target, band, floorL, period, memMode, memLevel, calm, calmMs, watch;
 } CFG;
 
 static void LoadCfg(HANDLE h, CFG *c)
@@ -176,6 +187,8 @@ static void LoadCfg(HANDLE h, CFG *c)
     c->floorL = RegGetD(h, L"ThermalFloor", 5);
     c->period = RegGetD(h, L"PeriodMs", 15);
     c->memMode = RegGetD(h, L"MemMode", 1);
+    c->calm = RegGetD(h, L"Calm", 1); c->calmMs = RegGetD(h, L"CalmMs", 200); c->watch = RegGetD(h, L"Watch", 0);
+    if (c->calmMs < 15 || c->calmMs > 1000) c->calmMs = 200;
     c->memLevel = RegGetD(h, L"MemLevel", 9); if (c->memLevel > 11) c->memLevel = 11;
     for (ULONG d = 0; d < 2; d++) {
         if (c->maxL[d] > 15) c->maxL[d] = 15;
@@ -207,7 +220,8 @@ static void Worker(PVOID ctx)
     LONG last = 0, soc = -1000;
     ULONG thr = 0, peakThr = 0;
     BOOLEAN havePrev = FALSE;
-    ULONG mem = 99, memWant, memDown = 0, memSets = 0, memErrs = 0;
+    ULONG mem = 99, memWant, memDown = 0, memSets = 0, memErrs = 0, memAvg = 0, sinceCfg = 0, sinceReg = 0;
+    BOOLEAN slow = FALSE;
     HANDLE h;
     UNREFERENCED_PARAMETER(ctx);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);   // keep governing under full user load
@@ -287,15 +301,24 @@ static void Worker(PVOID ctx)
         if (gRsc && c.memMode) {
             ULONG u = 0;                                // work: MHz of the busier cluster's busiest core
             for (d = 0; d < 2; d++) { ULONG w = lvl[d] < 16 ? kKHz[d][lvl[d]] / 1000 * util[d] / 100 : 0; if (w > u) u = w; }
-            memWant = c.memMode == 2 ? c.memLevel : u >= 1200 ? 9 : u >= 500 ? 7 : u >= 200 ? 5 : 1;
+            memAvg = slow ? u : (memAvg * 15 + u) / 16;
+            memWant = c.memMode == 2 ? c.memLevel : u >= 1200 ? 9 : (c.calm ? memAvg : u) >= 500 ? 7 : (c.calm ? memAvg : u) >= 200 ? 5 : 1;
             if (memWant >= mem || mem == 99) memDown = 0;
-            else if ((memDown += c.period) < 500) memWant = mem;
+            else if ((memDown += c.period) < (c.calm ? 250u : 500u)) memWant = mem;
             if (memWant != mem) { memDown = 0; if (MemSet(memWant)) { mem = memWant; memSets++; } else memErrs++; }
         }
 
         UfsWatch(c.period, soc, (lvl[0] & 255) | (lvl[1] & 255) << 8);
-        if (++ticks % (1000 / c.period) == 0) {
+        ++ticks;
+        if ((sinceCfg += c.period) >= 1000) {
+            sinceReg += sinceCfg; sinceCfg = 0;
             LoadCfg(h, &c);
+            slow = c.calm && !gScreen;
+            if (slow) c.period = c.calmMs;
+        }
+        if (sinceReg >= (c.watch || !c.calm ? 1000u : 10000u)) {
+            sinceReg = 0;
+            RegSet(h, L"Screen", (ULONG)gScreen); RegSet(h, L"CalmNow", slow);
             RegSet(h, L"UfsStalls", gUfsStalls); RegSet(h, L"UfsLongMs", gUfsLong); RegSet(h, L"UfsKind", gUfsKind);
             SysCache(h, RegGetD(h, L"SysCache", 0));
             for (d = 0; d < 2; d++) {
@@ -314,7 +337,12 @@ static void Worker(PVOID ctx)
             RegSet(h, L"MemCur", mem); RegSet(h, L"MemSets", memSets); RegSet(h, L"MemErrs", memErrs);
         }
         wait.QuadPart = -10000LL * c.period;
-        if (KeWaitForSingleObject(&gStop, Executive, KernelMode, FALSE, &wait) == STATUS_SUCCESS) break;
+        {
+            PVOID o[2] = { &gStop, &gNudge };
+            NTSTATUS w = KeWaitForMultipleObjects(2, o, WaitAny, Executive, KernelMode, FALSE, &wait, NULL);
+            if (w == STATUS_WAIT_0) break;
+            if (w == STATUS_WAIT_1) { LoadCfg(h, &c); slow = c.calm && !gScreen; if (slow) c.period = c.calmMs; }   // the screen went on or off
+        }
     }
     ZwClose(h);
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -323,6 +351,7 @@ static void Worker(PVOID ctx)
 static void Unload(PDRIVER_OBJECT d)
 {
     UNREFERENCED_PARAMETER(d);
+    if (gDispReg) { PoUnregisterPowerSettingCallback(gDispReg); gDispReg = NULL; }
     KeSetEvent(&gStop, 0, FALSE);
     if (gThread) {
         KeWaitForSingleObject(gThread, Executive, KernelMode, FALSE, NULL);
@@ -364,7 +393,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT d, PUNICODE_STRING reg)
     BbOpen(0xE000, 0x1000, 0x3442584E);
     pa.QuadPart = 0x1D84000; gUfs = MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = 0x16520000; gRsc = MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
-    KeInitializeEvent(&gStop, NotificationEvent, FALSE);
+    KeInitializeEvent(&gStop, NotificationEvent, FALSE); KeInitializeEvent(&gNudge, SynchronizationEvent, FALSE);
+    (void)PoRegisterPowerSettingCallback(NULL, &kDisplay, DispCb, NULL, &gDispReg);
     st = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);
     if (NT_SUCCESS(st)) {
         ObReferenceObjectByHandle(t, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, &gThread, NULL);

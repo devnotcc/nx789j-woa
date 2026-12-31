@@ -1,6 +1,21 @@
-# Known issues (2026-12-30)
+# Known issues (2026-12-31)
 
 ## Open
+
+**The phone switches itself off in standby (older installations).**
+After about 5 % of battery lost in standby, Windows hibernates by itself. On this phone that is a power-off, and the next start may hang with noise
+at the top of the screen (hold the power button until it restarts). Switch hibernation off once, as administrator: `powercfg /h off`.
+`power_install.ps1` and new automatic installs do it.
+
+**Automatic sign-in stops after 42 days (older installations).**
+Windows lets local passwords expire after 42 days, also a blank one, and then refuses the automatic sign-in. For the account from this guide (`nx`), as administrator:
+`Set-LocalUser -Name nx -PasswordNeverExpires $true`. New automatic installs do it. If you use another account, put in its name.
+
+**Standby still costs more than under Android.** The processor cores sleep, but the chip as a whole never reaches its deepest sleep.
+See [STATUS](STATUS.md) for the numbers. `WlanIdlePs` = 0 under `Services\nxpeach\Parameters` switches the new Wi-Fi saving off if it makes trouble.
+
+**Touch saw no finger after one start.** This happened once on the development phone, with a power-saving version of the touch driver that is not in the
+release. The cause is not known. A restart fixed it.
 
 **Graphics: phone resets or a torn picture on a new install.**
 Windows moves interrupts between cores, and the hypervisor cannot take that. `tools/win/phone/graphics_install.ps1` locks the routing
@@ -31,9 +46,6 @@ stopped at 58 °C, so longer sessions at full heat are not tested.
 - For the old chip limit set `HeatLimit` (DWORD, decimal, in 0.1 °C) to 900 under `HKLM\SYSTEM\CurrentControlSet\Services\nxgpu` and restart.
   The battery limit has no setting. `-FullSpeed` off (900 MHz, the default) also helps.
 - The battery limit needs `nxtemp` (POST-INSTALL step 7). `graphics_install.ps1` stops without it.
-
-**Waking up with the newest storage driver.** The phone goes to sleep and answers over the network while asleep. Waking it with the power
-button worked before, but has not been tried again with the files of 2026-12-30.
 
 **Counter-Strike: Global Offensive closed once** without an error message while a measuring tool (`gpu/prof/x86samp.c`) was attached to it. The same
 scene ran without the tool afterwards.
@@ -101,6 +113,10 @@ restart take the microphone away. While something records, the driver switches o
 
 ## Fixed (for reference)
 
+**Wi-Fi used the most power when it was not connected (fixed 2026-12-31, nxpeach 0.30).** Windows disconnects Wi-Fi after 10-20 minutes of standby. The driver never
+told the chip that it may sleep then, so it kept listening. One firmware setting (`WMI_PDEV_PARAM_IDLE_PS_CONFIG`) took standby from 702 to 444 mW, switched on
+and off every 3 minutes for a night.
+
 **Storage stopped answering when the phone was hot (fixed 2026-12-30).** Windows' storage driver asks for the training of the fast link only at
 "gear 4". This phone's storage runs at gear 5, so the link stayed untrained: fine while cool, but silent for 30 seconds and longer, or for good,
 at about 107 °C. The new driver `nxufs` trains it at every start and after every reset of the storage controller. Afterwards 84 GB were read in
@@ -143,12 +159,12 @@ serves games that load Direct3D from their `bin` folder. DXVK wrote past the end
 **Freeze with the screen off (fixed 2026-12-27).** Windows put the whole chip into its deepest idle state, and no timer woke it from that.
 The ACPI table in `install/acpi` now switches off the idle states for whole clusters and the whole chip (`tools/patches/lpi_off.py`);
 each core still has its own. Tested: 12 minutes in standby, then woken with the power button, with sound, touch, Wi-Fi and graphics
-working afterwards. Longer standby has not been tested yet.
+working afterwards. Later almost 9 hours in one go, see STATUS.
 - Screen keeps its last picture in standby, or touch needs 3-5 seconds after waking: you have the first upload of release 2026.12.27.
   Download both zips again (display driver 2.361.2242, touch driver 0.33.0.0 or newer).
 - Needs the table from 2026-12-27 or newer (POST-INSTALL step 2). With an older one, keep the screen timeout at *Never*.
 - In standby Windows pauses programs, so remote access takes several seconds to answer. That is normal.
-- Battery drain in standby has not been measured. The change costs about 0.1 W at idle.
+- The change costs about 0.1 W at idle.
 
 **The ACPI table was stored in the wrong format (fixed 2026-12-27).** `acpiov.ps1`, and so the automatic install, left out a 16-byte
 header that Windows expects. Without the table there is no touch and no USB-C role switching. Use the current script.

@@ -1,0 +1,65 @@
+; nxsens.inf: NX789J motion sensor (ADSP sensor service through nxbatt, VHF HID sensor)
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+DriverVer   = 12/30/2026,0.1.5.0
+CatalogFile = nxsens.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Mfg% = NX, NTarm64
+
+[NX.NTarm64]
+%Desc% = NxSens.Inst, root\nxsens
+
+[NxSens.Inst.NTarm64]
+CopyFiles = NxSens.Files
+
+[NxSens.Inst.NTarm64.HW]
+AddReg = NxSens.HW.AddReg
+
+[NxSens.HW.AddReg]
+HKR,,"LowerFilters",0x00010008,"vhf"
+
+[NxSens.Inst.NTarm64.Services]
+AddService = nxsens, 0x00000002, NxSens.Service
+AddService = vhf, 0x00000000, Vhf.Service
+
+[NxSens.Service]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\nxsens.sys
+
+[Vhf.Service]
+DisplayName   = "Virtual HID Framework"
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\vhf.sys
+
+[NxSens.Inst.NTarm64.Wdf]
+KmdfService = nxsens, NxSens.Kmdf
+
+[NxSens.Kmdf]
+KmdfLibraryVersion = 1.33
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+nxsens.sys = 1
+
+[DestinationDirs]
+NxSens.Files = 13
+
+[NxSens.Files]
+nxsens.sys
+
+[Strings]
+Mfg  = "NX789J"
+Desc = "NX789J Motion Sensor"
+Disk = "nxsens"

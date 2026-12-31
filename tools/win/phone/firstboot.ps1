@@ -38,6 +38,10 @@ L 'registry: CrashControl, nxwdt/nxclk/nxtemp, nxtouch/nxbatt/nxwifi/nxbt/nxpeac
 powercfg /change standby-timeout-ac 0; powercfg /change standby-timeout-dc 0
 powercfg /change hibernate-timeout-ac 0; powercfg /change hibernate-timeout-dc 0
 L 'standby/hibernate timeouts set to never'
+# Windows also hibernates by itself after some battery loss in standby. Here that is a power-off, and the next start may hang.
+powercfg /h off; L "hibernation off -> $LASTEXITCODE"
+# The account from unattend.xml (nx) has a blank password. Windows lets it expire after 42 days, and then the automatic sign-in fails.
+try { Set-LocalUser -Name nx -PasswordNeverExpires $true -ErrorAction Stop; L 'account nx: password does not expire' } catch { L "account nx: $($_.Exception.Message)" }
 
 # 2. Root-enumerated devices (what 'devcon install <inf> <hwid>' does): create the devnode, then install the driver.
 Add-Type -TypeDefinition @"

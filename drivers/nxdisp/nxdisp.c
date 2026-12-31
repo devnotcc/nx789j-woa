@@ -158,7 +158,7 @@ static ULONG BltUs(void) { LARGE_INTEGER f; KeQueryPerformanceCounter(&f); ULONG
 static void BlHeat(void);
 static BOOLEAN PanelPower(BOOLEAN on);
 static void PanelWake(void);
-static volatile LONG gPanOff;
+static volatile LONG gPanOff, gPanSlept;                        // gPanSlept: off and in its sleep state (DCS 10), takes no pictures
 static void HelperMain(PVOID x)
 {
     LARGE_INTEGER t;

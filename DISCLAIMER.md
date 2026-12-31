@@ -24,7 +24,7 @@
   daily-driver OS, and do not store anything important on it.
 - Windows itself is licensed by Microsoft. You need your own Windows 11 ARM64 media and licence. This repo ships no
   Microsoft, Qualcomm or ZTE binaries. You extract firmware from **your own** phone.
-- This is a hobby project (active as of 2026-12-30). There is no support channel and no promise of updates. Issues and PRs
+- This is a hobby project (active as of 2026-12-31). There is no support channel and no promise of updates. Issues and PRs
   may go unanswered.
 
 If any of this is a problem for you, stop here.

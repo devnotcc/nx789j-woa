@@ -12,6 +12,7 @@
 #include <batclass.h>
 #include "../../usbc/nxucsi_if.h"
 #include "../../audio/nxgpr_if.h"
+#include "../../sens/nxqrtr_if.h"
 
 #define NOMINAL_MV 3870   /* gauge reports 1S-equivalent mAh (7050 mAh design) */
 
@@ -56,6 +57,8 @@
 #define BM_REQ   1
 #define BM_BAT_PROP_GET 0x30
 #define BM_USB_PROP_GET 0x32
+#define BM_BAT_PROP_SET 0x31
+#define BAT_SCREEN_ON 37      /* ZTE: 1 = screen on, 0 = off (the stock Android driver sends it at every change) */
 #define UC_OWNER 0x800B
 #define UC_READ_BUF 0x11
 #define UC_WRITE_BUF 0x12
@@ -77,6 +80,8 @@ typedef struct {
     ULONG RxGot, RxLenTotal;
     /* battmgr results */
     ULONG Prop[24], PropSeen, Usb[8], UsbSeen;
+    ULONG AllBat[56], AllUsb[16];          /* 0.5.2: Diag = 1, every property the stock driver knows (0xFFFFFFFF = no answer) */
+    PVOID DispReg; volatile LONG Screen; LONG ScreenSent; ULONG ScreenCnt, SetAcks;
     ULONG Requests, Replies, RxMsgs, Unknown;
     CHAR Phase[48];
     /* battery class */
@@ -89,6 +94,7 @@ typedef struct {
     ULONG SProp[24], SUsb[8];
     ULONG NotifyActive, NotifyPowerState, NotifyLow, NotifyHigh;
     ULONG LastCap, LastPowerState, LastUsbOnline, Flip, NoFlip;
+    ULONG FullUah;      /* 0.5.2: the full capacity this battery tag was announced with */
     ULONG CallLog[96], CallN; LARGE_INTEGER ClassT0;
     ULONG QueryTagCnt, QueryInfoMask, QueryInfoUnsupported, QueryStatusCnt, SetNotifyCnt, WmiCnt, NotifyCnt;
     /* UCSI over pmic_glink (owner 0x800B, as Linux ucsi_glink) - 0.3.5 probe */
@@ -318,9 +324,12 @@ static void OnData(NXB *x, const UCHAR *D, ULONG Len)
     x->Replies++;
     if (owner != BM_OWNER) { x->Unknown++; return; }
     UNREFERENCED_PARAMETER(type);
+    if (op == BM_BAT_PROP_GET && prop < 56 && res == 0) x->AllBat[prop] = val;
+    if (op == BM_USB_PROP_GET && prop < 16 && res == 0) x->AllUsb[prop] = val;
     if (op == BM_BAT_PROP_GET && prop < 24 && res == 0) { x->Prop[prop] = val; x->PropSeen |= 1u << prop; }
     else if (op == BM_USB_PROP_GET && prop < 8 && res == 0) { x->Usb[prop] = val; x->UsbSeen |= 1u << prop; }
-    else x->Unknown++;
+    else if (op == BM_BAT_PROP_SET) { x->SetAcks++; RegDword(L"SetResult", res); }
+    else if (!((op == BM_BAT_PROP_GET || op == BM_USB_PROP_GET) && prop < 56)) x->Unknown++;
 }
 
 /* process everything in the RX FIFO; returns FALSE on a protocol error */
@@ -373,15 +382,22 @@ static void GprFlush(NXB *x)
     }
 }
 
+static BOOLEAN Pump(NXB *x);
+static NTSTATUS Wait0(NXB *x, ULONG Ms);
+static ULONG gSens;
+#include "sens.inc"
+#include "snsfs.inc"
 static BOOLEAN Pump(NXB *x)
 {
     ULONG guard;
+    BOOLEAN stop;
     for (guard = 0; guard < 256; guard++) {
         ULONG avail = RxAvail(x), m[4], cmd, p1, p2;
         if (avail < 8) return TRUE;
         RxPeek(x, m, 0, 8);
         cmd = m[0] & 0xFFFF; p1 = m[0] >> 16; p2 = m[1];
         x->RxMsgs++;
+        if (ChPump(x, gQr ? &gQr->c : NULL, cmd, p1, p2, avail, &stop) || ChPump(x, gFr ? &gFr->c : NULL, cmd, p1, p2, avail, &stop)) { if (stop) return TRUE; continue; }
         switch (cmd) {
         case G_VERSION:
             x->Features &= p2;
@@ -405,7 +421,12 @@ static BOOLEAN Pump(NXB *x)
             if (k == sizeof(CHAN_NAME)) { x->Rcid = p1; x->RemoteOpen = 1; TxCmd(x, G_OPEN_ACK, (USHORT)p1, 0); AdvertiseIntents(x, N_INTENTS); }
             else if (RtlCompareMemory(name, GPR_NAME, sizeof(GPR_NAME)) == sizeof(GPR_NAME)) {
                 x->Rcid2 = p1; x->Open2 = 1; TxCmd(x, G_OPEN_ACK, (USHORT)p1, 0); Intents2(x, 20, GPR_INTENT);
-            } else TxCmd(x, G_OPEN_ACK, (USHORT)p1, 0);   /* ack other channels too, unused */
+            } else {
+                if (gQr && RtlCompareMemory(name, QR_NAME, sizeof(QR_NAME)) == sizeof(QR_NAME)) { gQr->c.Rcid = p1; gQr->c.Open = 1; }
+                if (gFr && RtlCompareMemory(name, FR_NAME, sizeof(FR_NAME)) == sizeof(FR_NAME)) { gFr->c.Rcid = p1; gFr->c.Open = 1; }
+                TxCmd(x, G_OPEN_ACK, (USHORT)p1, 0);   /* ack other channels too, unused */
+            }
+            QrNote(name);
             break; }
         case G_OPEN_ACK:
             RxAdvance(x, 8);
@@ -515,18 +536,20 @@ static BOOLEAN Pump(NXB *x)
     return TRUE;
 }
 
-static BOOLEAN Query(NXB *x, ULONG Op, ULONG Prop)
+static BOOLEAN QueryV(NXB *x, ULONG Op, ULONG Prop, ULONG Val)
 {
     ULONG msg[6], hd[4], k;
     for (k = 0; k < x->RIntents; k++) if (!x->RIntentBusy[k] && x->RIntentSize[k] >= sizeof(msg)) break;
     if (k == x->RIntents) return FALSE;
-    msg[0] = BM_OWNER; msg[1] = BM_REQ; msg[2] = Op; msg[3] = 0; msg[4] = Prop; msg[5] = 0;
+    msg[0] = BM_OWNER; msg[1] = BM_REQ; msg[2] = Op; msg[3] = 0; msg[4] = Prop; msg[5] = Val;
     hd[0] = G_TX_DATA | ((ULONG)LCID << 16); hd[1] = x->RIntentId[k]; hd[2] = sizeof(msg); hd[3] = 0;
     if (!Tx(x, hd, 16, msg, sizeof(msg))) return FALSE;
     x->RIntentBusy[k] = 1;
     x->Requests++;
     return TRUE;
 }
+
+static BOOLEAN Query(NXB *x, ULONG Op, ULONG Prop) { return QueryV(x, Op, Prop, 0); }
 
 /* UCSI read-buffer request: header only (Linux ucsi_read_buf_req_msg) */
 static BOOLEAN UcsiReadReq(NXB *x)
@@ -575,12 +598,16 @@ static void Publish(NXB *x)
         /* 0.4.2: never ONLINE|DISCHARGING - Po abandoned the battery on boots that reported it (weak PC/hub source) */
         if (st0 == 1) ps |= BATTERY_CHARGING;
         else if (!usb0) ps |= BATTERY_DISCHARGING;
-        full = (ULONG)(((ULONGLONG)(x->Prop[17] ? x->Prop[17] : x->Prop[16]) * NOMINAL_MV) / 1000000ULL);
+        if (!x->FullUah) x->FullUah = x->Prop[17] ? x->Prop[17] : x->Prop[16];
+        full = (ULONG)(((ULONGLONG)x->FullUah * NOMINAL_MV) / 1000000ULL);
         cap = (ULONG)(((ULONGLONG)full * (x->Prop[4] > 10000 ? 10000 : x->Prop[4])) / 10000);
         KeAcquireSpinLock(&x->Lock, &q);
         RtlCopyMemory(x->SProp, x->Prop, sizeof(x->SProp));
         RtlCopyMemory(x->SUsb, x->Usb, sizeof(x->SUsb));
         x->SProp[0] = st0; x->SUsb[0] = usb0;
+        /* 0.5.2: the gauge re-learns the full capacity while running, but Windows asks for it only once per tag: a full
+           battery then showed 93-96 %. Keep the first value; remaining = that value x the gauge's percentage. */
+        x->SProp[17] = x->FullUah;
         if (!x->Valid) { x->Valid = 1; x->Tag = 1; notify = 1; }
         if (ps != x->LastPowerState || (x->NotifyActive && (ps != x->NotifyPowerState || cap < x->NotifyLow || cap > x->NotifyHigh)))
             notify = 1;
@@ -805,17 +832,17 @@ static NTSTATUS Wait(NXB *x, ULONG Ms)
     LONGLONG end = NowMs() + Ms;
     NTSTATUS st;
     if (!x->GprUp) return Wait0(x, Ms);
-    GprFlush(x);
-    if (!x->GprFast && NowMs() > x->GprUntil && x->GprGet == x->GprPut) {
+    GprFlush(x); FrFlush(x); QrFlush(x);
+    if (!x->GprFast && !FrBusy() && !QrFast() && NowMs() > x->GprUntil && x->GprGet == x->GprPut) {
         st = Wait0(x, Ms);
-        if (st != STATUS_SUCCESS) GprFlush(x);
+        if (st != STATUS_SUCCESS) { GprFlush(x); FrFlush(x); QrFlush(x); }
         return st;
     }
     do {
         st = Wait0(x, min(Ms, 3u));
         if (st == STATUS_SUCCESS) return st;
         Pump(x);
-        GprFlush(x);
+        GprFlush(x); FrFlush(x); QrFlush(x);
     } while (NowMs() < end);
     return STATUS_TIMEOUT;
 }
@@ -978,6 +1005,52 @@ static BOOLEAN Ask(NXB *x, ULONG Op, ULONG Prop)
     return TRUE;
 }
 
+static ULONG RegRead(PCWSTR Name, ULONG Def)
+{
+    RTL_QUERY_REGISTRY_TABLE q[2];
+    ULONG v = Def;
+    RtlZeroMemory(q, sizeof(q));
+    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+    q[0].Name = (PWSTR)Name; q[0].EntryContext = &v;
+    q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+    q[0].DefaultData = &Def; q[0].DefaultLength = sizeof(Def);
+    RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"nxbatt\\Parameters", q, NULL, NULL);
+    return v;
+}
+/* Diag = 1: read (never write) every property the stock driver knows, about every 30 s */
+static BOOLEAN DiagSweep(NXB *x)
+{
+    ULONG k;
+    for (k = 0; k < 56; k++) x->AllBat[k] = 0xFFFFFFFF;
+    for (k = 0; k < 16; k++) x->AllUsb[k] = 0xFFFFFFFF;
+    for (k = 0; k < 54; k++) if (k != 18 && k != 47 && !Ask(x, BM_BAT_PROP_GET, k)) return FALSE;   /* 18 = text, 47 = reset */
+    for (k = 0; k < 16; k++) if (!Ask(x, BM_USB_PROP_GET, k)) return FALSE;
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nxbatt\\Parameters", L"DiagBatt", REG_BINARY, x->AllBat, sizeof(x->AllBat));
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nxbatt\\Parameters", L"DiagUsb", REG_BINARY, x->AllUsb, sizeof(x->AllUsb));
+    return TRUE;
+}
+/* the display state, as Android's panel notifier: sent to the ADSP when ScreenNotify = 1 */
+static const GUID kDisplayState = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };   /* GUID_CONSOLE_DISPLAY_STATE */
+static NTSTATUS DispCb(LPCGUID Guid, PVOID Value, ULONG Len, PVOID C)
+{
+    NXB *x = (NXB *)C;
+    UNREFERENCED_PARAMETER(Guid);
+    if (Value && Len == sizeof(ULONG)) InterlockedExchange(&x->Screen, *(ULONG *)Value != 0);
+    return STATUS_SUCCESS;
+}
+#include "power.inc"
+static BOOLEAN ScreenTell(NXB *x)
+{
+    LONG w = x->Screen;
+    ULONG i, before = x->SetAcks;
+    if (w == x->ScreenSent || w < 0 || !RegRead(L"ScreenNotify", 0)) return TRUE;
+    for (i = 0; i < 100 && !QueryV(x, BM_BAT_PROP_SET, BAT_SCREEN_ON, (ULONG)w); i++) { Pump(x); if (Wait(x, 5) == STATUS_SUCCESS) return FALSE; }
+    for (i = 0; i < 200 && x->SetAcks == before; i++) { Pump(x); if (Wait(x, 1) == STATUS_SUCCESS) return FALSE; }
+    x->ScreenSent = w;
+    RegDword(L"ScreenSent", (ULONG)w); RegDword(L"ScreenCnt", ++x->ScreenCnt); RegDword(L"SetAcks", x->SetAcks);
+    return TRUE;
+}
+
 static void Session(NXB *x)
 {
     PART P;
@@ -989,6 +1062,7 @@ static void Session(NXB *x)
     x->TxFifo = SmemAlloc(x, &P, ITEM_FIFO0, FIFO0_SIZE, &x->TxLen);
     if (x->TxFifo == NULL) { RegPhase(x, "smem: tx fifo alloc failed"); return; }
     RegDword(L"TxFifoLen", x->TxLen);
+    if (!gQr && (gSens = RegRead(L"Sens", 0)) != 0) { gQr = (QR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QR), 'rqXN'); if (gQr) { gQr->c.Lcid = LCID3; gQr->c.Data = QrData; ExInitializeFastMutex(&gQr->Mx); KeInitializeSpinLock(&gQr->Lock); } FrInit(); }
     x->Features = 1;
     x->Desc[2] = 0;   /* rx tail */
     x->Desc[1] = 0;   /* tx head */
@@ -1022,24 +1096,33 @@ static void Session(NXB *x)
     UcsiOpen(x);
     InterlockedExchange(&x->UcsiUp, 1);
     if (!GprOpen(x)) return;
+    if (!QrStart(x)) return;
+    if (!FrStart(x)) return;
     for (n = 0;; n++) {
         static const UCHAR Props[] = { 0, 1, 2, 3, 4, 5, 7, 9, 12, 15, 16, 17, 20, 22 };
         static const UCHAR UProps[] = { 0, 1, 3, 4, 5, 6 };
         static const UCHAR Quick[] = { 0, 4, 9 };
         ULONG k, on;
+        if (!ScreenTell(x)) return;
         if ((n % 10) == 0) {
             /* full sweep every ~5 s */
             x->Rounds++;
             for (k = 0; k < sizeof(Props); k++) if (!Ask(x, BM_BAT_PROP_GET, Props[k])) return;
             for (k = 0; k < sizeof(UProps); k++) if (!Ask(x, BM_USB_PROP_GET, UProps[k])) return;
             Publish(x);
+            PowStep(x);
+            if ((x->Rounds % 5) == 1 && RegRead(L"Diag", 0) && !DiagSweep(x)) return;
             RegDword(L"Rounds", x->Rounds);
             RegDword(L"UcsiNotify", x->UcsiNotify); RegDword(L"UcsiLastNotify", x->UcsiLastNotify);
             RegDword(L"UcsiOps", x->UcsiOps); RegDword(L"UcsiFails", x->UcsiFails);
+            if (gQr) QrSave();
+            if (gFr) RegDword(L"SfCalls", gFr->Calls);
+            if (x->Rounds == 12) RegDword(L"SfTry", 0);     /* ran for a minute: the next start may try again */
             RegDword(L"GprTx", x->GprTx); RegDword(L"GprRx", x->GprRx); RegDword(L"GprDrop", x->GprDrop);
         } else {
             /* fast path every ~0.5 s: USB online + VBUS; on a plug change refresh status/capacity/current and publish now */
             if (!Ask(x, BM_USB_PROP_GET, 0) || !Ask(x, BM_USB_PROP_GET, 1)) return;
+            if (gLab) { if (!Ask(x, BM_BAT_PROP_GET, 9)) return; gMwSum += MwNow(x); gMwN++; }
             on = x->Usb[0] && (!(x->UsbSeen & 2) || x->Usb[1] >= 3500000);
             if (on != x->LastUsbOnline) {
                 for (k = 0; k < sizeof(Quick); k++) if (!Ask(x, BM_BAT_PROP_GET, Quick[k])) return;
@@ -1048,7 +1131,9 @@ static void Session(NXB *x)
                 Publish(x);
             }
         }
-        for (i = 0; i < 10; i++) { Pump(x); if (!UcsiService(x)) return; if (Wait(x, 50) == STATUS_SUCCESS) return; }
+        /* with the screen off: every 1/4 s instead of 1/20 s, the cable every 2 s, all numbers every 20 s (5 s until the first minute is over) */
+        k = gCalm && x->Screen == 0 && x->Rounds > 12;
+        for (i = 0; i < (k ? 8u : 10u); i++) { Pump(x); if (gQr && gSens == 2) QrTest(x); if (!UcsiService(x)) return; if (Wait(x, k ? 250 : 50) == STATUS_SUCCESS) return; if (k && x->Screen) break; }
     }
 }
 
@@ -1075,8 +1160,11 @@ static VOID Worker(PVOID Ctx)
         RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"nxbatt\\Parameters", q, NULL, NULL);
         RegDword(L"NoFlipSeen", x->NoFlip);
     }
-    if (x->Smem && x->Mutex && x->Ipcc) { Session(x); GprClose(x); UcsiClose(x); }
+    x->Screen = x->ScreenSent = -1;
+    (void)PoRegisterPowerSettingCallback(NULL, &kDisplayState, DispCb, x, &x->DispReg);
+    if (x->Smem && x->Mutex && x->Ipcc) { Session(x); GprClose(x); QrLinkDown(); UcsiClose(x); }
     else RegPhase(x, "map failed");
+    if (x->DispReg) { PoUnregisterPowerSettingCallback(x->DispReg); x->DispReg = NULL; }
 out:
     if (x->Smem) MmUnmapIoSpace((PVOID)x->Smem, SMEM_SIZE);
     if (x->Mutex) MmUnmapIoSpace((PVOID)x->Mutex, 0x1000);

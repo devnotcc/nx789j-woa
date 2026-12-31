@@ -413,6 +413,7 @@ static VOID Watch(PVOID ctx)
         GpuUnlock();
         Stats();
         Batt();
+        t.QuadPart = gDown && !gPend ? -1000000 : -200000;     // switched off and nobody waiting: ten looks a second are plenty
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

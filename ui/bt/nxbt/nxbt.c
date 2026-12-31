@@ -1477,6 +1477,7 @@ static VOID Worker(PVOID Ctx)
         ULONG lastRx = 0, lastTx = 0;
         ULONGLONG quietSince = KeQueryUnbiasedInterruptTime();
         BOOLEAN fine = TRUE;
+        ULONG calm = 1, looks = 0;                              // Calm = 1: after 30 s of silence only every ~60 ms
         while (!b->Stop) {
             ULONGLONG now = KeQueryUnbiasedInterruptTime();
             b->WStep = 1; Pump(b);
@@ -1488,7 +1489,8 @@ static VOID Worker(PVOID Ctx)
                 (void)ExSetTimerResolution(0, FALSE); fine = FALSE;
                 b->IdleCount++;
             }
-            b->WStep = 3; SleepMs(fine ? 1 : 10);
+            if (!fine && !(looks++ % 64)) calm = RegRd(L"Calm", 1);
+            b->WStep = 3; SleepMs(fine ? 1 : calm && now - quietSince > 300000000ULL ? 50 : 10);
             InterlockedIncrement(&b->Ticks);
         }
         if (!fine) (void)ExSetTimerResolution(10000, TRUE); // given back below

@@ -1,7 +1,7 @@
 # Post-install: drivers and helper tasks (on the phone, under Windows)
 
 > **If you built the image with `build_win_vhdx.ps1 -Package`, all of this already happened automatically** (see
-> INSTALL step 7), **except graphics and speakers (steps 9 and 10)**, which you always add by hand. This page is the manual path, and
+> INSTALL step 7), **except graphics, speakers and the motion sensor (steps 9 to 11)**, which you always add by hand. This page is the manual path, and
 > the reference for what `firstboot.ps1` does.
 >
 > The steps below are the ones used on the development phone, in the order that works. They were run one by one over
@@ -212,10 +212,39 @@ DWORD `Tone` to 0 under `HKLM\SYSTEM\CurrentControlSet\Services\nxaudio\Paramete
 The microphone comes with the same driver: "Microphone (NX789J Audio)". If a program hears nothing, check Settings > Privacy & security >
 Microphone. Its limits and settings: [KNOWN-ISSUES](KNOWN-ISSUES.md).
 
+## 11. Motion sensor (auto-rotate)
+
+Needs `nxbatt` 0.6.14 or newer (step 4), because the ADSP asks it for the sensor settings.
+
+1. Those settings and the calibration come from **your own** phone and must not be shared. From a PC, with root on the phone's Android:
+   ```powershell
+   adb shell "su -c 'tar -cf /sdcard/sensors.tar -C / vendor/etc/sensors mnt/vendor/persist/sensors'"
+   adb pull /sdcard/sensors.tar
+   ```
+   These two commands have not been run in this form yet: the development phone got its files from a backup of the stock firmware and of `persist`.
+   `sensors_install.ps1` checks the file and says what is missing. Some custom ROMs may leave `config/json.lst` out; then take
+   `vendor/etc/sensors` from the stock firmware.
+2. Copy it to `C:\peach-stage1\sensors.tar` in Windows, then:
+   ```powershell
+   C:\nx\tools\win\phone\sensors_install.ps1
+   ```
+3. Restart and turn the phone. If the picture stays, check Settings > System > Display > Rotation lock. Undo with `sensors_install.ps1 -Remove`.
+
+The ADSP writes its own calibration into `C:\Windows\System32\nxsns`. Keep that folder when you update.
+
+## 12. Power
+
+```powershell
+C:\nx\tools\win\phone\power_install.ps1
+```
+Updates the buttons, battery and CPU drivers of an older installation and switches hibernation off, because Windows would otherwise switch the phone
+off in standby (see [KNOWN-ISSUES](KNOWN-ISSUES.md)). On a new manual installation run only `powercfg /h off`. If Windows signs in by itself
+with the account `nx`, also run `Set-LocalUser -Name nx -PasswordNeverExpires $true`, or the automatic sign-in stops after 42 days.
+
 ## Checking it worked
 
 - Device Manager: no yellow marks on the NX devices (`nxtouch`, `nxkeys`, `nxbatt`, `nxucm`, `nxpeach`, `nxwifi`,
-  `nxbt`, `nxhfp`).
+  `nxbt`, `nxhfp`, `nxsens`).
 - Taskbar: battery percentage, and Wi-Fi with networks listed.
 - Each driver writes its state under `HKLM\SYSTEM\CurrentControlSet\Services\<driver>\Parameters`: phase
   strings, counters and error codes. That is the first place to look when something is off. The meanings are in the

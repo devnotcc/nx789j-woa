@@ -119,10 +119,12 @@ static BOOLEAN PanelRate1(ULONG hz)
     Log("panel at %u: %s, a beat is %u us", hz, ok ? "ok" : "FAILED", (ULONG)(gPer / 10));
     return ok;
 }
+static BOOLEAN PanelSleep(BOOLEAN in);
 static BOOLEAN PanelRate(ULONG hz)
 {
     BOOLEAN ok;
     KeWaitForSingleObject(&gPanEvt, Executive, KernelMode, FALSE, NULL);
+    if (gPanSlept) PanelSleep(FALSE);
     ok = PanelRate1(hz);
     KeSetEvent(&gPanEvt, 0, FALSE);
     return ok;
@@ -142,6 +144,70 @@ static BOOLEAN PanQuiet(void)                                   // pictures paus
 }
 // The panel has its own memory: without this it goes on showing the last picture while Windows sleeps. 28 / 29 = display off / on
 // (dtbo: qcom,mdss-dsi-off-command). Not 10 (sleep): that would need the whole start-up list again.
+// Registry DispIdle = 1: while the panel sleeps the display engine runs from the 19.2 MHz crystal instead of 333 MHz and the clocks of the
+// line to the panel stand still. Its registers stay readable (bus clock and power are left alone). gPanEvt held.
+static volatile UCHAR *gDcc;                                    // display clock controller, page 0x0AF08000
+static LONG gClkIdle; static ULONG gMdpCfg;
+static ULONG Dc(ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(gDcc + o)); }
+static void DcSet(ULONG o, ULONG v) { WRITE_REGISTER_ULONG((volatile ULONG *)(gDcc + o), v); __dsb(_ARM64_BARRIER_SY); (void)Dc(o); }
+static BOOLEAN MdpClock(ULONG cfg)
+{
+    DcSet(0x154, cfg); DcSet(0x150, Dc(0x150) | 1);
+    for (ULONG i = 0; i < 500; i++) { if (!(Dc(0x150) & 1)) return TRUE; KeStallExecutionProcessor(2); }
+    return FALSE;
+}
+static BOOLEAN DispClocks(BOOLEAN idle)                         // PASSIVE_LEVEL
+{
+    static const USHORT line[4] = { 0x004, 0x034, 0x038, 0x044 };       // pixel, byte, byte interface, escape
+    PHYSICAL_ADDRESS a;
+    BOOLEAN ok = TRUE;
+    ULONG i, n;
+    if (!!gClkIdle == !!idle) return TRUE;
+    a.QuadPart = 0x0AF08000;
+    if (!gDcc && (gDcc = MmMapIoSpaceEx(a, 0x1000, PAGE_READWRITE | PAGE_NOCACHE)) == NULL) return FALSE;
+    if (idle) {
+        if (gFlying || !DsWait(0x08, 6, 0, 60)) return FALSE;
+        gMdpCfg = Dc(0x154);
+        if (((gMdpCfg >> 8) & 7) != 1 || (Dc(0x010) & 0x80000001) != 1) { Log("display clock not as expected: %08x", gMdpCfg); return FALSE; }
+        for (i = 0; i < 4; i++) DcSet(line[i], Dc(line[i]) & ~1u);
+        ok = MdpClock(gMdpCfg & ~0x71Fu);
+        gClkIdle = 1;
+    } else {
+        ok = MdpClock(gMdpCfg);
+        for (i = 4; i-- > 0;) {
+            DcSet(line[i], Dc(line[i]) | 1);
+            for (n = 0; n < 500 && (Dc(line[i]) >> 31); n++) KeStallExecutionProcessor(2);
+            if (n == 500) ok = FALSE;
+        }
+        gClkIdle = 0;
+        KeStallExecutionProcessor(50);
+    }
+    Log("display clocks %s: %s (%08x)", idle ? "idle" : "back", ok ? "ok" : "FAILED", Dc(0x154));
+    return ok;
+}
+// Registry PanSleep (1 = default): like Android, 28 is followed by 10 (sleep): the panel's own supplies and oscillator stop. It keeps its settings;
+// the refresh rate list is sent again to be sure. Waking takes 120 ms more. gPanEvt held, panel off.
+static BOOLEAN PanelSleep(BOOLEAN in)                           // PASSIVE_LEVEL
+{
+    static const UCHAR page0[2] = { 0xFE, 0x00 }, sleep = 0x10, wake = 0x11;
+    LARGE_INTEGER w;
+    BOOLEAN ok = FALSE;
+    if (!in) DispClocks(FALSE);
+    for (ULONG i = 0; i < 3 && !ok; i++) {
+        if (PanQuiet()) ok = DcsN(page0, 2) && DcsN(in ? &sleep : &wake, 1);
+        if (in && ok) gPanSlept = 1;
+        if (!in && ok) {
+            w.QuadPart = -1200000; KeDelayExecutionThread(KernelMode, FALSE, &w);
+            if (gHz == 144) DcsList(kHz144, ARRAYSIZE(kHz144)); else if (gHz == 120) DcsList(kHz120, ARRAYSIZE(kHz120));
+            gPanSlept = 0; gBeat = 0; gBeatAt = Now() + 10000;
+        }
+        KeMemoryBarrier(); gHold = 0; TimerWake();
+    }
+    if (!in) gPanSlept = 0;
+    if (in && ok && RegGet(L"DispIdle", 0)) { w.QuadPart = -200000; KeDelayExecutionThread(KernelMode, FALSE, &w); DispClocks(TRUE); }
+    Log("panel sleep %s: %s", in ? "in" : "out", ok ? "ok" : "FAILED");
+    return ok;
+}
 static BOOLEAN PanelPower(BOOLEAN on)                           // PASSIVE_LEVEL
 {
     static const UCHAR page0[2] = { 0xFE, 0x00 }, dark[3] = { 0x51, 0, 0 }, off = 0x28, show = 0x29;
@@ -149,11 +215,15 @@ static BOOLEAN PanelPower(BOOLEAN on)                           // PASSIVE_LEVEL
     if (!gScrUp || !gDs || !gKick) return FALSE;
     KeWaitForSingleObject(&gPanEvt, Executive, KernelMode, FALSE, NULL);
     if (on == !gPanOff) { KeSetEvent(&gPanEvt, 0, FALSE); return TRUE; }
+    if (on && gPanSlept) PanelSleep(FALSE);
     for (ULONG i = 0; i < 3 && !ok; i++) {
         if (PanQuiet()) ok = DcsN(page0, 2) && DcsN(dark, 3) && DcsN(on ? &show : &off, 1);
         KeMemoryBarrier(); gHold = 0; TimerWake();
     }
-    if (on) { gPanDim = 1; gPanOff = 0; } else if (ok) gPanOff = 1;
+    if (on) { gPanDim = 1; gPanOff = 0; } else if (ok) {
+        gPanOff = 1;
+        if (RegGet(L"PanSleep", 1)) { LARGE_INTEGER w; w.QuadPart = -200000; KeDelayExecutionThread(KernelMode, FALSE, &w); PanelSleep(TRUE); }
+    }
     KeSetEvent(&gPanEvt, 0, FALSE);
     Log("panel %s: %s", on ? "on" : "off", ok ? "ok" : "FAILED");
     return ok;
@@ -202,11 +272,23 @@ static void BlHeat(void)
     to = BlLimit(t);
     top = gBlCap > to ? max(to, gBlCap - gBlCap / 25) : min(to, gBlCap + gBlCap / 50 + 1);
     gBlCap = top;
+    if (gPanOff && !RegGet(L"PanSleep", 1) == !!gPanSlept) {     // changed while the screen is off (nxbatt's A/B test)
+        KeWaitForSingleObject(&gPanEvt, Executive, KernelMode, FALSE, NULL);
+        if (gPanOff) PanelSleep(!gPanSlept);
+        KeSetEvent(&gPanEvt, 0, FALSE);
+    }
+    if (gPanSlept && !RegGet(L"DispIdle", 0) == !!gClkIdle) {
+        KeWaitForSingleObject(&gPanEvt, Executive, KernelMode, FALSE, NULL);
+        if (gPanSlept) DispClocks(!gClkIdle);
+        KeSetEvent(&gPanEvt, 0, FALSE);
+    }
     if (gPanDim) PanelBright(gBright);                          // came on without a picture: never leave it dark
     if ((t = RegGet(L"PanelTest", 0)) != 0) {                   // testing: off for so many seconds
         LARGE_INTEGER w;
         RegSet(L"PanelTest", 0); w.QuadPart = -10000000LL * min(t, 10);
+        LONG was0 = gPanOff;
         PanelPower(FALSE); KeDelayExecutionThread(KernelMode, FALSE, &w); PanelPower(TRUE); PanelBright(gBright);
+        if (was0) PanelPower(FALSE);                            // Windows has the screen off
     }
     if (gDbv && gDbv > top) PanelBright(gBright);               // too bright now
     else if (gDbv && gDbv == was && top > was) PanelBright(gBright);    // was held back, may have a little more

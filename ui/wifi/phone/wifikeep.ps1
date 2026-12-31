@@ -17,6 +17,10 @@ public static class NxWlan {
 "@
 $down = 0; $n = 0; $sick = 0; $fix = [datetime]::MinValue
 while ($true) {
+  # Normal case, checked without WMI (Get-PnpDevice/Get-NetAdapter keep WmiPrvSE busy): Wi-Fi is up, nothing to do.
+  $up = $false
+  try { foreach ($i in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) { if ($i.Name -eq 'Wi-Fi' -and "$($i.OperationalStatus)" -eq 'Up') { $up = $true } } } catch { }
+  if ($up) { if ($down -or $n) { L 'Wi-Fi Up'; $n = 0 }; $down = 0; $sick = 0; Start-Sleep 30; continue }
   # Windows gives up on the whole adapter after some driver errors (device shows FAILED): restart it, at most every 5 minutes.
   # A device that somebody switched off (DISABLED) is left alone.
   $dev = Get-PnpDevice -InstanceId 'ROOT\NET\0001' -ErrorAction SilentlyContinue
