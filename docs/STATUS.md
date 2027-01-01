@@ -1,4 +1,4 @@
-# What works (2026-12-31)
+# What works (2027-01-01)
 
 Hardware: RedMagic 10S Pro (same hardware as the 10 Pro), NX789J, Snapdragon 8 Elite (SM8750), Gunyah hypervisor, 12 GB / 256 GB.
 Windows 11 ARM64 build 26300, booted natively from the phone's internal UFS (dual-boot with Android).
@@ -23,7 +23,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | GPU (Adreno 830) | ✅ | `nxgpu`: 160-1200 MHz by load, shares normal RAM, recovers from hung programs, slows down at 110 °C (as under Android) or with the battery at 60 °C. The release limits it to 900 MHz unless you ask for more, because not every chip is made for 1200. |
 | Direct3D 9/10/11, OpenGL 4.6, Vulkan | ✅ | For ARM64, x64 and 32-bit programs, system-wide. |
 | Direct3D 8 and 12 | 🟡 | Per game: drag the game's .exe onto the desktop shortcut. Direct3D 12: feature level 12_0; 546 of 585 vkd3d-proton tests pass. |
-| Real games | 🟡 | Two tested, with the files of 2026-12-30. **Counter-Strike: Global Offensive** (legacy, 32-bit, Direct3D 9): about 130 fps in a 4-minute match with bots (67-76 before). **Counter-Strike 2** (64-bit, Direct3D 11, 2688x1216): about 85 fps on an empty Dust 2, average of four places (76 before, measured once). At 1200 MHz (`-FullSpeed`), cooled down before each run; hot or at 900 MHz it is slower. The first minutes after a driver update are slow, because games prepare their shaders again. Longest runs: 15 minutes CS:GO (older files), 9 minutes CS2 (older files). Launch options: [guide](POST-INSTALL.md). FurMark (1080p, 31-35 fps from cool) and Superposition (1080p Medium, 3025 points) have run too. |
+| Real games | 🟡 | Two tested, with the files of 2026-12-30. **Counter-Strike: Global Offensive** (legacy, 32-bit, Direct3D 9): about 130 fps in a 4-minute match with bots (67-76 before). **Counter-Strike 2** (64-bit, Direct3D 11, 2688x1216): about 85 fps on an empty Dust 2, average of four places (76 before, measured once). The files of 2027-01-01 add about 4 %: 85.2 -> 88.5 fps, average of three places (one run before, two after: 89.3 and 87.7). At 1200 MHz (`-FullSpeed`), cooled down before each run; hot or at 900 MHz it is slower. The first minutes after a driver update are slow, because games prepare their shaders again. Longest runs: 15 minutes CS:GO (older files), 9 minutes CS2 (older files). Launch options: [guide](POST-INSTALL.md). FurMark (1080p, 31-35 fps from cool) and Superposition (1080p Medium, 3025 points) have run too. |
 | Storage (UFS) | ✅ | Windows' own driver at full speed (4.4 GB/s). `nxufs` sets up the link, without it the storage stops answering when hot. |
 | Memory speed | ✅ | `nxclk` now raises the RAM speed with load: copying 2.6 → 20 GB/s. |
 | CPU, all 8 cores | ✅ | |
@@ -91,7 +91,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | nxhfp (Bluetooth headset microphone and calls) | 0.1.6.0 | `root\nxhfp` |
 | nxucm (USB-C connector manager) | 0.1.8.0 | `ACPI\NXUC0001` |
 | nxgpu (GPU) | 7.43 | kernel service (no INF) |
-| nxdisp (display, Direct3D, OpenGL) | 2.364 | `ACPI\NXGP0001` |
+| nxdisp (display, Direct3D, OpenGL) | 2.367 | `ACPI\NXGP0001` |
 | nxaudio (speakers, microphone) | 0.3.1 | `root\nxaudio` |
 | nxsens (motion sensor) | 0.1.5.0 | `root\nxsens` |
 | nxclk (CPU + RAM speed), nxtemp (fan/temps), nxwdt 1.2 (crash/hang recovery), nxufs (storage link) | — | kernel services (no INF) |

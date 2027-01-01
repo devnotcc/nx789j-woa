@@ -4,7 +4,7 @@ Work-in-progress port of **native, bare-metal Windows 11 ARM64** to the nubia Re
 with Android. UEFI is chainloaded from the boot partition by the stock ABL (like a Linux kernel); XBL, the primary
 bootloader and every anti-rollback-bearing image stay untouched.
 
-> **Project status: active (2026-12-31).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
+> **Project status: active (2027-01-01).** Usable as a small Windows tablet with 3D graphics: the Adreno 830 runs the desktop at
 > 144 Hz with Direct3D, Vulkan and OpenGL, the speakers play and a microphone records. Touch, keys, Wi-Fi (2.4 and 5 GHz), battery and charging, Bluetooth headsets (music and microphone)
 > and USB work too. Sleep and waking with the power button work, and the picture turns with the phone. Counter-Strike: Global Offensive and Counter-Strike 2 are the games tested so far. Still missing: the headphone jack, cameras and the modem.
 >
@@ -25,7 +25,7 @@ bootloader and every anti-rollback-bearing image stay untouched.
 | [install/edl/](install/edl/) | The Firehose XMLs used for the carve / restore (sector numbers are for a 256 GB unit) |
 | [Releases](https://github.com/devnotcc/nx789j-woa/releases) | Prebuilt, test-signed driver packages, the `UsbHost.efi` boot app, the `nxlinkpc` PC tool |
 
-## Status (2026-12-31)
+## Status (2027-01-01)
 
 Short version below. The full table is in [docs/STATUS.md](docs/STATUS.md).
 

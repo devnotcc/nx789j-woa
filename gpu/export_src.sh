@@ -18,5 +18,5 @@ Some of the ones used here are newer than WDK 10.0.26100. d3dkmddi.h also needs 
   typedef struct _UNICODE_STRING UNICODE_STRING, *PUNICODE_STRING;
   #endif
 NOTE
-tar --exclude='nxd3d/build*' --exclude='*.d361' --exclude='*.clean*' --exclude='*.pre*' --exclude='*.nxkeep' --exclude='.git' --exclude="$W/d3d*" --exclude="$W/dxgi*" --exclude="$W/dxmini.h" --exclude="$W/wmidata.h" \
+tar --exclude='nxd3d/build*' --exclude='*.d361' --exclude='*.clean*' --exclude='*.pre*' --exclude='*.nxkeep' --exclude='*.v[0-9]*' --exclude='.git' --exclude="$W/d3d*" --exclude="$W/dxgi*" --exclude="$W/dxmini.h" --exclude="$W/wmidata.h" \
   -cJf $G/release/nxd3d-source.tar.xz nxd3d; tar -tJf $G/release/nxd3d-source.tar.xz | grep winddk; ls -la $G/release/nxd3d-source.tar.xz

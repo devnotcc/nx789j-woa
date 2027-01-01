@@ -1,4 +1,4 @@
-# Known issues (2026-12-31)
+# Known issues (2027-01-01)
 
 ## Open
 
@@ -16,6 +16,9 @@ See [STATUS](STATUS.md) for the numbers. `WlanIdlePs` = 0 under `Services\nxpeac
 
 **Touch saw no finger after one start.** This happened once on the development phone, with a power-saving version of the touch driver that is not in the
 release. The cause is not known. A restart fixed it.
+
+**The first start of a game can be slow after a graphics update.** When the Vulkan driver in the package is new, or its file only has a new date, games prepare all
+their shaders again: about 3.5 minutes at full processor load in Counter-Strike 2. Later starts are normal.
 
 **Graphics: phone resets or a torn picture on a new install.**
 Windows moves interrupts between cores, and the hypervisor cannot take that. `tools/win/phone/graphics_install.ps1` locks the routing
@@ -112,6 +115,10 @@ default, 30 the most) under `HKLM\SYSTEM\CurrentControlSet\Services\nxaudio\Para
 restart take the microphone away. While something records, the driver switches on two supplies of the codec (1.2 V and 3.296 V, as Android does).
 
 ## Fixed (for reference)
+
+**Window pictures of Direct3D 10/11 games were stored uncompressed (changed 2027-01-01).** They now use the graphics chip's own compressed format, so the game's
+copy for Windows and the composing of the desktop cost less: Counter-Strike 2 went from 85.2 to about 88.5 fps. If a window shows wrong pictures, create an empty file
+`C:\ProgramData\nxd3d\linear.on` and restart the program: that brings the old way back. Please open an issue then.
 
 **Wi-Fi used the most power when it was not connected (fixed 2026-12-31, nxpeach 0.30).** Windows disconnects Wi-Fi after 10-20 minutes of standby. The driver never
 told the chip that it may sleep then, so it kept listening. One firmware setting (`WMI_PDEV_PARAM_IDLE_PS_CONFIG`) took standby from 702 to 444 mW, switched on

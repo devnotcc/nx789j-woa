@@ -229,3 +229,15 @@ void APIENTRY virtio_wddm_open_resource(D3D10DDI_HDEVICE hDevice, const D3D10DDI
     VERBOSE("open %ux%u format %u pitch %u kind %u: 0x%08lx", t->width, t->height, desc.Format, t->pitch, t->kind, hr);
     if (FAILED(hr)) tritonSetError(&device->base, hr);
 }
+
+// May this picture be stored the GPU's own compressed way? dwm reads it with the GPU then, and turning it by 90 degrees is much cheaper.
+// Not for the screen's own pictures, not for what GDI draws into, not for the copying way of presenting (the kernel copies those by CPU, line by line).
+static bool nx_packed(const D3D11DDIARG_CREATERESOURCE *a, bool primary, bool shared)
+{
+    unsigned w = a->pMipInfoList ? a->pMipInfoList[0].TexelWidth : 0, h = a->pMipInfoList ? a->pMipInfoList[0].TexelHeight : 0;
+    bool ok = !primary && shared && (a->BindFlags & D3D10_DDI_BIND_PRESENT) && !(a->MiscFlags & (0x200 | 0x2000)) && !a->MapFlags && a->Usage == D3D10_DDI_USAGE_DEFAULT
+              && w >= 256 && h >= 256 && GetFileAttributesA("C:/ProgramData/nxd3d/linear.on") == INVALID_FILE_ATTRIBUTES;
+    if (a->BindFlags & D3D10_DDI_BIND_PRESENT) INFO("window picture %ux%u format %u bind %x misc %x usage %u map %x primary %d: %s", w, h, a->Format, a->BindFlags, a->MiscFlags, a->Usage,
+                                                    a->MapFlags, primary, ok ? "packed" : "linear");
+    return ok;
+}
