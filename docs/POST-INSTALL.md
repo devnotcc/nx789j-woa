@@ -241,6 +241,29 @@ Updates the buttons, battery and CPU drivers of an older installation and switch
 off in standby (see [KNOWN-ISSUES](KNOWN-ISSUES.md)). On a new manual installation run only `powercfg /h off`. If Windows signs in by itself
 with the account `nx`, also run `Set-LocalUser -Name nx -PasswordNeverExpires $true`, or the automatic sign-in stops after 42 days.
 
+## 13. Windows updates
+
+The monthly updates work: 26300.9457 → 26300.10251 (December 2026) was installed on the development phone. **Check each one before the restart.** The UEFI
+patches Windows' boot loader and kernel while they start, and a new build could move the places it looks for. Then Windows would not start any more.
+
+1. Once, so that Windows Update does not replace the drivers of this project:
+   ```powershell
+   C:\nx\tools\win\phone\winupdate_check.ps1 -BlockDrivers
+   ```
+2. Install the update in Settings. **Do not restart yet.** Switch off automatic restarts, or install when you have the time to finish.
+3. As administrator:
+   ```powershell
+   C:\nx\tools\win\phone\winupdate_check.ps1
+   ```
+   It compares the waiting files with the running ones. Restart only if it says **OK**. If it says **DO NOT RESTART**, open an issue with its output. Undoing an
+   update that waits for a restart was not tried here.
+4. Restart. The phone may restart twice by itself. Put it on power first.
+
+The check covers only what the UEFI patches. It cannot promise that every driver works with the new build.
+
+The first start of each game after an update is slower, because Windows translates x86/x64 programs again: Counter-Strike 2 ran at 69-79 fps in the first start and
+87-96 fps in the second.
+
 ## Checking it worked
 
 - Device Manager: no yellow marks on the NX devices (`nxtouch`, `nxkeys`, `nxbatt`, `nxucm`, `nxpeach`, `nxwifi`,

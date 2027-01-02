@@ -1,4 +1,4 @@
-# What works (2027-01-01)
+# What works (2027-01-02)
 
 Hardware: RedMagic 10S Pro (same hardware as the 10 Pro), NX789J, Snapdragon 8 Elite (SM8750), Gunyah hypervisor, 12 GB / 256 GB.
 Windows 11 ARM64 build 26300, booted natively from the phone's internal UFS (dual-boot with Android).
@@ -12,6 +12,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | Dual-boot picker (Android / UEFI) | ✅ | Combined BOOT image on `boot_a`: 3 s picker, Vol-Up = Android, Vol-Down = UEFI, Power = confirm, default Android. Android boots untouched. |
 | UEFI (Mu-Silicium, from WyUEFI's NP05J port) | ✅ | Portrait menu, Windows autoboot, Android passthrough. UEFI fastboot for ESP updates. |
 | Windows boot from internal UFS | ✅ | ~30-45 s to desktop. Test-signing mode. |
+| Windows updates | 🟡 | The December 2026 update (26300.10251) was installed and works. Check each update before the restart: [POST-INSTALL step 13](POST-INSTALL.md#13-windows-updates). |
 | Crash / hang recovery | 🟡 | Bugcheck → auto reboot (`nxwdt`). A hard hang → Gunyah watchdog bite → ZTE dump mode; recovering from that needs the PC script `tools/win/dumpwatch.ps1`, otherwise force-restart (hold Power). |
 | RAM | ✅ | 11.4 GB visible of 12 GB (the rest belongs to the hypervisor and firmware). |
 
@@ -94,7 +95,7 @@ Legend: ✅ works · 🟡 works with limits · ❌ does not work / not started
 | nxdisp (display, Direct3D, OpenGL) | 2.367 | `ACPI\NXGP0001` |
 | nxaudio (speakers, microphone) | 0.3.1 | `root\nxaudio` |
 | nxsens (motion sensor) | 0.1.5.0 | `root\nxsens` |
-| nxclk (CPU + RAM speed), nxtemp (fan/temps), nxwdt 1.2 (crash/hang recovery), nxufs (storage link) | — | kernel services (no INF) |
+| nxclk (CPU + RAM speed), nxtemp (fan/temps), nxwdt 1.4 (crash/hang recovery), nxufs (storage link) | — | kernel services (no INF) |
 | UsbHost.efi (UEFI boot app: USB, PCIe0, ADSP start, ACPI patches) | 2026-12-05 | `\EFI\nx\` on the ESP |
 
 Full engineering detail: [`PLAN.md`](../PLAN.md) (dated log) and the per-driver `RESULTS.md` / `TEST.md` under `ui/`.

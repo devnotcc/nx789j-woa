@@ -7,13 +7,13 @@
 //  3. TestCrash=1 (re-read every 5 s) -> value deleted + key flushed, then KeBugCheckEx(MANUALLY_INITIATED_CRASH).
 //     TestHang=1 -> value deleted + flushed, then petting stops (simulates a hard hang for the watchdog test).
 //  4. Stopping=1 (set by the nxstop service when Windows tells services to end): a shutdown or restart that is not through
-//     StopMs later (75000, 0 = never) becomes a bugcheck 0x4E585354, so the phone restarts instead of showing "Restarting" for ever.
+//     StopMs later (600000, 0 = never; 75000 before 1.4, little for a large Windows update) becomes a bugcheck 0x4E585354, so the phone restarts instead of showing "Restarting" for ever.
 // Parameters (Services\nxwdt\Parameters, REG_DWORD): Reset (1), ResetDelayMs (3000), ResetKind (0 = RESET then
 // RESET2, 1 = RESET2 first), Wdt (1), BiteMs (60000, max 65000), PetMs (10000). Out: Pets, WdtSet*, WdtStatus, Ver.
 #include <ntddk.h>
 
 #include "bb.h"                             // 0xD000: 1 us of the last pet, 2 pets, 3 not petted (work item late), 4 us of the last round, 5 step, 6 us the work item ran
-#define NXWDT_VER 0x00010003
+#define NXWDT_VER 0x00010004
 #define BUG_SHUTDOWN_STUCK 0x4E585354       // 'NXST'
 
 static LONGLONG Smc(ULONGLONG fid, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3)
@@ -41,7 +41,7 @@ static KBUGCHECK_CALLBACK_RECORD gBcRec;
 static PDEVICE_OBJECT gDevFirst, gDevLast;
 static KEVENT gWake;
 static ULONG gLastMs = 15000;
-static ULONG gReset = 1, gResetDelayMs = 3000, gResetKind = 0, gWdt = 1, gBiteMs = 60000, gPetMs = 10000, gStopMs = 75000;
+static ULONG gReset = 1, gResetDelayMs = 3000, gResetKind = 0, gWdt = 1, gBiteMs = 60000, gPetMs = 10000, gStopMs = 600000;
 static volatile LONG gStop, gHang, gWorkDone = 1;
 static WORK_QUEUE_ITEM gWork;
 static PKTHREAD gThread;

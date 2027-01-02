@@ -1,4 +1,4 @@
-# Known issues (2027-01-01)
+# Known issues (2027-01-02)
 
 ## Open
 
@@ -115,6 +115,11 @@ default, 30 the most) under `HKLM\SYSTEM\CurrentControlSet\Services\nxaudio\Para
 restart take the microphone away. While something records, the driver switches on two supplies of the codec (1.2 V and 3.296 V, as Android does).
 
 ## Fixed (for reference)
+
+**The crash recovery gave a shutdown only 75 seconds (changed 2027-01-02, nxwdt 1.4).** `nxwdt` stops a shutdown that hangs, counted from the moment Windows tells
+drivers and services to end. For a large Windows update that could be too short. It never happened here, but an update that is cut off can damage Windows. The limit is
+10 minutes now. Older installations get the same with one command, as administrator, and a restart (no new driver needed):
+`Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\nxwdt\Parameters StopMs 600000 -Type DWord`
 
 **Window pictures of Direct3D 10/11 games were stored uncompressed (changed 2027-01-01).** They now use the graphics chip's own compressed format, so the game's
 copy for Windows and the composing of the desktop cost less: Counter-Strike 2 went from 85.2 to about 88.5 fps. If a window shows wrong pictures, create an empty file
